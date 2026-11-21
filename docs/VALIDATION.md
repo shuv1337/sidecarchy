@@ -1,0 +1,152 @@
+# Validation record
+
+Target: Arch Linux, Hyprland 0.56.2, FFmpeg 9.
+
+## Automated
+
+Run before packaging:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets
+cargo build --release --locked
+```
+
+## Target-machine smoke results
+
+- Installed `usbmuxd` 1.1.1 and `wayland-utils` 1.3.0 from Arch repositories.
+- `wayland-info` advertises `ext_image_copy_capture_manager_v1` v1,
+  `ext_output_image_capture_source_manager_v1` v1, and
+  `zwlr_screencopy_manager_v1` v3.
+- `hyprctl output create headless OD-test` preserves the requested `OD-test`
+  name on Hyprland 0.56.2. The temporary output was removed after readback.
+- The default catch-all monitor rule placed the unconfigured smoke output at
+  `5120x0`, confirming that the production path must evaluate the named rule
+  before output creation.
+- The installed NVENC driver rejects a 64x64 encoder probe as below its minimum
+  dimensions. The sender probes with 256x256 to avoid a false x264 fallback.
+- All 177 non-hardware unit/integration tests pass. All six ignored live tests
+  pass serially against Hyprland, including both capture backends and mapped
+  pointer input.
+- `scripts/hypr-smoke.sh` passes requested-name, rule-before-create, in-place
+  rotation, reload/reapply, socket2-event, and clean-removal checks.
+- `--capture-dump` produced a correct 2732x2048 RGB PNG via
+  `ext-image-copy-capture-v1`; the monitor set and managed-output ledger were
+  unchanged after cleanup.
+- Release-mode 2732x2048 capture plus production swscale RGB-to-NV12 conversion,
+  animated by the embedded cursor, sustained 26.3 fps at a requested 60 fps
+  (`convert_p50=7.60ms`, `convert_p95=8.34ms`, 589 MB/s copy throughput).
+  This does not meet the >=55 fps promotion threshold, so the default remains
+  30 fps.
+- Real loopback streams through both libx264 and NVENC produced protocol-v3
+  telemetry-prefixed access units and passed hard fake-receiver assertions after
+  repeated `kf` messages: one picture per wire frame, four-byte start codes,
+  no AUD/filler, `SPS,PPS,IDR` ordering, and an IDR as the first frame after
+  each request.
+- Killing and restarting the fake receiver produced a successful redial and a
+  fresh `welcome`/IDR on the second connection.
+- With the receiver kept down, a previously connected synthetic session exited
+  with the documented reconnect-grace error after 11 seconds.
+
+## Hardware-dependent acceptance
+
+### Physical iPad continuation — 2026-09-08, 02:26 PDT
+
+- Wi-Fi mDNS discovered the physical iPad on port 9000 with protocol v3.
+  A direct Wi-Fi connection created `OD-f77a0ed0` at 2732×2048, scale 2,
+  to the right of the existing monitors, and selected NVENC at 18 Mbps.
+- The first real capture session exposed a panic in `od-encoder`: the Tokio
+  timeout was constructed on a plain thread before entering `Runtime::block_on`.
+  Synthetic loopback did not exercise this capture-worker path. Extracted the
+  wait operation and reproduced the same panic in a plain-thread regression
+  test, then moved timer construction inside the runtime's async block.
+- After the fix: formatting, strict all-target/all-feature Clippy, all-target
+  tests (178 passed, six live tests ignored), and locked release build pass.
+  Both the first session and the fixed 90-second physical Wi-Fi retry exited 0
+  on SIGINT. The retry logged no panic and removed its headless output;
+  before/after monitor identity and geometry and workspace ID/name/monitor
+  mappings match, and the isolated output ledger is empty. No PHONE-STATS
+  appeared in the retry log. The user confirmed seeing the desktop on the
+  iPad, establishing real Wi-Fi video delivery. Rotation and touch were not
+  attempted in that retry. In the subsequent five-minute interaction session,
+  the user reported that all requested checks worked: portrait/landscape
+  rotation, touch tapping and dragging, and touch alignment after rotation.
+  These are user-observed passes, not instrumented latency or performance
+  measurements. The user additionally confirmed Pencil input and lock/wake
+  resume work. Scrolling and performance acceptance remain outstanding.
+- The five-minute interaction session exited 0 and removed its output. Original
+  monitor identities/geometry and numbered workspace mappings match the
+  pre-session snapshot; `special:scratchpad` moved from DP-1 to HDMI-A-1
+  during the interactive window (cause not established). The isolated managed
+  output ledger is empty. Logs revealed a separate workspace-restoration
+  failure on reconnect: Hyprland rejected legacy `/dispatch
+  moveworkspacetomonitor` requests for workspaces 7, 8, and 9 with Lua syntax
+  errors. Thus visible lock/wake resume passes by user observation, but full
+  workspace restoration did not pass in that run. See the fix validation below.
+- USB was initially blocked before app-port testing: `lsusb` showed no Apple device,
+  usbmuxd was inactive, and `/var/run/usbmuxd` was absent despite the reported
+  cable connection. No pairing, installation, or service changes were made.
+- Local evidence: `/tmp/opencode/hypr-ipad-ses_f7fac2105ffe/` (discovery,
+  sender logs, red regression, validation output, monitor/workspace snapshots).
+
+### Workspace dispatch fix and USB — 2026-09-08, 02:40 PDT
+
+- Research against the installed version's upstream source confirms that
+  [`dispatchRequest`](https://github.com/hyprwm/Hyprland/blob/v0.56.2/src/debug/HyprCtl.cpp#L1126-L1140)
+  wraps `/dispatch` arguments in `hl.dispatch(...)` when using Lua configuration.
+  The old `moveworkspacetomonitor 7 OD-...` text is therefore invalid Lua, not
+  a missing-output or reconnect timing issue.
+- [`hlWorkspaceMove`](https://github.com/hyprwm/Hyprland/blob/v0.56.2/src/config/lua/bindings/LuaBindingsDispatchers.cpp#L1312-L1329)
+  is registered as `hl.dsp.workspace.move` and accepts a table with `workspace`
+  and `monitor`. The control client now sends that expression via `/dispatch`,
+  uses `name:` to identify literal workspace names, escapes quotes, backslashes
+  and control characters, and retains strict rejection of non-`ok` replies.
+- Two fake-socket regression tests failed with the original command and pass
+  with the fix. They exercise the real control-client method, including named
+  workspaces and warning replies. A new ignored live test successfully moved
+  a temporary output's empty workspace to a second temporary output, verified
+  its destination, and removed both outputs. External before/after snapshots
+  confirm original monitor geometry and workspace mappings unchanged.
+- Fresh checks pass: formatting, strict all-target/all-feature Clippy,
+  all-target tests (180 passed, seven live tests ignored), and locked release
+  build. The new live test was separately run and passed. The user subsequently
+  confirmed that windows return to the iPad display after wake with the fixed
+  binary, establishing a physical, user-observed workspace-restoration pass.
+- After the user reattached USB, `lsusb` enumerated the Apple iPad, the usbmuxd
+  socket existed, and discovery listed the USB device. A five-minute session
+  using explicit `--transport usb` connected to the app, created the full-size
+  output, and selected NVENC. No pairing command or service changes were
+  needed. The user confirmed USB streaming works with iPad Wi-Fi disabled.
+  Cable-only visual delivery therefore passes by user observation; transport
+  auto-preference/deduplication and sustained performance are not inferred.
+  The five-minute USB session exited 0 on SIGINT and removed its output.
+  Logs contain no warnings, errors, or panics, including across the observed
+  reconnect. Original monitor identities/geometry and all pre-existing
+  workspace mappings match the before snapshot. Workspace 7 remains on
+  HDMI-A-1 after the interactive window test; the complete workspace set is
+  therefore not identical. The isolated output/parked ledgers are empty and
+  the USB-to-install-ID association was recorded. Association recording alone
+  does not establish automatic transport deduplication acceptance.
+- Evidence is in the same temporary directory: `workspace-{red,green,live}.log`,
+  `workspace-validation.log`, `*-workspace-fix-{before,after}.json`, and
+  `usb-sender.log`.
+
+These checks require the iPad/OpenDisplay receiver or prolonged visual
+observation and must not be inferred from unit tests:
+
+- Wi-Fi discovery and stream, rotation, reported end-to-end latency.
+- Touch, Pencil fallback, reduced-resolution scrolling, and output mapping.
+- Lock/wake workspace restoration and receiver `closing` behavior.
+- USB app-port access before/after pairing and transport deduplication.
+- `makepkg -Csi` followed by a fresh-shell receiver session.
+
+The checked-in `-git` package points at the intended GitHub repository, which
+is not published yet. `makepkg --printsrcinfo` validates the PKGBUILD metadata;
+staging the current tree as `src/opendisplay-hypr` and running
+`makepkg --noextract -f --noconfirm` completes its build, check, and package
+phases. An exact `makepkg -Csi` cannot fetch its source until that repository
+exists.
+VA-API is likewise not accepted in v1: the current CPU-frame encoder path has
+no VAAPI hardware-frame upload context, so auto-selection skips it and explicit
+selection fails closed. NVENC and x264 are validated on the target machine.

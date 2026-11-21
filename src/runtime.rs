@@ -1,0 +1,850 @@
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::capture::{self, CaptureConfig, CaptureSession};
+use crate::compositor::hypr::layout::{
+    Align, LayoutPrefs, PanelSize, Placement, output_name_for_device, plan,
+};
+use crate::compositor::hypr::{HyprCompositor, OutputGuard};
+use crate::compositor::{Compositor, CompositorEvent, OutputHandle, WorkspaceSnapshot};
+use crate::config::{Config, DevicePreference, DevicePreferences, EncoderKind};
+use crate::encode::{Encoder, FfmpegEncoder, capture_to_bgra, select_backend};
+use crate::input::pointer::{PointerConfig, VirtualPointer};
+use crate::input::{self, PencilPhase, TouchPhase};
+use crate::session::{SenderHealth, SessionHandler};
+use crate::state::{ManagedOutput, StateStore};
+use crate::telemetry::{log_phone_stats, unix_millis, video_prefix};
+use crate::transport::WriterHandle;
+use crate::wire::{self, Hello};
+
+#[derive(Clone, Debug)]
+pub struct UsbIdentity {
+    pub udid: String,
+    pub name: Option<String>,
+}
+
+struct Shared {
+    writer: Mutex<Option<WriterHandle>>,
+    idr_requested: AtomicU64,
+    idr_sent: AtomicU64,
+    keyframe_sent: AtomicBool,
+    enc_drops: AtomicU64,
+    capture_frames: AtomicU64,
+    last_health: Mutex<Instant>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            writer: Mutex::new(None),
+            idr_requested: AtomicU64::new(1),
+            idr_sent: AtomicU64::new(0),
+            keyframe_sent: AtomicBool::new(false),
+            enc_drops: AtomicU64::new(0),
+            capture_frames: AtomicU64::new(0),
+            last_health: Mutex::new(Instant::now()),
+        }
+    }
+}
+
+enum RuntimeEvent {
+    UsbIdentity(Option<UsbIdentity>),
+    Create(Hello),
+    Ensure { hello: Hello, settled: bool },
+    Resize(Hello),
+    Sleep,
+    Wake(Hello),
+    Input(wire::InputEvent),
+    Compositor(CompositorEvent),
+    Shutdown(oneshot::Sender<Result<()>>),
+}
+
+pub struct RuntimeHandler {
+    tx: mpsc::UnboundedSender<RuntimeEvent>,
+    shared: Arc<Shared>,
+    pending_writer: Option<WriterHandle>,
+    unknown: HashSet<String>,
+}
+
+impl RuntimeHandler {
+    fn activate_writer(&mut self) {
+        *self.shared.writer.lock().expect("writer mutex") = self.pending_writer.clone();
+    }
+}
+
+impl SessionHandler for RuntimeHandler {
+    fn on_usb_transport(&mut self, udid: Option<&str>, name: Option<&str>) {
+        let identity = udid.map(|udid| UsbIdentity {
+            udid: udid.to_owned(),
+            name: name.map(str::to_owned),
+        });
+        let _ = self.tx.send(RuntimeEvent::UsbIdentity(identity));
+    }
+
+    fn on_writer(&mut self, writer: Option<WriterHandle>) {
+        self.pending_writer = writer;
+        *self.shared.writer.lock().expect("writer mutex") = None;
+        self.shared.idr_requested.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn on_need_keyframe(&mut self) {
+        self.shared.idr_requested.fetch_add(1, Ordering::AcqRel);
+        if let Some(writer) = self.shared.writer.lock().expect("writer mutex").as_ref() {
+            writer.clear_video();
+        }
+    }
+
+    fn on_peer_hello(&mut self, hello: &Hello, settled: bool) {
+        self.activate_writer();
+        let _ = self.tx.send(RuntimeEvent::Ensure {
+            hello: hello.clone(),
+            settled,
+        });
+    }
+
+    fn take_keyframe_sent(&self) -> bool {
+        self.shared.keyframe_sent.swap(false, Ordering::AcqRel)
+    }
+
+    fn on_hello(&mut self, hello: &Hello) {
+        self.activate_writer();
+        let _ = self.tx.send(RuntimeEvent::Create(hello.clone()));
+    }
+
+    fn on_rebuild(&mut self, hello: &Hello) {
+        self.activate_writer();
+        let _ = self.tx.send(RuntimeEvent::Resize(hello.clone()));
+    }
+
+    fn on_sleeping(&mut self) {
+        let _ = self.tx.send(RuntimeEvent::Sleep);
+    }
+
+    fn on_waking(&mut self, hello: &Hello) {
+        self.activate_writer();
+        let _ = self.tx.send(RuntimeEvent::Wake(hello.clone()));
+    }
+
+    fn on_input(&mut self, event: wire::InputEvent) {
+        let _ = self.tx.send(RuntimeEvent::Input(event));
+    }
+
+    fn on_stats(&mut self, value: &serde_json::Value) {
+        log_phone_stats(value);
+    }
+
+    fn on_unknown(&mut self, type_name: &str) {
+        if self.unknown.insert(type_name.to_owned()) {
+            tracing::debug!(
+                message_type = type_name,
+                "ignoring unknown receiver message"
+            );
+        }
+    }
+
+    fn sender_health(&self) -> SenderHealth {
+        let writer = self.shared.writer.lock().expect("writer mutex").clone();
+        let stats = writer.as_ref().map(WriterHandle::stats).unwrap_or_default();
+        let now = Instant::now();
+        let mut last = self.shared.last_health.lock().expect("health mutex");
+        let elapsed = now.saturating_duration_since(*last).as_secs_f64();
+        *last = now;
+        let frames = self.shared.capture_frames.swap(0, Ordering::Relaxed);
+        SenderHealth {
+            enc_drops: self.shared.enc_drops.load(Ordering::Relaxed),
+            net_drops: stats.video_drops,
+            pending: stats.pending_bytes as u64,
+            cap_fps: if elapsed > 0.0 {
+                (frames as f64 / elapsed).round() as u32
+            } else {
+                0
+            },
+            ..SenderHealth::default()
+        }
+    }
+}
+
+pub struct Runtime {
+    tx: mpsc::UnboundedSender<RuntimeEvent>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl Runtime {
+    pub async fn start(
+        config: Config,
+        compositor: HyprCompositor,
+        state: StateStore,
+        usb: Option<UsbIdentity>,
+    ) -> Result<(Self, RuntimeHandler)> {
+        let shared = Arc::new(Shared::new());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut compositor_events = compositor.events().await?;
+        let event_tx = tx.clone();
+        tokio::spawn(async move {
+            while let Some(event) = compositor_events.recv().await {
+                if event_tx.send(RuntimeEvent::Compositor(event)).is_err() {
+                    break;
+                }
+            }
+        });
+        let actor = RuntimeActor {
+            config,
+            compositor,
+            state,
+            shared: Arc::clone(&shared),
+            usb,
+            output: None,
+            guard: None,
+            capture: None,
+            encoder: None,
+            pointer: None,
+            parked: None,
+            hello: None,
+        };
+        let join = tokio::spawn(actor.run(rx));
+        Ok((
+            Self {
+                tx: tx.clone(),
+                join,
+            },
+            RuntimeHandler {
+                tx,
+                shared,
+                unknown: HashSet::new(),
+                pending_writer: None,
+            },
+        ))
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(RuntimeEvent::Shutdown(tx));
+        let result = rx.await.unwrap_or_else(|_| Ok(()));
+        let _ = self.join.await;
+        result
+    }
+}
+
+struct RuntimeActor {
+    config: Config,
+    compositor: HyprCompositor,
+    state: StateStore,
+    shared: Arc<Shared>,
+    usb: Option<UsbIdentity>,
+    output: Option<OutputHandle>,
+    guard: Option<OutputGuard>,
+    capture: Option<CaptureSession>,
+    encoder: Option<EncoderWorker>,
+    pointer: Option<VirtualPointer>,
+    parked: Option<WorkspaceSnapshot>,
+    hello: Option<Hello>,
+}
+
+impl RuntimeActor {
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<RuntimeEvent>) {
+        while let Some(event) = rx.recv().await {
+            let result = match event {
+                RuntimeEvent::UsbIdentity(identity) => {
+                    self.usb = identity;
+                    Ok(())
+                }
+                RuntimeEvent::Create(hello) => self.create(hello, false).await,
+                RuntimeEvent::Ensure { hello, settled } => {
+                    if self.output.is_none() {
+                        self.create(hello, false).await
+                    } else if settled
+                        && self.hello.as_ref().is_some_and(|current| {
+                            display_geometry(current) != display_geometry(&hello)
+                        })
+                    {
+                        self.resize(hello).await
+                    } else if self.capture.is_none() {
+                        self.start_pipeline(&hello)
+                    } else {
+                        self.associate_device(&hello)
+                    }
+                }
+                RuntimeEvent::Resize(hello) => self.resize(hello).await,
+                RuntimeEvent::Sleep => self.sleep().await,
+                RuntimeEvent::Wake(hello) => self.create(hello, true).await,
+                RuntimeEvent::Input(event) => {
+                    self.inject(event);
+                    Ok(())
+                }
+                RuntimeEvent::Compositor(event) => self.compositor_event(event).await,
+                RuntimeEvent::Shutdown(reply) => {
+                    let result = self.teardown().await;
+                    let _ = reply.send(result);
+                    return;
+                }
+            };
+            if let Err(error) = result {
+                tracing::error!(%error, "runtime action failed");
+            }
+        }
+        let _ = self.teardown().await;
+    }
+
+    async fn create(&mut self, hello: Hello, waking: bool) -> Result<()> {
+        self.associate_device(&hello)?;
+        let device_id = hello.id.as_deref().unwrap_or("device").to_owned();
+        if let Some(output) = self.output.as_ref() {
+            let output_name = output.name.clone();
+            self.hello = Some(hello.clone());
+            if self.capture.is_none() {
+                self.start_pipeline(&hello)?;
+            }
+            if waking {
+                self.restore_parked(&device_id, &output_name).await?;
+            }
+            return Ok(());
+        }
+        let monitors = self.compositor.monitors().await?;
+        let id = hello.id.as_deref().unwrap_or("device");
+        self.persist_layout_prefs(id)?;
+        let prefs = self.layout_prefs(id)?;
+        let spec = plan(
+            &PanelSize::new(hello.pixels_wide, hello.pixels_high, hello.scale),
+            &prefs,
+            &monitors,
+            None,
+        );
+        let handle = self.compositor.create(&spec).await?;
+        self.state.record_output(
+            ManagedOutput::new(&handle.requested_name, &handle.name).with_device(id),
+        )?;
+        self.guard = Some(OutputGuard::new(
+            self.compositor.ctl().clone(),
+            &handle.name,
+        ));
+        self.output = Some(handle);
+        self.hello = Some(hello.clone());
+        self.start_pipeline(&hello)?;
+
+        if waking {
+            let output_name = self.output.as_ref().expect("output created").name.clone();
+            self.restore_parked(&device_id, &output_name).await?;
+        }
+        Ok(())
+    }
+
+    async fn resize(&mut self, hello: Hello) -> Result<()> {
+        let Some(current) = self.output.as_ref() else {
+            return self.create(hello, false).await;
+        };
+        let monitors = self.compositor.monitors().await?;
+        let id = hello.id.as_deref().unwrap_or("device");
+        self.persist_layout_prefs(id)?;
+        let prefs = self.layout_prefs(id)?;
+        let spec = plan(
+            &PanelSize::new(hello.pixels_wide, hello.pixels_high, hello.scale),
+            &prefs,
+            &monitors,
+            Some(&current.name),
+        );
+        self.compositor
+            .resize(self.output.as_mut().expect("output"), &spec)
+            .await?;
+        self.stop_pipeline();
+        self.hello = Some(hello.clone());
+        self.shared.idr_requested.fetch_add(1, Ordering::AcqRel);
+        self.start_pipeline(&hello)
+    }
+
+    async fn sleep(&mut self) -> Result<()> {
+        let Some(output) = self.output.clone() else {
+            return Ok(());
+        };
+        let snapshot = self.compositor.snapshot_workspaces(&output.name).await?;
+        let device_id = self
+            .hello
+            .as_ref()
+            .and_then(|hello| hello.id.as_deref())
+            .unwrap_or("device")
+            .to_owned();
+        self.state
+            .park_device_workspaces(&device_id, &snapshot.workspaces)?;
+        self.stop_pipeline();
+        self.compositor.remove(&output).await?;
+        let output = self.output.take().expect("output retained until remove");
+        self.state.clear_output(&output.name)?;
+        if let Some(mut guard) = self.guard.take() {
+            guard.disarm();
+        }
+        self.parked = Some(snapshot);
+        Ok(())
+    }
+
+    async fn teardown(&mut self) -> Result<()> {
+        self.stop_pipeline();
+        if let Some(output) = self.output.take() {
+            self.compositor.remove(&output).await?;
+            self.state.clear_output(&output.name)?;
+            if let Some(mut guard) = self.guard.take() {
+                guard.disarm();
+            }
+        }
+        Ok(())
+    }
+
+    async fn compositor_event(&mut self, event: CompositorEvent) -> Result<()> {
+        match event {
+            CompositorEvent::ConfigReloaded => {
+                if let Some(output) = &self.output {
+                    self.compositor.reapply(output).await?;
+                }
+            }
+            CompositorEvent::MonitorRemoved(name)
+                if self
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| output.name == name) =>
+            {
+                self.stop_pipeline();
+                self.output = None;
+                if let Some(mut guard) = self.guard.take() {
+                    guard.disarm();
+                }
+                self.state.clear_output(&name)?;
+                if let Some(hello) = self.hello.clone() {
+                    self.create(hello, false).await?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn start_pipeline(&mut self, hello: &Hello) -> Result<()> {
+        let output = self
+            .output
+            .as_ref()
+            .context("cannot capture without output")?;
+        let video_size = encoded_size(hello);
+        let logical = output.spec.logical_size();
+        let pointer_config = PointerConfig::new(
+            &output.name,
+            (logical.0.max(1) as u32, logical.1.max(1) as u32),
+            video_size,
+        );
+        match VirtualPointer::spawn(pointer_config) {
+            Ok(pointer) => self.pointer = Some(pointer),
+            Err(error) => tracing::warn!(%error, "touch input is unavailable"),
+        }
+
+        let mut capture_config = CaptureConfig::new(&output.name);
+        capture_config.show_cursor = !self.config.hidden_cursor;
+        capture_config.max_fps = self.config.fps;
+        let capture = capture::start(capture_config)?;
+        let rx = capture.frames();
+        self.encoder = Some(EncoderWorker::spawn(
+            rx,
+            Arc::clone(&self.shared),
+            self.config.encoder,
+            video_size,
+            self.config.fps,
+            self.config
+                .bitrate
+                .unwrap_or_else(|| bitrate_for(video_size)),
+            self.config.max_pending_bytes,
+        ));
+        self.capture = Some(capture);
+        Ok(())
+    }
+
+    fn stop_pipeline(&mut self) {
+        if let Some(pointer) = &self.pointer {
+            let _ = pointer.release_all();
+        }
+        self.pointer = None;
+        self.capture = None;
+        if let Some(worker) = self.encoder.take() {
+            worker.stop();
+        }
+    }
+
+    fn inject(&self, event: wire::InputEvent) {
+        let Some(pointer) = &self.pointer else { return };
+        let event = match event {
+            wire::InputEvent::Touch(value) => input::InputEvent::Touch {
+                phase: match value.phase {
+                    wire::TouchPhase::Began => TouchPhase::Began,
+                    wire::TouchPhase::Moved => TouchPhase::Moved,
+                    wire::TouchPhase::Ended => TouchPhase::Ended,
+                    wire::TouchPhase::Cancelled => TouchPhase::Cancelled,
+                },
+                x: value.x,
+                y: value.y,
+            },
+            wire::InputEvent::Scroll(value) => input::InputEvent::Scroll {
+                dx: value.dx,
+                dy: value.dy,
+            },
+            wire::InputEvent::Pencil(value) => input::InputEvent::Pencil {
+                phase: match value.phase {
+                    wire::PencilPhase::Down => PencilPhase::Down,
+                    wire::PencilPhase::Move => PencilPhase::Move,
+                    wire::PencilPhase::Up => PencilPhase::Up,
+                    wire::PencilPhase::Hover => PencilPhase::Hover,
+                },
+                x: value.x,
+                y: value.y,
+                pressure: value.pressure,
+            },
+            wire::InputEvent::Proximity(value) => input::InputEvent::Proximity {
+                entering: value.entering,
+                x: value.x,
+                y: value.y,
+            },
+        };
+        if let Err(error) = pointer.send(event) {
+            tracing::warn!(%error, "failed to inject input");
+        }
+    }
+
+    fn layout_prefs(&self, id: &str) -> Result<LayoutPrefs> {
+        let mut prefs = LayoutPrefs::new(output_name_for_device(id));
+        prefs.scale_override = self.config.scale;
+        let stored = DevicePreferences::load()?;
+        let position = self.config.position.as_deref().or_else(|| {
+            stored
+                .devices
+                .get(id)
+                .and_then(|value| value.position.as_deref())
+        });
+        if self.config.scale.is_none() {
+            prefs.scale_override = stored.devices.get(id).and_then(|value| value.scale);
+        }
+        if let Some(value) = position {
+            prefs.placement = parse_placement(value)?;
+        }
+        prefs.align = match self.config.align.as_str() {
+            "start" => Align::Start,
+            "center" => Align::Center,
+            "end" => Align::End,
+            value => bail!("invalid alignment {value:?}; use start, center, or end"),
+        };
+        Ok(prefs)
+    }
+
+    fn persist_layout_prefs(&self, id: &str) -> Result<()> {
+        if self.config.position.is_none() && self.config.scale.is_none() {
+            return Ok(());
+        }
+        let mut stored = DevicePreferences::load()?;
+        let entry = stored
+            .devices
+            .entry(id.to_owned())
+            .or_insert_with(DevicePreference::default);
+        if let Some(position) = &self.config.position {
+            entry.position = Some(position.clone());
+        }
+        if let Some(scale) = self.config.scale {
+            entry.scale = Some(scale);
+        }
+        stored.save()
+    }
+
+    fn associate_device(&mut self, hello: &Hello) -> Result<()> {
+        if let (Some(usb), Some(install_id)) = (&self.usb, hello.id.as_deref()) {
+            self.state
+                .associate(&usb.udid, install_id, usb.name.as_deref())?;
+        }
+        Ok(())
+    }
+
+    async fn restore_parked(&mut self, device_id: &str, output_name: &str) -> Result<()> {
+        let snapshot = self.parked.take().unwrap_or_else(|| WorkspaceSnapshot {
+            output: output_name.to_owned(),
+            workspaces: self.state.device_workspaces(device_id).to_vec(),
+        });
+        if !snapshot.is_empty() {
+            self.compositor
+                .restore_workspaces(&snapshot, output_name)
+                .await?;
+        }
+        self.state.take_device_workspaces(device_id)?;
+        Ok(())
+    }
+}
+
+fn wait_for_capture(
+    runtime: &tokio::runtime::Runtime,
+    rx: &mut tokio::sync::watch::Receiver<Option<Arc<capture::RawFrame>>>,
+) -> Result<Result<(), tokio::sync::watch::error::RecvError>, tokio::time::error::Elapsed> {
+    // Construct the timer while polling inside the runtime, not on the plain encoder thread.
+    runtime.block_on(async { tokio::time::timeout(Duration::from_millis(25), rx.changed()).await })
+}
+
+struct EncoderWorker {
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl EncoderWorker {
+    fn spawn(
+        mut rx: tokio::sync::watch::Receiver<Option<Arc<capture::RawFrame>>>,
+        shared: Arc<Shared>,
+        requested: EncoderKind,
+        video_size: (u32, u32),
+        fps: u32,
+        bitrate: usize,
+        max_pending: usize,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let join = std::thread::Builder::new()
+            .name("od-encoder".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("encoder event runtime");
+                let backend = match select_backend(requested) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::error!(%error, "no H.264 encoder available");
+                        return;
+                    }
+                };
+                tracing::info!(
+                    encoder = backend.codec_name(),
+                    width = video_size.0,
+                    height = video_size.1,
+                    bitrate,
+                    "encoder selected"
+                );
+                let mut encoder: Option<FfmpegEncoder> = None;
+                let mut input_size = None;
+                let mut bgra = Vec::new();
+                let mut raw_pending = false;
+                while !thread_stop.load(Ordering::Acquire) {
+                    let changed = wait_for_capture(&runtime, &mut rx);
+                    if matches!(changed, Ok(Err(_))) {
+                        break;
+                    }
+                    let requested_epoch = shared.idr_requested.load(Ordering::Acquire);
+                    let force_requested = requested_epoch != shared.idr_sent.load(Ordering::Acquire);
+                    if changed.is_err() && !force_requested && !raw_pending {
+                        continue;
+                    }
+                    let Some(frame) = (if changed.is_ok() {
+                        rx.borrow_and_update().clone()
+                    } else {
+                        rx.borrow().clone()
+                    }) else {
+                        continue;
+                    };
+                    if changed.is_ok() {
+                        shared.capture_frames.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let writer = shared.writer.lock().expect("writer mutex").clone();
+                    let Some(writer) = writer.filter(|writer| !writer.is_closed()) else {
+                        continue;
+                    };
+                    if !writer.can_accept_video(max_pending) {
+                        shared.enc_drops.fetch_add(1, Ordering::Relaxed);
+                        raw_pending = true;
+                        continue;
+                    }
+                    raw_pending = false;
+                    let raw = capture_to_bgra(&frame, std::mem::take(&mut bgra));
+                    if input_size != Some((raw.width, raw.height)) {
+                        match FfmpegEncoder::new_scaled(
+                            backend,
+                            raw.width,
+                            raw.height,
+                            video_size.0,
+                            video_size.1,
+                            fps,
+                            bitrate,
+                        ) {
+                            Ok(value) => {
+                                encoder = Some(value);
+                                input_size = Some((raw.width, raw.height));
+                                shared.idr_requested.fetch_add(1, Ordering::AcqRel);
+                            }
+                            Err(error) => {
+                                tracing::error!(%error, "opening encoder at capture dimensions failed");
+                                continue;
+                            }
+                        }
+                    }
+                    let encoder = encoder.as_mut().expect("encoder initialized");
+                    let requested_epoch = shared.idr_requested.load(Ordering::Acquire);
+                    let force = requested_epoch != shared.idr_sent.load(Ordering::Acquire);
+                    match encoder.encode(&raw, force) {
+                        Ok(units) => {
+                            let mut awaiting_idr = force;
+                            for unit in units {
+                                if awaiting_idr && !unit.keyframe {
+                                    continue;
+                                }
+                                let mut payload = video_prefix(unit.captured_ms, unix_millis());
+                                payload.extend_from_slice(&unit.bytes);
+                                let payload = Bytes::from(payload);
+                                if unit.keyframe {
+                                    shared.idr_sent.store(requested_epoch, Ordering::Release);
+                                    shared.keyframe_sent.store(true, Ordering::Release);
+                                    awaiting_idr = false;
+                                }
+                                if writer.submit_video(payload).is_err() {
+                                    shared.enc_drops.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        Err(error) => tracing::error!(%error, "encoding frame failed"),
+                    }
+                    bgra = raw.bgra;
+                }
+            })
+            .expect("spawning encoder thread");
+        Self {
+            stop,
+            join: Some(join),
+        }
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+pub fn encoded_size(hello: &Hello) -> (u32, u32) {
+    let max_w = hello
+        .max_encode_wide
+        .filter(|value| *value >= 2)
+        .unwrap_or(hello.pixels_wide);
+    let max_h = hello
+        .max_encode_high
+        .filter(|value| *value >= 2)
+        .unwrap_or(hello.pixels_high);
+    let scale = (max_w as f64 / hello.pixels_wide.max(1) as f64)
+        .min(max_h as f64 / hello.pixels_high.max(1) as f64)
+        .min(1.0);
+    let even = |value: u32| value.max(2) & !1;
+    (
+        even((hello.pixels_wide as f64 * scale).floor() as u32),
+        even((hello.pixels_high as f64 * scale).floor() as u32),
+    )
+}
+
+pub fn bitrate_for(size: (u32, u32)) -> usize {
+    match u64::from(size.0) * u64::from(size.1) {
+        pixels if pixels >= 4_000_000 => 18_000_000,
+        pixels if pixels >= 2_000_000 => 12_000_000,
+        _ => 8_000_000,
+    }
+}
+
+fn display_geometry(hello: &Hello) -> (u32, u32, u64) {
+    (hello.pixels_wide, hello.pixels_high, hello.scale.to_bits())
+}
+
+fn parse_placement(value: &str) -> Result<Placement> {
+    Ok(match value {
+        "right" => Placement::Right,
+        "left" => Placement::Left,
+        "above" | "top" => Placement::Above,
+        "below" | "bottom" => Placement::Below,
+        value => {
+            let (x, y) = value
+                .split_once(',')
+                .or_else(|| value.split_once('x'))
+                .context("position must be right/left/above/below or X,Y")?;
+            Placement::Manual {
+                x: x.parse()?,
+                y: y.parse()?,
+            }
+        }
+    })
+}
+
+pub async fn sweep_stale(compositor: &HyprCompositor, state: &mut StateStore) -> Result<()> {
+    let live = compositor.live_outputs().await?;
+    let sweep = state.plan_sweep(&live);
+    for output in &sweep.remove {
+        compositor.remove_named(&output.name).await?;
+    }
+    for output in &sweep.skipped {
+        tracing::warn!(output = %output.name, "ledger name now belongs to a non-virtual output; leaving it untouched");
+    }
+    state.commit_sweep(&sweep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello(width: u32, height: u32, max_width: Option<u32>, max_height: Option<u32>) -> Hello {
+        Hello {
+            pixels_wide: width,
+            pixels_high: height,
+            scale: 2.0,
+            device: None,
+            id: None,
+            pv: Some(3),
+            cursor_port: None,
+            addrs: None,
+            max_encode_wide: max_width,
+            max_encode_high: max_height,
+        }
+    }
+
+    #[test]
+    fn decode_ceiling_preserves_aspect_and_even_dimensions() {
+        assert_eq!(
+            encoded_size(&hello(2732, 2048, Some(1920), Some(1080))),
+            (1440, 1080)
+        );
+        assert_eq!(encoded_size(&hello(2733, 2049, None, None)), (2732, 2048));
+        assert_eq!(
+            encoded_size(&hello(2732, 2048, Some(0), Some(0))),
+            (2732, 2048)
+        );
+    }
+
+    #[test]
+    fn capture_wait_enters_runtime_on_plain_thread() {
+        std::thread::spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (tx, mut rx) = tokio::sync::watch::channel(None);
+            assert!(wait_for_capture(&runtime, &mut rx).is_err());
+            tx.send(None).unwrap();
+            assert!(matches!(wait_for_capture(&runtime, &mut rx), Ok(Ok(()))));
+            drop(tx);
+            assert!(matches!(wait_for_capture(&runtime, &mut rx), Ok(Err(_))));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn bitrate_ladder_tops_out_at_eighteen_megabits() {
+        assert_eq!(bitrate_for((2732, 2048)), 18_000_000);
+        assert_eq!(bitrate_for((1920, 1080)), 12_000_000);
+        assert_eq!(bitrate_for((1280, 720)), 8_000_000);
+    }
+
+    #[test]
+    fn parses_relative_and_manual_placement() {
+        assert_eq!(parse_placement("left").unwrap(), Placement::Left);
+        assert_eq!(
+            parse_placement("5120,0").unwrap(),
+            Placement::Manual { x: 5120, y: 0 }
+        );
+    }
+}

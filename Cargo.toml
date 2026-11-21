@@ -1,0 +1,36 @@
+[package]
+name = "opendisplay-hypr"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Native OpenDisplay sender for Hyprland"
+repository = "https://github.com/shuv/opendisplay-hypr"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+bytes = "1.10"
+clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "6.0"
+ffmpeg-next = "9.0"
+futures-util = "0.3"
+libc = "0.2"
+mdns-sd = "0.17"
+nix = { version = "0.30", features = ["fs", "signal", "socket"] }
+parking_lot = "0.12"
+plist = "1.8"
+png = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.47", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[dev-dependencies]
+tempfile = "3.20"

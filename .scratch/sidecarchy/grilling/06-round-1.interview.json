@@ -1,0 +1,91 @@
+{
+  "stage": "interview",
+  "title": "Sidecarchy — Graceful stop, SIGTERM, and singleton guard (round 1)",
+  "goalSlug": "sidecarchy-06",
+  "questions": [
+    {
+      "id": "signals",
+      "prompt": "Q1 — What do SIGTERM, SIGINT, and the socket `stop` command each do?",
+      "description": "Today only SIGINT is handled (cancel session → runtime.shutdown → teardown). The unit stops with SIGTERM on logout / systemctl stop; the Controller sends `stop` over the socket. There is no sender→receiver 'closing' message in the wire protocol, so a stop is a plain TCP close from the iPad's view.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "All three are one graceful path: enter `stopping`, cancel the session, tear down the output, clear the ledger entry, emit bye{reason: stopped}, exit 0. A second SIGINT/SIGTERM during `stopping` is the escape hatch: skip remaining cleanup, exit 1, leave the ledger entry for --recover.",
+      "recommendedOptionIds": ["unified-with-escape"],
+      "options": [
+        { "id": "unified-with-escape", "label": "SIGTERM ≡ SIGINT ≡ stop → one graceful path; second signal = immediate exit 1, ledger kept for recover" },
+        { "id": "unified-no-escape", "label": "Unified graceful path; extra signals ignored until cleanup finishes" },
+        { "id": "sigterm-fast", "label": "SIGTERM = fast exit with best-effort Drop cleanup only; SIGINT/stop = graceful" }
+      ],
+      "required": true
+    },
+    {
+      "id": "stop-timeout",
+      "prompt": "Q2 — Stop timeout and escalation",
+      "description": "Two layers: the unit's TimeoutStopSec (systemd escalates SIGTERM→SIGKILL) and the Controller's wait after sending `stop`. Output removal via Hyprland IPC normally completes well under a second.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Unit: -p TimeoutStopSec=10 (systemd SIGKILLs after 10 s). Controller: after `stop`, wait up to 10 s for bye or unit-inactive; then run `systemctl --user stop sidecarchy-session` (which itself escalates), then report 'stop failed' with the journal hint. Same 10 s window applies to lease-expiry self-stop.",
+      "recommendedOptionIds": ["ten-seconds"],
+      "options": [
+        { "id": "ten-seconds", "label": "TimeoutStopSec=10; Controller waits 10 s for bye then falls back to systemctl stop" },
+        { "id": "five-seconds", "label": "Same shape, 5 s" },
+        { "id": "thirty-seconds", "label": "Same shape, 30 s" },
+        { "id": "controller-kill", "label": "Controller sends SIGKILL itself via systemctl kill -s KILL after the wait" }
+      ],
+      "required": true
+    },
+    {
+      "id": "lock",
+      "prompt": "Q3 — Singleton lock: mechanism, location, and who takes it",
+      "description": "Today there is no lock; plan_sweep would remove another live sender's output. The lock must be held BEFORE the stale sweep and before creating an output. flock releases automatically on process death, so no stale-lock problem.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "flock(LOCK_EX|LOCK_NB) on $XDG_RUNTIME_DIR/sidecarchy/lock (dir 0700), taken first thing by every Session run (plugin or plain CLI) and by --recover; failure → exit 10 'another opendisplay-hypr session is running (pid N)'. --list and --capabilities do not take it. Lock file holds the pid for diagnostics only.",
+      "recommendedOptionIds": ["flock-runtime-dir"],
+      "options": [
+        { "id": "flock-runtime-dir", "label": "flock on $XDG_RUNTIME_DIR/sidecarchy/lock; Sessions + --recover take it; --list/--capabilities don't; exit 10" },
+        { "id": "flock-state-dir", "label": "flock on $XDG_STATE_HOME/opendisplay-hypr/lock (persists across logins, same semantics)" },
+        { "id": "unit-only", "label": "Rely on the fixed unit name alone; plain CLI runs are unguarded" }
+      ],
+      "required": true
+    },
+    {
+      "id": "disconnect-success",
+      "prompt": "Q4 — What must be true before Disconnect reports success?",
+      "description": "Today teardown calls compositor.remove then clears the ledger; there is no readback. Hyprland moves workspaces off a removed output automatically.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "stopping → remove output → readback live_outputs confirms the name is gone → clear ledger → bye{stopped} → exit 0. If removal fails or readback still shows it: keep the ledger entry, bye{reason: error, last_error}, exit 1. The Controller shows 'disconnected' only on bye{stopped} or unit-inactive with exit 0; anything else shows the error with a Recover action.",
+      "recommendedOptionIds": ["readback-confirmed"],
+      "options": [
+        { "id": "readback-confirmed", "label": "Remove + readback confirmation + ledger clear before bye{stopped}; otherwise bye{error}, ledger kept" },
+        { "id": "trust-reply", "label": "Trust the Hyprland remove reply; no readback" },
+        { "id": "process-exit", "label": "Controller treats process exit 0 as success regardless of bye" }
+      ],
+      "required": true
+    },
+    {
+      "id": "recover-semantics",
+      "prompt": "Q5 — `--recover` semantics after a SIGKILL or crash",
+      "description": "Existing plan_sweep: ledger names that are live virtual outputs → remove; live but not virtual → skip (warn); not live → forget. Parked-workspace records per device are separate and restored on that device's next connect.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "--recover = take the lock (exit 10 if a Session holds it — never sweep a live session), run the existing sweep, print the schema:1 JSON report, exit 0. Parked-workspace records are left alone (they are harmless and restore on next connect). Every Session start still runs the same sweep after taking the lock.",
+      "recommendedOptionIds": ["lock-sweep-report"],
+      "options": [
+        { "id": "lock-sweep-report", "label": "Lock → existing sweep → JSON report; parked workspaces untouched" },
+        { "id": "also-unpark", "label": "Also restore parked workspaces to the primary monitor and drop the records" },
+        { "id": "dry-run-first", "label": "--recover reports only; --recover --apply performs removals" }
+      ],
+      "required": true
+    },
+    {
+      "id": "stop-during-sleep",
+      "prompt": "Q6 — Stop while `sleeping` (output already torn down, workspaces parked)",
+      "description": "During sleep the output does not exist; the ledger holds a parked-workspace record keyed by install ID.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Stop during sleep is trivially clean: no output to remove; keep the parked record so the next Session for that iPad restores its workspaces; bye{stopped}. No special UI.",
+      "recommendedOptionIds": ["keep-parked"],
+      "options": [
+        { "id": "keep-parked", "label": "Nothing to remove; keep the parked record for the next Session; bye{stopped}" },
+        { "id": "unpark-on-stop", "label": "Explicit stop during sleep also restores parked workspaces and drops the record" }
+      ],
+      "required": true
+    }
+  ]
+}

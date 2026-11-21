@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PROTOTYPE — Sidecarchy bar widget + panel (direction A)</title>
+<style>
+  /* PROTOTYPE — throwaway. Literal values mirror the active Omarchy theme on the
+     reference machine; production QML binds Color.* / Style.* instead. */
+  :root{
+    --bg:#011627; --fg:#d6deeb; --accent:#82aaff; --urgent:#ef5350; --muted:#575656;
+    --border:#82aaff; --dim:#8f949c; /* Qt.darker(fg,1.5) */
+    --fill-n:rgba(214,222,235,.04); --fill-h:rgba(214,222,235,.08);
+    --fill-s:rgba(214,222,235,.18); --fill-p:rgba(214,222,235,.22);
+    --radius:0px; /* Style.cornerRadius = decoration:rounding = 0 */
+    --font:"JetBrainsMono Nerd Font","JetBrainsMono NF",monospace;
+    --caption:10px; --small:11px; --body:12px; --subtitle:13px; --title:14px; --heading:16px; --icon:14px; --icon-lg:18px;
+    --row:28px; --ctrl:28px;
+    --z-panel:10; --z-chooser:20;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:#000;color:var(--fg);font:var(--body)/1.35 var(--font);}
+  button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+  button:focus-visible,[tabindex]:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+
+  /* ---- desktop stage ---- */
+  .stage{min-height:100vh;background:
+    radial-gradient(1200px 600px at 30% 40%, #0b2a45 0%, #000 70%);}
+  .bar{height:26px;background:var(--bg);display:flex;align-items:center;justify-content:space-between;padding:0 8px;border-bottom:1px solid rgba(130,170,255,.15)}
+  .bar .ws{display:flex;gap:2px}
+  .bar .ws span{width:20px;height:18px;display:grid;place-items:center;font-size:11px;color:var(--dim)}
+  .bar .ws span.active{color:var(--fg);background:var(--fill-s)}
+  .bar .right{display:flex;align-items:center;gap:6px;height:100%}
+  .bar .tray{display:flex;gap:10px;color:var(--dim);font-size:13px}
+  .bar .clock{color:var(--fg);font-size:12px;margin-left:8px}
+
+  /* ---- bar widget ---- */
+  .widget{height:100%;display:flex;align-items:center;gap:5px;padding:0 6px;font-size:13px;color:var(--fg)}
+  .widget:hover{background:var(--fill-h)}
+  .widget[aria-expanded="true"]{background:var(--fill-s)}
+  .widget .g{font-size:13px;line-height:1}
+  .widget .lbl{font-size:11px;color:var(--fg)}
+  .widget.dim .g{color:var(--dim)}
+  .widget.accent .g{color:var(--accent)}
+  .widget.urgent .g,.widget.urgent .lbl{color:var(--urgent)}
+  .widget .dot{width:4px;height:4px;background:var(--accent);border-radius:50%;animation:blink 1.2s ease-out infinite}
+  @keyframes blink{0%,100%{opacity:.2}50%{opacity:1}}
+
+  /* ---- panel ---- */
+  .panel{position:absolute;right:8px;top:30px;width:392px;background:var(--bg);color:var(--fg);
+    border:1px solid var(--border);border-radius:var(--radius);z-index:var(--z-panel);
+    box-shadow:0 12px 40px rgba(0,0,0,.6);display:flex;flex-direction:column;max-height:calc(100vh - 60px)}
+  .panel[hidden]{display:none}
+  .panel .scroll{overflow:auto;min-height:0}
+  .hero{display:flex;align-items:center;gap:12px;padding:14px 14px 12px}
+  .hero .ico{font-size:22px;line-height:1;width:28px;text-align:center}
+  .hero .ico.accent{color:var(--accent)} .hero .ico.urgent{color:var(--urgent)} .hero .ico.dim{color:var(--dim)}
+  .hero .txt{flex:1;min-width:0}
+  .hero .t{font-size:var(--title);font-weight:600;letter-spacing:0}
+  .hero .s{font-size:var(--small);color:var(--dim);margin-top:2px;text-wrap:pretty}
+  .hero .s.urgent{color:var(--urgent)}
+  .hero .s b{color:var(--fg);font-weight:500}
+  .progress{height:1px;background:var(--fill-s);overflow:hidden;margin:0 14px}
+  .progress i{display:block;height:100%;width:35%;background:var(--accent);animation:slide 1.1s cubic-bezier(.16,1,.3,1) infinite}
+  @keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(300%)}}
+
+  /* toggle (ToggleSwitch) */
+  .toggle{width:34px;height:18px;border:1px solid rgba(214,222,235,.35);position:relative;flex:none;background:var(--fill-n)}
+  .toggle::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;background:var(--dim);transition:transform .18s cubic-bezier(.16,1,.3,1),background .18s}
+  .toggle[aria-checked="true"]{border-color:var(--accent);background:rgba(130,170,255,.18)}
+  .toggle[aria-checked="true"]::after{transform:translateX(16px);background:var(--accent)}
+  .toggle[aria-disabled="true"]{opacity:.4;cursor:not-allowed}
+  .toggle.busy::after{background:var(--accent);opacity:.6}
+
+  .sep{height:1px;background:rgba(214,222,235,.12);margin:0 14px}
+  .sect{display:flex;align-items:center;justify-content:space-between;padding:10px 14px 4px}
+  .sect h2{margin:0;font-size:var(--caption);font-weight:600;color:var(--dim);letter-spacing:0;text-transform:none}
+  .sect .act{font-size:var(--small);color:var(--accent);display:flex;align-items:center;gap:6px}
+  .sect .act .age{color:var(--dim)}
+  .sect .act:hover{text-decoration:underline}
+
+  /* rows (CursorSurface) */
+  .rows{padding:2px 6px 6px;display:flex;flex-direction:column}
+  .row{display:flex;align-items:center;gap:8px;height:var(--row);padding:0 8px;background:transparent}
+  .row:hover,.row.cursor{background:var(--fill-h)}
+  .row.selected{background:var(--fill-s)}
+  .row .tg{width:16px;text-align:center;font-size:13px;color:var(--dim)}
+  .row .name{flex:1;min-width:96px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .row .meta{font-size:var(--caption);color:var(--dim);white-space:nowrap}
+  .badge{font-size:var(--caption);color:var(--dim);border:1px solid rgba(214,222,235,.2);padding:0 5px;line-height:15px;white-space:nowrap}
+  .badge.q{color:var(--fg);border-color:rgba(214,222,235,.35)}
+  .row .btn{font-size:var(--small);padding:0 8px;height:20px;line-height:20px;background:var(--fill-n);border:1px solid rgba(214,222,235,.18)}
+  .row .btn:hover{background:var(--fill-h)} .row .btn.primary{color:var(--accent);border-color:rgba(130,170,255,.5)}
+  .row .btn:disabled{opacity:.4;cursor:default}
+  .row .chk{color:var(--accent);font-size:13px}
+  .skel{height:var(--row);display:flex;align-items:center;gap:8px;padding:0 8px}
+  .skel i{display:block;height:10px;background:var(--fill-h)}
+  .skel i:nth-child(1){width:16px} .skel i:nth-child(2){width:46%} .skel i:nth-child(3){width:18%;margin-left:auto}
+  .empty{padding:10px 14px 12px;color:var(--dim);font-size:var(--small)}
+  .empty b{color:var(--fg);font-weight:500}
+
+  /* kv (session) */
+  .kv{padding:2px 14px 8px;display:grid;grid-template-columns:auto 1fr;gap:2px 14px;font-size:var(--small)}
+  .kv dt{color:var(--dim);margin:0} .kv dd{margin:0;overflow-wrap:anywhere}
+  .kv dd.urgent{color:var(--urgent)}
+
+  /* notice (conditions) */
+  .notice{margin:8px 14px 4px;padding:10px 12px;border:1px solid rgba(214,222,235,.18);background:var(--fill-n);display:flex;gap:10px}
+  .notice.urgent{border-color:rgba(239,83,80,.55)}
+  .notice .ni{font-size:16px;line-height:1.2;width:18px;text-align:center}
+  .notice.urgent .ni{color:var(--urgent)} .notice .ni.dim{color:var(--dim)}
+  .notice .nt{flex:1;min-width:0}
+  .notice .nt b{display:block;font-weight:600;font-size:var(--body)}
+  .notice .nt p{margin:2px 0 0;color:var(--dim);font-size:var(--small)}
+  .notice code{display:block;margin-top:6px;padding:5px 7px;background:rgba(0,0,0,.35);border:1px solid rgba(214,222,235,.12);font-size:var(--small);color:var(--fg);white-space:pre-wrap;overflow-wrap:anywhere}
+  .notice .na{display:flex;gap:6px;margin-top:8px}
+  .abtn{font-size:var(--small);padding:0 9px;height:22px;line-height:22px;border:1px solid rgba(214,222,235,.22);background:var(--fill-n)}
+  .abtn:hover{background:var(--fill-h)} .abtn.primary{color:var(--accent);border-color:rgba(130,170,255,.5)}
+  .abtn.danger{color:var(--urgent);border-color:rgba(239,83,80,.5)}
+
+  /* settings */
+  details.settings{margin:2px 0 0}
+  details.settings summary{list-style:none;display:flex;align-items:center;justify-content:space-between;padding:10px 14px;cursor:pointer;color:var(--dim);font-size:var(--caption);font-weight:600}
+  details.settings summary::-webkit-details-marker{display:none}
+  details.settings summary:hover{background:var(--fill-n)}
+  details.settings summary .chev{transition:transform .18s cubic-bezier(.16,1,.3,1);font-size:12px}
+  details[open].settings summary .chev{transform:rotate(90deg)}
+  .field{display:grid;grid-template-columns:1fr 150px;align-items:center;gap:10px;padding:0 14px;height:30px;font-size:var(--small)}
+  .field label{color:var(--fg)}
+  .field .hint{display:block;color:var(--dim);font-size:var(--caption)}
+  .seg{display:flex;border:1px solid rgba(214,222,235,.18);height:22px}
+  .seg button{flex:1;font-size:var(--caption);color:var(--dim)}
+  .seg button:hover{background:var(--fill-h)}
+  .seg button[aria-pressed="true"]{background:var(--fill-s);color:var(--fg)}
+  .dd{height:22px;border:1px solid rgba(214,222,235,.18);background:var(--fill-n);display:flex;align-items:center;justify-content:space-between;padding:0 8px;font-size:var(--small);width:100%}
+  .dd:hover{background:var(--fill-h)}
+  .dd .c{color:var(--dim);font-size:10px}
+  .field .toggle{justify-self:end}
+  .settings-note{padding:4px 14px 12px;color:var(--dim);font-size:var(--caption)}
+  .footer{display:flex;gap:6px;padding:8px 14px 12px;justify-content:flex-end}
+
+  /* ---- chooser (prototype chrome) ---- */
+  .chooser{position:fixed;left:0;right:0;bottom:0;z-index:var(--z-chooser);background:rgba(0,0,0,.85);backdrop-filter:blur(6px);border-top:1px solid rgba(214,222,235,.15);padding:8px 12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  .chooser .lab{font-size:var(--caption);color:var(--dim);margin-right:6px}
+  .chooser button{font-size:var(--small);padding:3px 8px;border:1px solid rgba(214,222,235,.2);color:var(--dim)}
+  .chooser button[aria-pressed="true"]{color:var(--fg);border-color:var(--accent);background:rgba(130,170,255,.15)}
+  .chooser .sp{flex:1}
+  .chooser .k{font-size:var(--caption);color:var(--dim)}
+  /* widget strip across all states */
+  .strip{position:absolute;left:12px;top:44px;display:flex;flex-direction:column;gap:6px;font-size:var(--caption);color:var(--dim)}
+  .strip .r{display:flex;align-items:center;gap:8px}
+  .strip .r .w{height:22px;background:var(--bg);display:flex;align-items:center;padding:0 6px;gap:5px;border:1px solid rgba(214,222,235,.1)}
+  .strip .r .w .g{font-size:13px} .strip .r .w .lbl{font-size:11px;color:var(--fg)}
+  .strip .r .w.dim .g{color:var(--dim)} .strip .r .w.accent .g{color:var(--accent)} .strip .r .w.urgent .g,.strip .r .w.urgent .lbl{color:var(--urgent)}
+  .strip .r .n{width:110px}
+  @media (prefers-reduced-motion: reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="bar">
+    <div class="ws"><span class="active">1</span><span>2</span><span>3</span><span>7</span></div>
+    <div class="right">
+      <div class="tray"><span>󰖩</span><span>󰂯</span><span>󰕾</span><span>󰁹</span></div>
+      <button class="widget" id="widget" aria-expanded="true" aria-haspopup="dialog" title="Sidecarchy"></button>
+      <span class="clock">Wed 09 · 14:02</span>
+    </div>
+  </div>
+
+  <aside class="strip" id="strip" aria-label="Bar widget across states"></aside>
+
+  <section class="panel" id="panel" role="dialog" aria-label="Sidecarchy">
+    <div class="scroll" id="content"></div>
+  </section>
+</div>
+
+<nav class="chooser" aria-label="Prototype state chooser">
+  <span class="lab">STATE</span>
+  <span id="chips"></span>
+  <span class="sp"></span>
+  <span class="k">↑↓ move · Enter act · Esc close · click widget to reopen</span>
+</nav>
+
+<script>
+/* ---------- fixtures ---------- */
+const RECEIVERS = {
+  ipadWifi:{key:'a1f6…9c', name:"Shuv's iPad", transport:'wifi', addr:'10.0.0.42:9000', installId:'a1f6…9c', pv:2, known:true, last:true},
+  ipadUsb: {key:'udid:00008103', name:"Shuv's iPad", transport:'usb', udid:'00008103-…', installId:'a1f6…9c', known:true},
+  legacy:  {key:'addr:10.0.0.77:9000', name:'iPad mini', transport:'wifi', addr:'10.0.0.77:9000', installId:null, pv:1, known:false},
+};
+const LIST_FULL=[RECEIVERS.ipadWifi,RECEIVERS.ipadUsb,RECEIVERS.legacy];
+
+const STATES = {
+  idle:        {label:'idle', w:{cls:'dim',g:'󰍹'}, hero:{ico:'󰍹',cls:'dim',t:'Sidecarchy',s:'Not connected · <b>Shuv\'s iPad</b> selected'}, toggle:'off', list:LIST_FULL, sel:'ipadWifi', age:'12 s ago'},
+  scanning:    {label:'scanning', w:{cls:'dim',g:'󰍹',dot:true}, hero:{ico:'󰍹',cls:'dim',t:'Sidecarchy',s:'Scanning for receivers…'}, toggle:'off', list:'skeleton', age:'now'},
+  notfound:    {label:'not found', w:{cls:'dim',g:'󰍹'}, hero:{ico:'󰍹',cls:'dim',t:'Sidecarchy',s:'<b>Shuv\'s iPad</b> not found — rescan'}, toggle:'disabled', list:[RECEIVERS.legacy], age:'3 s ago', notfound:true},
+  connecting:  {label:'connecting', w:{cls:'dim',g:'󰍹',lbl:'…'}, hero:{ico:'󰍹',cls:'accent',t:'Connecting',s:'<b>Shuv\'s iPad</b> · Wi-Fi · 10.0.0.42:9000'}, toggle:'busy', progress:true, list:LIST_FULL, sel:'ipadWifi', session:{state:'connecting',rx:"Shuv's iPad · Wi-Fi",out:'—',enc:'—',since:'0:02'}},
+  streaming:   {label:'streaming', w:{cls:'accent',g:'󰍺'}, hero:{ico:'󰍺',cls:'accent',t:'Streaming',s:'<b>Shuv\'s iPad</b> · Wi-Fi · 2732×2048 @2 · 30 fps'}, toggle:'on', list:LIST_FULL, sel:'ipadWifi', collapsed:true, session:{state:'streaming',rx:"Shuv's iPad · Wi-Fi · 10.0.0.42:9000 · verified",out:'OD-a1f6 · 2732×2048 @2 · right of DP-1',enc:'NVENC · 30 fps target · 29.7 delivered · 18 Mbps',since:'12:41'}},
+  unverified:  {label:'streaming · unverified', w:{cls:'accent',g:'󰍺'}, hero:{ico:'󰍺',cls:'accent',t:'Streaming',s:'<b>iPad mini</b> · Wi-Fi · 2048×1536 @2 · <span class="badge q">󰋗 unverified</span>'}, toggle:'on', list:LIST_FULL, sel:'legacy', collapsed:true, session:{state:'streaming',rx:'iPad mini · Wi-Fi · 10.0.0.77:9000 · identity unverified (no install ID)',out:'OD-mini · 2048×1536 @2 · right of DP-1',enc:'x264 · 30 fps target · 28.9 delivered · 12 Mbps',since:'1:03'}},
+  sleeping:    {label:'sleeping', w:{cls:'dim',g:'󰤄'}, hero:{ico:'󰤄',cls:'dim',t:'Asleep',s:'<b>Shuv\'s iPad</b> locked · display removed, workspaces parked'}, toggle:'on', list:LIST_FULL, sel:'ipadWifi', collapsed:true, session:{state:'sleeping',rx:"Shuv's iPad · Wi-Fi",out:'removed · 7, 8 parked on DP-1',enc:'paused',since:'14:20'}},
+  retrying:    {label:'retrying', w:{cls:'dim',g:'󰑐',lbl:'3'}, hero:{ico:'󰑐',cls:'dim',t:'Retrying',s:'<b>Shuv\'s iPad</b> unreachable · attempt 3 · next in 4 s'}, toggle:'on', progress:true, list:LIST_FULL, sel:'ipadWifi', collapsed:true, session:{state:'retrying',rx:"Shuv's iPad · Wi-Fi · 10.0.0.42:9000",out:'OD-a1f6 kept',enc:'paused',since:'0:19'}},
+  ended:       {label:'ended · refused', w:{cls:'urgent',g:'󰅙'}, hero:{ico:'󰅙',cls:'urgent',t:'Ended',s:'Receiver refused the connection'}, toggle:'off', list:LIST_FULL, sel:'ipadWifi', notice:{cls:'urgent',ico:'󰅙',b:'Session ended: receiver refused',p:'The OpenDisplay app may not be open on the iPad. Reconnect rescans and uses the same receiver.',acts:[['Reconnect','primary'],['Open logs','']]}},
+  mismatch:    {label:'ended · identity mismatch', w:{cls:'urgent',g:'󰅙'}, hero:{ico:'󰅙',cls:'urgent',t:'Ended',s:'Identity mismatch'}, toggle:'off', list:LIST_FULL, sel:'ipadWifi', notice:{cls:'urgent',ico:'󰅙',b:'Session ended: identity mismatch',p:'The receiver at 10.0.0.42 answered with a different install ID than Shuv\'s iPad. Nothing was displayed. Rescan and pick again.',acts:[['Rescan','primary'],['Open logs','']]}},
+  stale:       {label:'stale display', w:{cls:'dim',g:'󰍹',lbl:'!'}, hero:{ico:'󰍹',cls:'dim',t:'Sidecarchy',s:'Not connected · <b>Shuv\'s iPad</b> selected'}, toggle:'off', list:LIST_FULL, sel:'ipadWifi', notice:{cls:'',ico:'󰀦',b:'Stale display OD-a1f6 is still present',p:'A previous session ended without cleanup. Recover removes it; nothing else is touched.',acts:[['Recover','primary']]}},
+  unresponsive:{label:'unresponsive', w:{cls:'urgent',g:'󰀦'}, hero:{ico:'󰀦',cls:'urgent',t:'Session unresponsive',s:'sidecarchy-session is running but not answering'}, toggle:'disabled', list:LIST_FULL, sel:'ipadWifi', collapsed:true, notice:{cls:'urgent',ico:'󰀦',b:'Session unresponsive',p:'The backend unit is active but the control socket did not answer after 10 attempts. Stop ends the unit; the display will be removed on next start.',acts:[['Stop session','danger'],['Open logs','']]}},
+  external:    {label:'external session', w:{cls:'dim',g:'󰌾'}, hero:{ico:'󰌾',cls:'dim',t:'External session',s:'opendisplay-hypr is running outside Sidecarchy (pid 48122)'}, toggle:'disabled', list:null, notice:{cls:'',ico:'󰌾',b:'External session running',p:'Started from a terminal. Sidecarchy will not attach to it or stop it. Stop it there (Ctrl-C) to use the panel.',acts:[['Re-check','']]}},
+  missing:     {label:'backend missing', w:{cls:'dim',g:'󰀦'}, hero:{ico:'󰀦',cls:'dim',t:'Backend not installed',s:'opendisplay-hypr was not found on PATH'}, toggle:'disabled', list:null, notice:{cls:'',ico:'󰀦',b:'Install the backend',p:'Sidecarchy drives a native sender that Omarchy does not install for you.',code:'git clone https://github.com/shuv/opendisplay-hypr && cd opendisplay-hypr/packaging/arch && makepkg -si',acts:[['Re-check','primary'],['Copy command','']]}},
+  incompatible:{label:'backend incompatible', w:{cls:'urgent',g:'󰀦'}, hero:{ico:'󰀦',cls:'urgent',t:'Backend incompatible',s:'opendisplay-hypr 0.1.0 speaks proto 0 · Sidecarchy needs 1'}, toggle:'disabled', list:null, notice:{cls:'urgent',ico:'󰀦',b:'Upgrade the backend',p:'The installed backend predates the control protocol this plugin uses.',code:'cd opendisplay-hypr && git pull && cd packaging/arch && makepkg -si',acts:[['Re-check','primary'],['Copy command','']]}},
+};
+const ORDER=['idle','scanning','notfound','connecting','streaming','unverified','sleeping','retrying','ended','mismatch','stale','unresponsive','external','missing','incompatible'];
+
+/* ---------- render ---------- */
+let current='idle', cursor=0, panelOpen=true;
+const $=s=>document.querySelector(s);
+const esc=s=>s; // fixtures are trusted
+
+function widgetHTML(w){
+  return `<span class="g">${w.g}</span>${w.dot?'<span class="dot"></span>':''}${w.lbl?`<span class="lbl">${w.lbl}</span>`:''}`;
+}
+function renderWidget(){
+  const w=STATES[current].w, el=$('#widget');
+  el.className='widget '+w.cls; el.innerHTML=widgetHTML(w); el.setAttribute('aria-expanded',String(panelOpen));
+}
+function renderStrip(){
+  $('#strip').innerHTML=ORDER.map(k=>{const w=STATES[k].w;return `<div class="r"><span class="n">${STATES[k].label}</span><span class="w ${w.cls}">${widgetHTML(w)}</span></div>`}).join('');
+}
+function toggleHTML(t){
+  const on=t==='on'||t==='busy', dis=t==='disabled';
+  return `<button class="toggle ${t==='busy'?'busy':''}" role="switch" aria-checked="${on}" aria-disabled="${dis}" aria-label="${on?'Disconnect':'Connect'}" data-act="toggle"></button>`;
+}
+function rowsHTML(st){
+  if(st.list==='skeleton') return `<div class="rows">${[0,1,2].map(()=>'<div class="skel"><i></i><i></i><i></i></div>').join('')}</div>`;
+  if(!st.list) return '';
+  if(st.list.length===0) return `<div class="empty">No receivers found. Open <b>OpenDisplay</b> on the iPad, or plug it in.</div>`;
+  const sel=st.sel&&RECEIVERS[st.sel];
+  return `<div class="rows" role="listbox" aria-label="Receivers">`+st.list.map((r,i)=>{
+    const isSel=sel&&r.key===sel.key, streaming=isSel&&/streaming|sleeping|retrying|connecting/.test(current);
+    const tg=r.transport==='usb'?'󰕓':'󰖩';
+    const meta=r.transport==='usb'?'USB':r.addr;
+    const badges=[
+      r.last?'<span class="badge">last used</span>':'',
+      (!r.installId)?'<span class="badge q" title="No install ID advertised; identity cannot be verified after connecting">󰋗 unverified</span>':'',
+      (r.installId&&st.list.filter(x=>x.installId===r.installId).length>1)?'<span class="badge" title="Same install ID over another transport">same device</span>':''
+    ].join('');
+    const action= streaming?`<span class="chk" aria-label="Streaming">󰄬</span>`
+      : isSel?`<button class="btn primary" data-act="connect" ${st.toggle==='disabled'?'disabled':''}>Connect</button>`
+      : `<button class="btn" data-act="select" data-key="${r.key}">Select</button>`;
+    return `<div class="row ${isSel?'selected':''} ${i===cursor?'cursor':''}" role="option" aria-selected="${!!isSel}" tabindex="${i===cursor?0:-1}" data-i="${i}">
+      <span class="tg" title="${r.transport==='usb'?'USB':'Wi-Fi'}">${tg}</span>
+      <span class="name" title="${meta}">${r.name}</span>${badges}${action}</div>`;
+  }).join('')+`</div>`;
+}
+function noticeHTML(n){
+  if(!n) return '';
+  return `<div class="notice ${n.cls}"><span class="ni ${n.cls?'':'dim'}">${n.ico}</span><div class="nt"><b>${n.b}</b><p>${n.p}</p>${n.code?`<code>${n.code}</code>`:''}<div class="na">${n.acts.map(([l,c])=>`<button class="abtn ${c}">${l}</button>`).join('')}</div></div></div>`;
+}
+function sessionHTML(s){
+  if(!s) return '';
+  return `<div class="sect"><h2>Session</h2><button class="act" data-act="logs">Open logs</button></div>
+  <dl class="kv"><dt>State</dt><dd>${s.state}</dd><dt>Receiver</dt><dd>${s.rx}</dd><dt>Output</dt><dd>${s.out}</dd><dt>Encoder</dt><dd>${s.enc}</dd><dt>Since</dt><dd>${s.since}</dd></dl>`;
+}
+function settingsHTML(st){
+  if(st.list===null) return '';
+  const live=/streaming|sleeping|retrying|connecting/.test(current);
+  return `<div class="sep"></div><details class="settings" ${st.settingsOpen?'open':''}><summary><span>Settings · Shuv's iPad</span><span class="chev">󰅂</span></summary>
+    <div class="field"><label>Position</label><button class="dd" aria-haspopup="listbox">Right of DP-1 <span class="c">󰅀</span></button></div>
+    <div class="field"><label>Scale</label><div class="seg"><button aria-pressed="true">Auto</button><button>1×</button><button>2×</button></div></div>
+    <div class="field"><label>Encoder</label><div class="seg"><button aria-pressed="true">Auto</button><button>NVENC</button><button>x264</button></div></div>
+    <div class="field"><label>Frame rate</label><div class="seg"><button>15</button><button>24</button><button aria-pressed="true">30</button></div></div>
+    <div class="field"><label>Bitrate</label><div class="seg"><button aria-pressed="true">Auto</button><button>8</button><button>12</button><button>18</button></div></div>
+    <div class="field"><label>Show cursor</label><button class="toggle" role="switch" aria-checked="true" aria-label="Show cursor"></button></div>
+    <div class="settings-note">${live?'Changes apply to the next connection.':'Saved per receiver. Position and scale are remembered by the backend.'}</div>
+  </details>`;
+}
+function renderPanel(){
+  const st=STATES[current];
+  const h=st.hero;
+  let html=`<div class="hero"><span class="ico ${h.cls}">${h.ico}</span><div class="txt"><div class="t">${h.t}</div><div class="s ${h.cls==='urgent'?'urgent':''}">${h.s}</div></div>${toggleHTML(st.toggle)}</div>`;
+  if(st.progress) html+=`<div class="progress"><i></i></div>`;
+  html+=noticeHTML(st.notice);
+  html+=sessionHTML(st.session);
+  if(st.list!==null){
+    const collapsed=st.collapsed&&!st.listOpen;
+    html+=`<div class="sep"></div><div class="sect"><h2>Receivers${collapsed?' · 3':''}</h2><span class="act">${st.age?`<span class="age">${st.age}</span>`:''}<button class="act" data-act="${collapsed?'expand':'rescan'}">${collapsed?'Show':'󰍉 Rescan'}</button></span></div>`;
+    if(!collapsed) html+=rowsHTML(st);
+    if(st.notfound) html+=`<div class="empty"><b>Shuv's iPad</b> is not in this scan. Sidecarchy will not connect to a different receiver.</div>`;
+  }
+  html+=settingsHTML(st);
+  if(st.list===null) html+=`<div class="footer"><button class="abtn" data-act="logs">Open logs</button></div>`;
+  $('#content').innerHTML=html;
+  $('#panel').hidden=!panelOpen;
+}
+function renderChips(){
+  $('#chips').innerHTML=ORDER.map(k=>`<button data-state="${k}" aria-pressed="${k===current}">${STATES[k].label}</button>`).join('');
+}
+function setState(k){ current=k; cursor=0; try{history.replaceState(null,'','?state='+k)}catch(e){} render(); }
+function render(){ renderWidget(); renderPanel(); renderChips(); }
+
+/* ---------- interaction ---------- */
+document.addEventListener('click',e=>{
+  const chip=e.target.closest('[data-state]'); if(chip){setState(chip.dataset.state);return;}
+  if(e.target.closest('#widget')){panelOpen=!panelOpen;render();return;}
+  const act=e.target.closest('[data-act]'); if(!act) return;
+  const a=act.dataset.act;
+  if(a==='toggle'){ if(act.getAttribute('aria-disabled')==='true') return; setState(act.getAttribute('aria-checked')==='true'?'idle':'connecting'); }
+  else if(a==='connect') setState('connecting');
+  else if(a==='rescan') setState('scanning');
+  else if(a==='expand'){ STATES[current].listOpen=true; renderPanel(); }
+  else if(a==='select'){ const r=Object.entries(RECEIVERS).find(([,v])=>v.key===act.dataset.key); if(r){STATES[current].sel=r[0]; renderPanel();} }
+  else if(a==='logs'){ alert('journalctl --user -u sidecarchy-session -f'); }
+});
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){ panelOpen=false; render(); return; }
+  const rows=[...document.querySelectorAll('.row')]; if(!rows.length) return;
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){ e.preventDefault(); cursor=(cursor+(e.key==='ArrowDown'?1:-1)+rows.length)%rows.length; renderPanel(); document.querySelector('.row.cursor')?.focus(); }
+  if(e.key==='Enter'){ const b=rows[cursor].querySelector('button'); b&&b.click(); }
+});
+setTimeout(()=>{ if(current==='scanning') setState('idle'); },0);
+const qs=new URLSearchParams(location.search).get('state'); if(qs&&STATES[qs]) current=qs;
+renderStrip(); render();
+</script>
+</body>
+</html>

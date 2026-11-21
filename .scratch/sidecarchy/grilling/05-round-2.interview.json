@@ -1,0 +1,65 @@
+{
+  "stage": "interview",
+  "title": "Sidecarchy — Control and status protocol (round 2)",
+  "goalSlug": "sidecarchy-05",
+  "questions": [
+    {
+      "id": "connections",
+      "prompt": "Q10 — Multiple connections on the control socket",
+      "description": "Round 1 settled Lease = an open connection. There is one Controller, but a debugging client (e.g. `socat - UNIX-CONNECT:…`) or a brief overlap during shell restart could produce a second connection.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Accept any number of same-user connections; every event is broadcast to all; commands are accepted from any; the Lease is held while ≥1 connection is open. hello is sent to each new connection followed by a full state.",
+      "recommendedOptionIds": ["multi-broadcast"],
+      "options": [
+        { "id": "multi-broadcast", "label": "Accept many; broadcast events to all; lease = ≥1 open connection" },
+        { "id": "single-only", "label": "Accept exactly one; refuse extra connections with an error line then close" },
+        { "id": "multi-readonly-extra", "label": "Accept many, but only the first connection may send stop" }
+      ],
+      "required": true
+    },
+    {
+      "id": "lease-flags",
+      "prompt": "Q11 — How the lease is switched on and tuned",
+      "description": "The lease must not affect a plain CLI run. The Controller always launches with the control socket.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "--control-socket [PATH] enables the socket AND the lease together (one flag, one mode: 'controlled'); --lease-grace <seconds> (default 30) tunes it; --lease-grace 0 disables the lease while keeping the socket, for debugging.",
+      "recommendedOptionIds": ["one-flag-plus-grace"],
+      "options": [
+        { "id": "one-flag-plus-grace", "label": "--control-socket enables socket + lease; --lease-grace <s> (default 30, 0 = off)" },
+        { "id": "separate-flags", "label": "--control-socket and --lease are independent flags" },
+        { "id": "always-lease", "label": "No grace flag; 30 s hard-coded" }
+      ],
+      "required": true
+    },
+    {
+      "id": "features",
+      "prompt": "Q12 — What `hello.features` advertises",
+      "description": "Used by the Controller to grey out UI (e.g. NVENC option) without probing, and by the spec to describe compatibility.",
+      "answerMode": "multi-custom",
+      "recommendedAnswer": "Advertise transports available at build/runtime (wifi, usb), encoders that probe OK at startup (nvenc, x264, vaapi when it lands), and protocol capabilities (stats, stop). Keep it a flat string list.",
+      "recommendedOptionIds": ["transports", "encoders", "proto-caps"],
+      "options": [
+        { "id": "transports", "label": "Transports: wifi, usb" },
+        { "id": "encoders", "label": "Encoders that probed OK: nvenc, x264, (vaapi later)" },
+        { "id": "proto-caps", "label": "Protocol capabilities: stats, stop" },
+        { "id": "compositor", "label": "Compositor/Hyprland version string" },
+        { "id": "none", "label": "No features list — proto number only" }
+      ],
+      "required": true
+    },
+    {
+      "id": "spec-home",
+      "prompt": "Q13 — Where the protocol contract is written down for the build",
+      "description": "The map's destination is an approved spec; the wire contract will need a durable home the Rust and QML sides both read.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "docs/CONTROL-PROTOCOL.md in this repo, versioned by `proto`, written as part of the spec hand-off (not now).",
+      "recommendedOptionIds": ["docs-md"],
+      "options": [
+        { "id": "docs-md", "label": "docs/CONTROL-PROTOCOL.md in this repo, versioned by proto" },
+        { "id": "in-spec-only", "label": "Only inside the spec document" },
+        { "id": "json-schema", "label": "JSON Schema files under docs/protocol/ plus a short md" }
+      ],
+      "required": false
+    }
+  ]
+}

@@ -1,0 +1,116 @@
+{
+  "stage": "interview",
+  "title": "Sidecarchy — Lifecycle UX matrix (round 1)",
+  "goalSlug": "sidecarchy-11",
+  "questions": [
+    {
+      "id": "shell-events",
+      "prompt": "Q1 — Shell events: hot reload · omarchy-restart-shell / shell crash · plugin disable · plugin remove · logout",
+      "description": "Derived from: keepLoaded Controller survives hot reload; Backend is a transient unit with a 30 s lease; unit is BindsTo=graphical-session.target.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Hot reload → nothing visible; stream continues; widget rebinds. Shell restart/crash → stream continues; new Controller reattaches (250 ms→2 s backoff) and the widget shows the live state; if the shell is away > 30 s the Backend stops cleanly (output removed) and the returning widget shows a dim 'Session ended: shell was away' with Reconnect. Disable or remove while streaming → no stop is sent (indistinguishable from restart); the lease ends the stream within 30 s, output removed, nothing else. Logout → unit gets SIGTERM → clean stop.",
+      "recommendedOptionIds": ["as-derived"],
+      "options": [
+        { "id": "as-derived", "label": "As derived (reload: nothing · restart: reattach · disable/remove: lease ends it in ≤30 s · logout: clean stop)" },
+        { "id": "stop-on-destroy", "label": "Send stop in Component.onDestruction — ends the stream on every shell restart too" },
+        { "id": "longer-lease-for-restart", "label": "Same shape but raise the lease to 60 s so slow restarts never end the stream" }
+      ],
+      "required": true
+    },
+    {
+      "id": "failure-events",
+      "prompt": "Q2 — Failure events: Backend crash (SIGKILL / panic) · Controller QML failure · Backend unresponsive",
+      "description": "On a Backend death the unit fails, the socket closes, and a Managed output may remain.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Backend crash → Controller sees socket close + unit inactive/failed → runs --recover automatically (safe: the lock is free) → widget shows urgent 'Session crashed · display removed' with Open logs and Reconnect; the parked-workspace record is kept. Controller failure → treated like a shell restart (lease protects the stream). Unresponsive (unit active, 10 failed connects) → 'Session unresponsive' with Stop session (systemctl --user stop) and Open logs; never auto-kill.",
+      "recommendedOptionIds": ["auto-recover"],
+      "options": [
+        { "id": "auto-recover", "label": "Auto --recover after a crash; urgent notice with logs + Reconnect; unresponsive offers Stop only" },
+        { "id": "manual-recover", "label": "Never auto-recover; show a Recover action instead" },
+        { "id": "auto-restart", "label": "Also auto-start a new Session after a crash (one attempt)" }
+      ],
+      "required": true
+    },
+    {
+      "id": "receiver-events",
+      "prompt": "Q3 — Receiver events: iPad lock (sleep) · wake · app closed (closing) · unreachable (network drop, out of range) · identity mismatch",
+      "description": "Backend facts: sleep tears down the output and parks workspaces; wake recreates and restores; redial every 1 s; the output is kept while redialing; the Session ends after 10 s disconnected (grace) or 3 refusals.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Lock → sleeping: widget moon, toggle stays on, hero 'Asleep · display removed, workspaces parked'. Wake → streaming again, no user action. App closed → ended{receiver_closed} shown DIM (a normal user action, not an error), toggle off, Reconnect offered. Unreachable → retrying with attempt count and progress line, output kept, toggle on; after the 10 s grace → ended{receiver_withdrawn} dim, output removed, Reconnect. Refused ×3 → ended{receiver_refused} urgent with the 'is OpenDisplay open?' hint. Identity mismatch → ended{identity_mismatch} urgent, no output ever created, Rescan.",
+      "recommendedOptionIds": ["as-derived"],
+      "options": [
+        { "id": "as-derived", "label": "As derived (closed/withdrawn = dim; refused/mismatch = urgent; sleep keeps toggle on)" },
+        { "id": "all-ends-urgent", "label": "Every ended reason is urgent" },
+        { "id": "longer-retry", "label": "Same, but raise the disconnect grace to 30 s before giving up" }
+      ],
+      "required": true
+    },
+    {
+      "id": "desktop-events",
+      "prompt": "Q4 — Desktop events: Hyprland config reload · monitor hot-plug · system suspend/resume",
+      "description": "Backend already reapplies its output on configreloaded and recreates it if its own output is removed; other monitors changing only affects relative placement.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Config reload → Backend reapplies placement; no UX. Hot-plug of another monitor → Backend re-evaluates placement relative to the configured anchor; no UX beyond the Session block's Output row updating. Suspend/resume → the iPad typically drops → the unreachable path above; nothing special.",
+      "recommendedOptionIds": ["no-special-ux"],
+      "options": [
+        { "id": "no-special-ux", "label": "No special UX; rely on Backend reapply and the unreachable path" },
+        { "id": "anchor-lost-notice", "label": "Also show a notice when the anchor monitor disappears and the output falls back" }
+      ],
+      "required": true
+    },
+    {
+      "id": "notifications",
+      "prompt": "Q5 — Omarchy notifications",
+      "description": "Third-party plugins cannot reach the shell's notifications service through the facade; `notify-send` (D-Bus) reaches the in-shell daemon like any app.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Notify only on unexpected ends — crash, lease_expired, receiver_withdrawn, receiver_refused, identity_mismatch — via notify-send with the same wording as the panel notice. Never on connect, sleep, wake, or user-initiated disconnect.",
+      "recommendedOptionIds": ["unexpected-only"],
+      "options": [
+        { "id": "unexpected-only", "label": "Unexpected ends only, via notify-send" },
+        { "id": "none", "label": "No notifications; the widget glyph is enough" },
+        { "id": "all-transitions", "label": "Notify on connect and every end" }
+      ],
+      "required": true
+    },
+    {
+      "id": "multi-monitor",
+      "prompt": "Q6 — Multi-monitor widget instances",
+      "description": "Omarchy creates one widget instance per screen. The Controller (service) is the single owner of scans, --capabilities, --recover, the Socket, and the IpcHandler.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Widgets are pure views bound to the Controller; no widget instance launches any process. Panel open/close is per-screen; the Controller exposes `panelOpen` per screen only via the built-in summon routing (focused monitor). No election needed.",
+      "recommendedOptionIds": ["controller-only"],
+      "options": [
+        { "id": "controller-only", "label": "Controller owns everything; widgets are views (no election)" },
+        { "id": "primary-widget", "label": "Elect the primary-monitor widget to own process launches" }
+      ],
+      "required": true
+    },
+    {
+      "id": "omarchy-drift",
+      "prompt": "Q7 — Omarchy version drift (installed 4.0.0.alpha predates the pinned commit's facade layer)",
+      "description": "The Controller relies on `bar.shell.serviceFor(ownId)` and `updateEntryInline`; older shells lack the facade.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "The spec pins the Omarchy commit/version it targets (the pinned research commit or newer). At load the Controller feature-detects `updateEntryInline` and `serviceFor`; if absent it shows a single 'Omarchy too old — update Omarchy' condition (widget muted, panel notice) and does nothing else. No dual code paths.",
+      "recommendedOptionIds": ["pin-and-detect"],
+      "options": [
+        { "id": "pin-and-detect", "label": "Pin the target Omarchy version; feature-detect and show 'Omarchy too old'" },
+        { "id": "support-both", "label": "Support both facade and pre-facade shells" },
+        { "id": "ignore", "label": "Assume current Omarchy; no detection" }
+      ],
+      "required": true
+    },
+    {
+      "id": "acceptance",
+      "prompt": "Q8 — Acceptance matrix for the spec",
+      "description": "This is the last open ticket; the acceptance matrix was fog to be 'assembled last'.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Fold it into this ticket's answer: one row per event above with the observable outcome (widget, panel, iPad, Hyprland outputs/workspaces, ledger, unit state) as the pass criterion, plus the package install/remove and CLI-unchanged checks. The spec hand-off carries it verbatim.",
+      "recommendedOptionIds": ["fold-in"],
+      "options": [
+        { "id": "fold-in", "label": "Fold the acceptance matrix into this ticket's answer" },
+        { "id": "separate-ticket", "label": "Open one more ticket for it" }
+      ],
+      "required": true
+    }
+  ]
+}

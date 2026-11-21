@@ -1,0 +1,90 @@
+{
+  "stage": "interview",
+  "title": "Sidecarchy — UI surface and settings (round 2: decisions from the prototype)",
+  "goalSlug": "sidecarchy-09",
+  "questions": [
+    {
+      "id": "primary-action",
+      "prompt": "Q1 — Primary Connect/Disconnect control",
+      "description": "Prototype: a ToggleSwitch in the hero acts on the selected receiver (Bluetooth-panel style); rows carry Select / Connect buttons too.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "As prototyped: hero toggle is the primary control on the selected receiver; row buttons select or connect a different one.",
+      "recommendedOptionIds": ["hero-toggle"],
+      "options": [
+        { "id": "hero-toggle", "label": "Hero toggle + row buttons (as prototyped)" },
+        { "id": "hero-button", "label": "Hero shows a labelled Connect / Disconnect button instead of a toggle" },
+        { "id": "rows-only", "label": "No hero control; only per-row Connect / Disconnect" }
+      ],
+      "required": true
+    },
+    {
+      "id": "list-collapse",
+      "prompt": "Q2 — Receivers list while a Session exists",
+      "description": "Prototype collapses the list to 'Receivers · 3 — Show' once connecting/streaming/sleeping/retrying.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Collapse while a Session exists (as prototyped); Show expands it without affecting the Session.",
+      "recommendedOptionIds": ["collapse"],
+      "options": [
+        { "id": "collapse", "label": "Collapse while a Session exists (as prototyped)" },
+        { "id": "always-show", "label": "Always show the list" }
+      ],
+      "required": true
+    },
+    {
+      "id": "session-block",
+      "prompt": "Q3 — Session details block",
+      "description": "Prototype: State / Receiver / Output / Encoder / Since as a key-value list under the hero, with Open logs.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Keep the five rows (as prototyped); the hero line already carries the short form.",
+      "recommendedOptionIds": ["five-rows"],
+      "options": [
+        { "id": "five-rows", "label": "Five rows: State, Receiver, Output, Encoder, Since (as prototyped)" },
+        { "id": "hero-only", "label": "Drop the block; hero line only, details behind Open logs" },
+        { "id": "add-stats", "label": "Five rows plus a live stats row (fps delivered, encode ms, queue)" }
+      ],
+      "required": true
+    },
+    {
+      "id": "badges",
+      "prompt": "Q4 — Row badges",
+      "description": "Prototype badges: 'last used', 'same device', '󰋗 unverified'.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Keep all three as worded.",
+      "recommendedOptionIds": ["keep"],
+      "options": [
+        { "id": "keep", "label": "Keep all three as worded" },
+        { "id": "drop-same-device", "label": "Drop 'same device'; keep 'last used' and 'unverified'" },
+        { "id": "rename", "label": "Keep but reword — type the wording" }
+      ],
+      "required": true
+    },
+    {
+      "id": "widget-glyphs",
+      "prompt": "Q5 — Bar widget glyph set (left strip in the prototype)",
+      "description": "monitor (idle), monitor + dot (scanning), monitor + '…' (connecting), dual-monitor accent (streaming), moon (sleeping), refresh + count (retrying), close-circle urgent (ended), monitor + '!' (stale), alert (unresponsive / missing / incompatible), lock (external).",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Keep as prototyped.",
+      "recommendedOptionIds": ["keep"],
+      "options": [
+        { "id": "keep", "label": "Keep as prototyped" },
+        { "id": "glyph-only", "label": "Glyph only, never a label/count next to it" },
+        { "id": "always-label", "label": "Always show a short text label next to the glyph" }
+      ],
+      "required": true
+    },
+    {
+      "id": "settings-controls",
+      "prompt": "Q6 — Settings controls and precedence note",
+      "description": "Prototype: Position as a dropdown; Scale / Encoder / Frame rate / Bitrate as segmented buttons; Show cursor as a toggle; note reads 'Changes apply to the next connection' while a Session exists, else 'Saved per receiver. Position and scale are remembered by the backend.'",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "As prototyped. Precedence: shell.json inline settings are the user's intent and win; the Backend's devices.toml is updated from them at Connect so plain-CLI runs see the same layout.",
+      "recommendedOptionIds": ["as-prototyped-shell-wins"],
+      "options": [
+        { "id": "as-prototyped-shell-wins", "label": "As prototyped; shell.json wins and is pushed into devices.toml at Connect" },
+        { "id": "backend-wins", "label": "As prototyped; devices.toml wins, panel shows what the Backend remembers" },
+        { "id": "all-dropdowns", "label": "Use dropdowns for every field" }
+      ],
+      "required": true
+    }
+  ]
+}

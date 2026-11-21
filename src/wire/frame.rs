@@ -113,6 +113,40 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     }
 }
 
+/// Cancellation-safe frame reader.
+///
+/// `read_frame` keeps header/body progress in locals, so dropping its future
+/// mid-frame (e.g. when another `select!` branch wins) loses consumed bytes
+/// and desynchronises the stream. `FrameReader` keeps partial data in its own
+/// buffer, so `next` may be dropped and called again at any point.
+#[derive(Debug)]
+pub struct FrameReader<R> {
+    reader: R,
+    decoder: FrameDecoder,
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    pub fn new(reader: R, limits: LengthLimits) -> Self {
+        Self {
+            reader,
+            decoder: FrameDecoder::new(limits),
+        }
+    }
+
+    /// Read the next frame. Cancel-safe: `read_buf` either appends bytes to
+    /// the internal buffer or does nothing.
+    pub async fn next(&mut self) -> Result<Bytes, FrameError> {
+        loop {
+            if let Some(frame) = self.decoder.next_frame()? {
+                return Ok(frame);
+            }
+            if self.reader.read_buf(&mut self.decoder.buf).await? == 0 {
+                return Err(FrameError::Closed);
+            }
+        }
+    }
+}
+
 /// Incremental decoder for tests and for draining a byte buffer.
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
@@ -251,5 +285,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&got[..], payload);
+    }
+
+    #[tokio::test]
+    async fn frame_reader_survives_cancellation_mid_frame() {
+        let (mut a, b) = duplex(64);
+        let payload = hello_payload();
+        let wire = encode_frame(&payload);
+        let mut reader = FrameReader::new(b, LengthLimits::receiver_to_sender());
+        // Header only, then cancel the pending read.
+        tokio::io::AsyncWriteExt::write_all(&mut a, &wire[..4])
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), reader.next())
+                .await
+                .is_err()
+        );
+        tokio::io::AsyncWriteExt::write_all(&mut a, &wire[4..])
+            .await
+            .unwrap();
+        assert_eq!(&reader.next().await.unwrap()[..], payload);
+        drop(a);
+        assert!(reader.next().await.unwrap_err().is_closed());
     }
 }

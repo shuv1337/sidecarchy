@@ -276,6 +276,13 @@ mod tests {
         let frame = test_pattern(64, 32, 2);
         assert_eq!(frame.stride, 256);
         assert_eq!(frame.bgra.len(), 64 * 32 * 4);
-        assert!(frame.bgra.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        assert!(
+            frame
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255)
+        );
     }
 }

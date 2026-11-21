@@ -13,8 +13,8 @@ use tokio::io::AsyncRead;
 
 use crate::transport::{WriterHandle, spawn_writer};
 use crate::wire::{
-    FrameError, Hello, Inbound, InputEvent, LengthLimits, MIN_SUPPORTED_PEER, Outbound,
-    PROTOCOL_VERSION, PingHealth, encode_control, parse_inbound, read_frame,
+    FrameError, FrameReader, Hello, Inbound, InputEvent, LengthLimits, MIN_SUPPORTED_PEER,
+    Outbound, PROTOCOL_VERSION, PingHealth, encode_control, parse_inbound,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -554,6 +554,8 @@ impl Session {
         R: AsyncRead + Unpin,
         H: SessionHandler,
     {
+        // Cancel-safe: the ticker branch routinely wins mid-frame.
+        let mut frames = FrameReader::new(&mut read, LengthLimits::receiver_to_sender());
         let mut ticker = tokio::time::interval(Duration::from_millis(50));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let actions = self.machine.handle(Event::Connected, Instant::now());
@@ -563,7 +565,7 @@ impl Session {
 
         loop {
             tokio::select! {
-                frame = read_frame(&mut read, LengthLimits::receiver_to_sender()) => {
+                frame = frames.next() => {
                     match frame {
                         Ok(payload) => {
                             let now = Instant::now();
@@ -658,7 +660,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::{Hello, Touch, TouchPhase, encode_frame};
+    use crate::wire::{Hello, Touch, TouchPhase, encode_frame, read_frame};
 
     fn hello(w: u32, h: u32) -> Hello {
         Hello {
@@ -1041,6 +1043,54 @@ mod tests {
             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
         let _ = server.await;
+        assert_eq!(handler.hellos, vec![(2732, 2048)]);
+    }
+    #[tokio::test]
+    async fn loopback_split_hello_survives_session_ticker() {
+        // Regression: the 50 ms session ticker used to cancel a half-read
+        // frame, so the JSON body was then parsed as a length header.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let hello = br#"{"type":"hello","pixelsWide":2732,"pixelsHigh":2048,"scale":2,"id":"FAKE-3","pv":3}"#;
+            let wire = encode_frame(hello);
+            tokio::io::AsyncWriteExt::write_all(&mut sock, &wire[..4])
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::io::AsyncWriteExt::write_all(&mut sock, &wire[4..])
+                .await
+                .unwrap();
+            // Pings may precede the welcome while the hello is in flight.
+            loop {
+                let frame = read_frame(&mut sock, LengthLimits::sender_to_receiver())
+                    .await
+                    .unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+                if v["type"] == "welcome" {
+                    break;
+                }
+                assert_eq!(v["type"], "ping");
+            }
+            sock
+        });
+
+        let stream = crate::transport::dial_timeout(addr, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let mut session = Session::new(SessionConfig::default());
+        let mut handler = TestHandler {
+            hellos: Vec::new(),
+            rebuilds: Vec::new(),
+            sleeping: 0,
+        };
+        let run = session.run(stream, &mut handler);
+        tokio::select! {
+            _ = run => {}
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+        server.await.unwrap();
         assert_eq!(handler.hellos, vec![(2732, 2048)]);
     }
 }

@@ -18,7 +18,7 @@ pub use demux::{
     validate_outbound_control,
 };
 pub use frame::{
-    FrameDecoder, FrameError, LengthLimits, MAX_RECEIVER_TO_SENDER_PAYLOAD,
+    FrameDecoder, FrameError, FrameReader, LengthLimits, MAX_RECEIVER_TO_SENDER_PAYLOAD,
     MAX_SENDER_TO_RECEIVER_PAYLOAD, MIN_PAYLOAD, encode_frame, read_frame, write_frame,
 };
 pub use msg::{

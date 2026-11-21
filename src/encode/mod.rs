@@ -27,8 +27,10 @@ pub fn capture_to_bgra(frame: &crate::capture::RawFrame, mut bgra: Vec<u8>) -> R
                 target.copy_from_slice(source);
             }
             crate::capture::PixelFormat::Xbgr8888 | crate::capture::PixelFormat::Abgr8888 => {
-                for (src, dst) in source.chunks_exact(4).zip(target.chunks_exact_mut(4)) {
-                    dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
+                let (src, _) = source.as_chunks::<4>();
+                let (dst, _) = target.as_chunks_mut::<4>();
+                for (src, dst) in src.iter().zip(dst) {
+                    *dst = [src[2], src[1], src[0], src[3]];
                 }
             }
         }

@@ -15,11 +15,12 @@ use crate::compositor::hypr::layout::{
 use crate::compositor::hypr::{HyprCompositor, OutputGuard};
 use crate::compositor::{Compositor, CompositorEvent, OutputHandle, WorkspaceSnapshot};
 use crate::config::{Config, DevicePreference, DevicePreferences, EncoderKind};
+use crate::control::{EncoderInfo, OutputInfo, Position, Status};
 use crate::encode::{Encoder, FfmpegEncoder, capture_to_bgra, select_backend};
 use crate::input::pointer::{PointerConfig, VirtualPointer};
 use crate::input::{self, PencilPhase, TouchPhase};
 use crate::session::{SenderHealth, SessionHandler};
-use crate::state::{ManagedOutput, StateStore};
+use crate::state::{ManagedOutput, StateStore, SweepPlan};
 use crate::telemetry::{log_phone_stats, unix_millis, video_prefix};
 use crate::transport::WriterHandle;
 use crate::wire::{self, Hello};
@@ -171,6 +172,8 @@ impl SessionHandler for RuntimeHandler {
     }
 }
 
+const REMOVE_READBACK_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub struct Runtime {
     tx: mpsc::UnboundedSender<RuntimeEvent>,
     join: tokio::task::JoinHandle<()>,
@@ -182,6 +185,7 @@ impl Runtime {
         compositor: HyprCompositor,
         state: StateStore,
         usb: Option<UsbIdentity>,
+        status: Status,
     ) -> Result<(Self, RuntimeHandler)> {
         let shared = Arc::new(Shared::new());
         let (tx, rx) = mpsc::unbounded_channel();
@@ -200,6 +204,7 @@ impl Runtime {
             state,
             shared: Arc::clone(&shared),
             usb,
+            status,
             output: None,
             guard: None,
             capture: None,
@@ -238,6 +243,7 @@ struct RuntimeActor {
     state: StateStore,
     shared: Arc<Shared>,
     usb: Option<UsbIdentity>,
+    status: Status,
     output: Option<OutputHandle>,
     guard: Option<OutputGuard>,
     capture: Option<CaptureSession>,
@@ -325,6 +331,7 @@ impl RuntimeActor {
             &handle.name,
         ));
         self.output = Some(handle);
+        self.publish_output();
         self.hello = Some(hello.clone());
         self.start_pipeline(&hello)?;
 
@@ -352,6 +359,7 @@ impl RuntimeActor {
         self.compositor
             .resize(self.output.as_mut().expect("output"), &spec)
             .await?;
+        self.publish_output();
         self.stop_pipeline();
         self.hello = Some(hello.clone());
         self.shared.idr_requested.fetch_add(1, Ordering::AcqRel);
@@ -374,6 +382,7 @@ impl RuntimeActor {
         self.stop_pipeline();
         self.compositor.remove(&output).await?;
         let output = self.output.take().expect("output retained until remove");
+        self.publish_output();
         self.state.clear_output(&output.name)?;
         if let Some(mut guard) = self.guard.take() {
             guard.disarm();
@@ -382,10 +391,42 @@ impl RuntimeActor {
         Ok(())
     }
 
+    fn publish_output(&self) {
+        self.status
+            .set_output(self.output.as_ref().map(|output| OutputInfo {
+                name: output.name.clone(),
+                width: output.spec.width,
+                height: output.spec.height,
+                scale: output.spec.scale,
+                position: Position {
+                    x: output.spec.x,
+                    y: output.spec.y,
+                },
+            }));
+    }
+
+    /// Removal is only reported once the compositor no longer lists the
+    /// output. On failure the ledger entry is kept for the next sweep.
+    async fn confirm_removed(&self, name: &str) -> Result<()> {
+        let deadline = Instant::now() + REMOVE_READBACK_TIMEOUT;
+        loop {
+            let live = self.compositor.live_outputs().await?;
+            if !live.iter().any(|output| output.name == name) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("output {name} is still present after removal");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     async fn teardown(&mut self) -> Result<()> {
         self.stop_pipeline();
         if let Some(output) = self.output.take() {
             self.compositor.remove(&output).await?;
+            self.confirm_removed(&output.name).await?;
+            self.publish_output();
             self.state.clear_output(&output.name)?;
             if let Some(mut guard) = self.guard.take() {
                 guard.disarm();
@@ -444,15 +485,27 @@ impl RuntimeActor {
         capture_config.max_fps = self.config.fps;
         let capture = capture::start(capture_config)?;
         let rx = capture.frames();
+        let bitrate = self
+            .config
+            .bitrate
+            .unwrap_or_else(|| bitrate_for(video_size));
+        self.status
+            .set_encoder(
+                select_backend(self.config.encoder)
+                    .ok()
+                    .map(|backend| EncoderInfo {
+                        backend: backend.codec_name().to_owned(),
+                        fps_target: self.config.fps,
+                        bitrate,
+                    }),
+            );
         self.encoder = Some(EncoderWorker::spawn(
             rx,
             Arc::clone(&self.shared),
             self.config.encoder,
             video_size,
             self.config.fps,
-            self.config
-                .bitrate
-                .unwrap_or_else(|| bitrate_for(video_size)),
+            bitrate,
             self.config.max_pending_bytes,
         ));
         self.capture = Some(capture);
@@ -770,7 +823,7 @@ fn parse_placement(value: &str) -> Result<Placement> {
     })
 }
 
-pub async fn sweep_stale(compositor: &HyprCompositor, state: &mut StateStore) -> Result<()> {
+pub async fn sweep_stale(compositor: &HyprCompositor, state: &mut StateStore) -> Result<SweepPlan> {
     let live = compositor.live_outputs().await?;
     let sweep = state.plan_sweep(&live);
     for output in &sweep.remove {
@@ -779,7 +832,8 @@ pub async fn sweep_stale(compositor: &HyprCompositor, state: &mut StateStore) ->
     for output in &sweep.skipped {
         tracing::warn!(output = %output.name, "ledger name now belongs to a non-virtual output; leaving it untouched");
     }
-    state.commit_sweep(&sweep)
+    state.commit_sweep(&sweep)?;
+    Ok(sweep)
 }
 
 #[cfg(test)]

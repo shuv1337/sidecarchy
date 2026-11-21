@@ -1,6 +1,7 @@
 pub mod capture;
 pub mod compositor;
 pub mod config;
+pub mod control;
 pub mod encode;
 pub mod input;
 pub mod runtime;

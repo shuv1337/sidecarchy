@@ -33,6 +33,8 @@ pub enum EndReason {
     DialRefused,
     MdnsWithdrawn,
     Cancelled,
+    /// `hello.id` differed from the expected install ID.
+    IdentityMismatch,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +89,11 @@ pub struct SessionConfig {
     pub rotation_debounce: Duration,
     pub refusals_before_give_up: u32,
     pub max_pending_bytes: usize,
+    /// End the session when `hello.id` is present and differs.
+    pub expect_id: Option<String>,
+    /// Apply the refusal and grace limits before the first connection too.
+    /// Off for the plain CLI, which waits for a receiver indefinitely.
+    pub give_up_before_first_connect: bool,
 }
 
 impl Default for SessionConfig {
@@ -102,6 +109,8 @@ impl Default for SessionConfig {
             rotation_debounce: Duration::from_millis(300),
             refusals_before_give_up: 3,
             max_pending_bytes: 2_000_000,
+            expect_id: None,
+            give_up_before_first_connect: false,
         }
     }
 }
@@ -275,13 +284,14 @@ impl Machine {
                 delay: self.config.redial_delay,
             }];
         }
-        if refused && self.ever_connected {
+        let bounded = self.ever_connected || self.config.give_up_before_first_connect;
+        if refused && bounded {
             self.consecutive_refusals = self.consecutive_refusals.saturating_add(1);
             if self.consecutive_refusals >= self.config.refusals_before_give_up {
                 return self.end(EndReason::DialRefused);
             }
         }
-        if self.ever_connected && self.disconnected_since.is_none() {
+        if bounded && self.disconnected_since.is_none() {
             self.disconnected_since = Some(now);
         }
         if let Some(since) = self.disconnected_since
@@ -337,6 +347,11 @@ impl Machine {
     }
 
     fn on_hello(&mut self, hello: Hello, now: Instant) -> Vec<Action> {
+        if let (Some(expected), Some(actual)) = (&self.config.expect_id, &hello.id)
+            && expected != actual
+        {
+            return self.end(EndReason::IdentityMismatch);
+        }
         let geometry = display_geometry(&hello);
         let mut actions = vec![
             Action::Send(Outbound::welcome()),
@@ -434,7 +449,7 @@ impl Machine {
             }
         } else if self.phase != Phase::AwaitingWake
             && let Some(since) = self.disconnected_since
-            && self.ever_connected
+            && (self.ever_connected || self.config.give_up_before_first_connect)
             && now.saturating_duration_since(since) >= self.config.disconnect_grace
         {
             return self.end(EndReason::GraceExpired);
@@ -924,6 +939,70 @@ mod tests {
             third
                 .iter()
                 .any(|a| matches!(a, Action::End(EndReason::DialRefused)))
+        );
+    }
+
+    #[test]
+    fn mismatched_install_id_ends_before_any_display() {
+        let mut m = Machine::new(SessionConfig {
+            expect_id: Some("MINE".into()),
+            ..SessionConfig::default()
+        });
+        let t0 = Instant::now();
+        m.handle(Event::Connected, t0);
+        let actions = m.handle(Event::Inbound(Inbound::Hello(hello(2732, 2048))), t0);
+        assert_eq!(actions, vec![Action::End(EndReason::IdentityMismatch)]);
+        assert_eq!(m.phase(), Phase::Ended);
+    }
+
+    #[test]
+    fn matching_or_absent_install_id_proceeds() {
+        for id in [Some("FAKE-3".to_owned()), None] {
+            let mut m = Machine::new(SessionConfig {
+                expect_id: Some("FAKE-3".into()),
+                ..SessionConfig::default()
+            });
+            let t0 = Instant::now();
+            m.handle(Event::Connected, t0);
+            let mut hlo = hello(2732, 2048);
+            hlo.id = id;
+            let actions = m.handle(Event::Inbound(Inbound::Hello(hlo)), t0);
+            assert!(actions.iter().any(|a| matches!(a, Action::ApplyDisplay(_))));
+        }
+    }
+
+    #[test]
+    fn first_connect_is_unbounded_unless_asked() {
+        let (mut m, t0) = machine();
+        for _ in 0..10 {
+            let a = m.handle(Event::Disconnected { refused: true }, t0);
+            assert!(!a.iter().any(|a| matches!(a, Action::End(_))));
+        }
+        let late = t0 + Duration::from_secs(3600);
+        assert!(m.handle(Event::Tick, late).is_empty());
+
+        let bounded = || {
+            Machine::new(SessionConfig {
+                give_up_before_first_connect: true,
+                ..SessionConfig::default()
+            })
+        };
+        let mut m = bounded();
+        m.handle(Event::Disconnected { refused: true }, t0);
+        m.handle(Event::Disconnected { refused: true }, t0);
+        assert_eq!(
+            m.handle(Event::Disconnected { refused: true }, t0),
+            vec![Action::End(EndReason::DialRefused)]
+        );
+
+        let mut m = bounded();
+        m.handle(Event::Disconnected { refused: false }, t0);
+        assert_eq!(
+            m.handle(
+                Event::Disconnected { refused: false },
+                t0 + Duration::from_secs(10)
+            ),
+            vec![Action::End(EndReason::GraceExpired)]
         );
     }
 

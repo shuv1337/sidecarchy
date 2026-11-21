@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
@@ -85,9 +85,64 @@ pub struct Config {
     /// Select a specific attached iOS device by usbmuxd UDID.
     #[arg(long)]
     pub usb_udid: Option<String>,
+
+    /// Machine-readable output for --list, --capabilities and --recover.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Print the control-protocol hello object and exit.
+    #[arg(long)]
+    pub capabilities: bool,
+
+    /// Remove stale managed outputs left by a crashed session and exit.
+    #[arg(long)]
+    pub recover: bool,
+
+    /// Controlled mode: serve the control socket and honour the lease.
+    /// Defaults to $XDG_RUNTIME_DIR/sidecarchy/control.sock.
+    #[arg(long, value_name = "PATH")]
+    pub control_socket: Option<Option<PathBuf>>,
+
+    /// Seconds without a control connection before a clean stop; 0 disables.
+    #[arg(long, value_name = "SECONDS", default_value_t = crate::control::DEFAULT_LEASE_GRACE_S)]
+    pub lease_grace: u64,
+
+    /// End the session if the receiver's install ID differs.
+    #[arg(long, value_name = "INSTALL_ID")]
+    pub expect_id: Option<String>,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum Command {
+    /// Talk to a running session over its control socket.
+    Ctl {
+        #[arg(value_enum)]
+        action: CtlVerb,
+        /// Control socket path.
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CtlVerb {
+    Status,
+    Stop,
 }
 
 impl Config {
+    /// The control socket path when Controlled mode is requested.
+    pub fn control_socket_path(&self) -> anyhow::Result<Option<PathBuf>> {
+        match &self.control_socket {
+            None => Ok(None),
+            Some(None) => Ok(Some(crate::control::default_socket_path()?)),
+            Some(Some(path)) => Ok(Some(path.clone())),
+        }
+    }
+
     pub fn parse_output(value: &str) -> anyhow::Result<(u32, u32, f64)> {
         let (size, scale) = value
             .split_once('@')

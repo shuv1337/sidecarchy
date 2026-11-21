@@ -299,6 +299,20 @@ impl StateStore {
         self.flush()
     }
 
+    /// True when the ledger has seen this install id before.
+    pub fn knows_install_id(&self, install_id: &str) -> bool {
+        self.doc
+            .associations
+            .iter()
+            .any(|a| a.install_id == install_id)
+            || self.doc.parked.contains_key(install_id)
+            || self
+                .doc
+                .outputs
+                .values()
+                .any(|o| o.device_id.as_deref() == Some(install_id))
+    }
+
     /// The install id previously observed for a USB device, if any.
     pub fn install_id_for_udid(&self, udid: &str) -> Option<&str> {
         self.doc

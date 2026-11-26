@@ -1,5 +1,9 @@
 # Standalone Hyprland sender — validation handoff
 
+This is a historical handoff. The fragmented-frame bug below was fixed in
+`da14dce`. See the [validation record](docs/VALIDATION.md) for current results
+and the [Sidecarchy spec](.scratch/sidecarchy/spec.md) for the plugin work.
+
 Updated: 2026-09-08, 02:28 PDT (America/Los_Angeles).
 
 ## Latest: physical iPad follow-up (02:22–02:27 PDT)

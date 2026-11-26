@@ -1,11 +1,17 @@
-# opendisplay-hypr
+# Sidecarchy
+
+Sidecarchy is an Omarchy plugin in development for using an iPad as a second
+display. The native sender is available now as `opendisplay-hypr`; the Omarchy
+bar widget, panel, and controller are not shipped yet.
 
 `opendisplay-hypr` turns an iPad running the unmodified OpenDisplay iOS app
 into an extended Hyprland display. It talks OpenDisplay protocol v3 directly,
 creates a Hyprland headless output, captures it over Wayland without a portal,
 encodes H.264, and forwards touch input through a Wayland virtual pointer.
 
-Tested target: Arch Linux, Hyprland 0.56.2, FFmpeg 9, NVIDIA RTX 5080. The default frame
+Physical iPad testing was done on Arch Linux with Hyprland 0.56.2, FFmpeg 9,
+and an NVIDIA RTX 5080. See the [validation record](docs/VALIDATION.md) for
+Hyprland 0.57.2 and ARM64 test status. The default frame
 rate is conservatively capped at 30 fps until the capture and conversion bench
 shows at least 55 fps with compositor headroom.
 
@@ -78,5 +84,14 @@ cargo build --release
 cargo test
 cd packaging/arch && makepkg -Csi
 ```
+
+The `-git` package fetches the Sidecarchy source repository and needs access to it.
+
+## Omarchy plugin
+
+The planned plugin ID is `dev.shuv.sidecarchy`. The next step is the Quickshell
+controller and its headless IPC tests, followed by the bar widget and panel.
+See the [plugin spec](.scratch/sidecarchy/spec.md) and
+[backend control protocol](docs/CONTROL-PROTOCOL.md).
 
 Licensed under GPL-3.0-only.

@@ -1,6 +1,21 @@
 # Validation record
 
-Target: Arch Linux, Hyprland 0.56.2, FFmpeg 9.
+Original hardware target: Arch Linux, Hyprland 0.56.2, FFmpeg 9.
+
+## Hyprland 0.57.2 follow-up
+
+- On `shuvmbp` (Arch Linux ARM, FFmpeg 9.1), the sender built natively and
+  captured a 2732×2048 PNG using `ext-image-copy-capture-v1`. The temporary
+  output was removed with no change to existing monitor geometry or workspace
+  mappings.
+- An intermediate compatibility build passed 203 automated tests and the
+  live numbered-workspace move check. The final follow-up handles renamed
+  numbered workspaces and distinguishes the built-in DRM panel from headless
+  outputs using Hyprland's backend metadata. It passed 204 automated tests
+  locally; SSH dropped before that revision could be verified on `shuvmbp`.
+- No real iPad session was run on 0.57.2. Next: build on `shuvmbp`, rerun the
+  live checks, then verify Wi-Fi video, rotation, touch, lock/wake with a
+  window on the iPad workspace, and clean disconnect.
 
 ## Automated
 
@@ -141,12 +156,9 @@ observation and must not be inferred from unit tests:
 - USB app-port access before/after pairing and transport deduplication.
 - `makepkg -Csi` followed by a fresh-shell receiver session.
 
-The checked-in `-git` package points at the intended GitHub repository, which
-is not published yet. `makepkg --printsrcinfo` validates the PKGBUILD metadata;
-staging the current tree as `src/opendisplay-hypr` and running
-`makepkg --noextract -f --noconfirm` completes its build, check, and package
-phases. An exact `makepkg -Csi` cannot fetch its source until that repository
-exists.
+The original `-git` package was validated with `makepkg --printsrcinfo` and
+with a locally staged source tree using `makepkg --noextract -f --noconfirm`.
+A fresh `makepkg -Csi` from the Sidecarchy repository has not been validated.
 VA-API is likewise not accepted in v1: the current CPU-frame encoder path has
 no VAAPI hardware-frame upload context, so auto-selection skips it and explicit
 selection fails closed. NVENC and x264 are validated on the target machine.

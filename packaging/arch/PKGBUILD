@@ -1,19 +1,19 @@
 pkgname=opendisplay-hypr-git
 pkgver=0.1.0.r0.g0000000
 pkgrel=1
-pkgdesc='Native OpenDisplay sender for Hyprland'
-arch=('x86_64')
-url='https://github.com/shuv/opendisplay-hypr'
+pkgdesc='Sidecarchy backend: native OpenDisplay sender for Hyprland'
+arch=('x86_64' 'aarch64')
+url='https://github.com/shuv1337/sidecarchy'
 license=('GPL-3.0-only')
 depends=('hyprland' 'ffmpeg' 'usbmuxd')
 optdepends=('nvidia-utils: NVENC hardware encoding'
             'libimobiledevice: USB pairing diagnostics'
-            'avahi-utils: mDNS discovery fallback'
+            'avahi: mDNS discovery fallback'
             'wayland-utils: Wayland protocol diagnostics')
-makedepends=('cargo' 'git' 'clang')
+makedepends=('cargo' 'git' 'clang' 'pkgconf')
 provides=('opendisplay-hypr')
 conflicts=('opendisplay-hypr')
-source=('git+https://github.com/shuv/opendisplay-hypr.git')
+source=("opendisplay-hypr::git+${url}.git")
 sha256sums=('SKIP')
 
 pkgver() {

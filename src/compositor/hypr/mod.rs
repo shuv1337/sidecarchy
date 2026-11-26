@@ -269,20 +269,15 @@ impl Compositor for HyprCompositor {
     }
 
     async fn restore_workspaces(&self, snapshot: &WorkspaceSnapshot, output: &str) -> Result<()> {
-        let existing: HashSet<String> = self
-            .workspaces()
-            .await?
-            .into_iter()
-            .map(|w| w.name)
-            .collect();
+        let existing = self.workspaces().await?;
         for ws in &snapshot.workspaces {
-            if !existing.contains(ws) {
+            let Some(workspace) = workspace_for_restore(ws, &existing) else {
                 // Empty workspaces are destroyed when the output goes away;
                 // there is nothing to restore and that is not an error.
                 tracing::debug!(workspace = %ws, "workspace no longer exists; skipping restore");
                 continue;
-            }
-            if let Err(err) = self.ctl.move_workspace_to_monitor(ws, output).await {
+            };
+            if let Err(err) = self.ctl.move_workspace_to_monitor(workspace, output).await {
                 tracing::warn!(workspace = %ws, output = %output, error = %err, "failed to restore workspace");
             }
         }
@@ -296,19 +291,28 @@ impl Compositor for HyprCompositor {
     }
 }
 
+fn workspace_for_restore<'a>(
+    address: &str,
+    workspaces: &'a [WorkspaceInfo],
+) -> Option<&'a WorkspaceInfo> {
+    let regular = || workspaces.iter().filter(|w| !w.is_special);
+    // Older parked records contain the display name rather than the address.
+    regular()
+        .find(|w| w.address == address)
+        .or_else(|| regular().find(|w| w.name == address))
+}
+
 /// Workspaces currently assigned to `output`, in report order.
 ///
-/// Pure so the snapshot rule is testable without a compositor. Special
-/// workspaces (negative ids, `special:*` names) are excluded: they are not
-/// owned by a monitor in any meaningful sense and `moveworkspacetomonitor`
-/// does not accept them.
+/// Hyprland 0.57 omits IDs for named workspaces, including `special:*`
+/// workspaces. Keep regular named workspaces, but never park special ones.
 fn snapshot_from(output: &str, workspaces: &[WorkspaceInfo]) -> WorkspaceSnapshot {
     WorkspaceSnapshot {
         output: output.to_string(),
         workspaces: workspaces
             .iter()
-            .filter(|w| w.monitor == output && w.id > 0 && !w.name.starts_with("special:"))
-            .map(|w| w.name.clone())
+            .filter(|w| w.monitor == output && !w.is_special)
+            .map(|w| w.address.clone())
             .collect(),
     }
 }
@@ -402,10 +406,12 @@ mod tests {
     use super::*;
     use crate::compositor::Transform;
 
-    fn ws(id: i64, name: &str, monitor: &str) -> WorkspaceInfo {
+    fn ws(id: impl Into<Option<i64>>, name: &str, monitor: &str) -> WorkspaceInfo {
         WorkspaceInfo {
-            id,
+            id: id.into(),
             name: name.into(),
+            address: name.into(),
+            is_special: name.starts_with("special:"),
             monitor: monitor.into(),
             windows: 0,
         }
@@ -416,6 +422,7 @@ mod tests {
             id: 2,
             name: name.into(),
             description: String::new(),
+            backend: None,
             width: w,
             height: h,
             refresh_hz: 60.0,
@@ -454,13 +461,21 @@ mod tests {
         let all = vec![
             ws(1, "1", "HDMI-A-1"),
             ws(-98, "special:scratchpad", "OD-a"),
+            ws(None, "special:qconsole", "OD-a"),
             ws(7, "7", "OD-a"),
-            ws(8, "8", "OD-a"),
+            ws(None, "notes", "OD-a"),
+            WorkspaceInfo {
+                address: "8".into(),
+                ..ws(8, "Renamed", "OD-a")
+            },
             ws(5, "5", "DP-1"),
         ];
         let snap = snapshot_from("OD-a", &all);
         assert_eq!(snap.output, "OD-a");
-        assert_eq!(snap.workspaces, vec!["7", "8"]);
+        assert_eq!(snap.workspaces, vec!["7", "notes", "8"]);
+        assert_eq!(workspace_for_restore("8", &all).unwrap().name, "Renamed");
+        assert_eq!(workspace_for_restore("Renamed", &all).unwrap().address, "8");
+        assert!(workspace_for_restore("special:qconsole", &all).is_none());
         assert!(!snap.is_empty());
     }
 

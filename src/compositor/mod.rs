@@ -147,6 +147,7 @@ pub struct MonitorInfo {
     pub id: i64,
     pub name: String,
     pub description: String,
+    pub backend: Option<String>,
     /// Physical mode pixels.
     pub width: u32,
     pub height: u32,
@@ -158,8 +159,8 @@ pub struct MonitorInfo {
     pub transform: Transform,
     pub disabled: bool,
     pub focused: bool,
-    /// `(id, name)` of the workspace currently shown, when reported.
-    pub active_workspace: Option<(i64, String)>,
+    /// `(numeric id, name)` of the workspace currently shown, when reported.
+    pub active_workspace: Option<(Option<i64>, String)>,
 }
 
 impl MonitorInfo {
@@ -191,6 +192,9 @@ impl MonitorInfo {
     /// membership in our own ledger, so a false positive cannot cost a real
     /// monitor (see [`crate::state::StateStore::plan_sweep`]).
     pub fn is_virtual(&self) -> bool {
+        if let Some(backend) = &self.backend {
+            return backend == "headless";
+        }
         let d = self.description.trim().to_ascii_lowercase();
         self.name.starts_with("HEADLESS-")
             || d.is_empty()
@@ -202,8 +206,10 @@ impl MonitorInfo {
 /// A workspace as the compositor reports it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkspaceInfo {
-    pub id: i64,
+    pub id: Option<i64>,
     pub name: String,
+    pub address: String,
+    pub is_special: bool,
     pub monitor: String,
     pub windows: u32,
 }
@@ -215,9 +221,7 @@ pub struct WorkspaceInfo {
 pub struct WorkspaceSnapshot {
     /// Output the workspaces were taken from.
     pub output: String,
-    /// Workspace names in the compositor's own identifier form, in report
-    /// order. Names rather than ids because `moveworkspacetomonitor` takes a
-    /// workspace *selector*, and special workspaces have no usable numeric id.
+    /// Regular workspace addresses in compositor report order.
     pub workspaces: Vec<String>,
 }
 
@@ -314,6 +318,7 @@ mod tests {
             id: 0,
             name: name.into(),
             description: desc.into(),
+            backend: None,
             width: w,
             height: h,
             refresh_hz: 60.0,

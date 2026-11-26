@@ -228,6 +228,7 @@ mod tests {
             id: 0,
             name: name.into(),
             description: "Dell Inc. DELL S2722QC".into(),
+            backend: None,
             width: w,
             height: h,
             refresh_hz: 60.0,

@@ -129,15 +129,7 @@ impl Hyprctl {
     /// `hyprctl -j workspaces`.
     pub async fn workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
         let raw: Vec<RawWorkspace> = self.request_json("workspaces").await?;
-        Ok(raw
-            .into_iter()
-            .map(|w| WorkspaceInfo {
-                id: w.id,
-                name: w.name,
-                monitor: w.monitor,
-                windows: w.windows,
-            })
-            .collect())
+        Ok(raw.into_iter().map(RawWorkspace::into_info).collect())
     }
 
     /// `hyprctl output create headless [name]`.
@@ -186,13 +178,22 @@ impl Hyprctl {
         }
     }
 
-    /// Restore a literal workspace name through Hyprland 0.56's Lua dispatcher.
+    /// Restore a workspace through Hyprland's Lua dispatcher.
     /// `/dispatch` wraps its argument in `hl.dispatch(...)` on Lua-configured
-    /// compositors. `name:` prevents names such as `previous` becoming selectors.
-    pub async fn move_workspace_to_monitor(&self, workspace: &str, monitor: &str) -> Result<()> {
+    /// compositors. Hyprland 0.57 rejects `name:` on numbered workspaces;
+    /// named workspaces still need the prefix to avoid selectors like `previous`.
+    pub async fn move_workspace_to_monitor(
+        &self,
+        workspace: &WorkspaceInfo,
+        monitor: &str,
+    ) -> Result<()> {
+        let selector = match workspace.id.filter(|id| *id > 0) {
+            Some(id) => id.to_string(),
+            None => format!("name:{}", workspace.address),
+        };
         self.request_ok(&format!(
-            "/dispatch hl.dsp.workspace.move({{workspace=\"name:{}\", monitor=\"{}\"}})",
-            escape_lua(workspace),
+            "/dispatch hl.dsp.workspace.move({{workspace=\"{}\", monitor=\"{}\"}})",
+            escape_lua(&selector),
             escape_lua(monitor),
         ))
         .await
@@ -301,6 +302,13 @@ struct RawMonitor {
     focused: bool,
     #[serde(default, rename = "activeWorkspace")]
     active_workspace: Option<RawWorkspaceRef>,
+    #[serde(rename = "hardwareDetails")]
+    hardware_details: Option<RawHardwareDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawHardwareDetails {
+    backend: Option<String>,
 }
 
 fn one() -> f64 {
@@ -313,6 +321,7 @@ impl RawMonitor {
             id: self.id,
             name: self.name,
             description: self.description,
+            backend: self.hardware_details.and_then(|hardware| hardware.backend),
             width: self.width,
             height: self.height,
             refresh_hz: self.refresh_rate,
@@ -322,26 +331,52 @@ impl RawMonitor {
             transform: Transform::from_u32(self.transform),
             disabled: self.disabled,
             focused: self.focused,
-            active_workspace: self.active_workspace.map(|w| (w.id, w.name)),
+            active_workspace: self
+                .active_workspace
+                .filter(|w| !w.name.is_empty())
+                .map(|w| (w.id, w.name)),
         }
     }
 }
 
 #[derive(Debug, Deserialize)]
 struct RawWorkspaceRef {
-    id: i64,
+    id: Option<i64>,
     #[serde(default)]
     name: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawWorkspace {
-    id: i64,
+    id: Option<i64>,
     name: String,
+    address: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
     #[serde(default)]
     monitor: String,
     #[serde(default)]
     windows: u32,
+}
+
+impl RawWorkspace {
+    fn into_info(self) -> WorkspaceInfo {
+        let is_special =
+            self.kind.as_deref() == Some("special") || self.name.starts_with("special:");
+        let address = self.address.unwrap_or_else(|| {
+            self.id
+                .filter(|id| *id > 0)
+                .map_or_else(|| self.name.clone(), |id| id.to_string())
+        });
+        WorkspaceInfo {
+            id: self.id,
+            name: self.name,
+            address,
+            is_special,
+            monitor: self.monitor,
+            windows: self.windows,
+        }
+    }
 }
 
 fn runtime_dir() -> Result<PathBuf> {
@@ -355,6 +390,7 @@ fn runtime_dir() -> Result<PathBuf> {
 mod tests {
     use super::*;
     use crate::compositor::MonitorSpec;
+    use tokio::io::{AsyncBufReadExt, BufReader};
 
     fn spec() -> MonitorSpec {
         MonitorSpec {
@@ -369,7 +405,10 @@ mod tests {
         }
     }
 
-    async fn workspace_request(workspace: &str, monitor: &str, reply: &str) -> (String, bool) {
+    async fn workspace_request(workspace_json: &str, monitor: &str, reply: &str) -> (String, bool) {
+        let workspace = serde_json::from_str::<RawWorkspace>(workspace_json)
+            .unwrap()
+            .into_info();
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("ctl.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -386,24 +425,29 @@ mod tests {
             request
         };
         let (result, request) =
-            tokio::join!(ctl.move_workspace_to_monitor(workspace, monitor), server);
+            tokio::join!(ctl.move_workspace_to_monitor(&workspace, monitor), server);
         (request, result.is_ok())
     }
 
     #[tokio::test]
     async fn workspace_restore_uses_lua_dispatch() {
-        let (request, ok) = workspace_request("7", "OD-test", "ok").await;
+        let (request, ok) = workspace_request(
+            r#"{"id":7,"address":"7","name":"Renamed"}"#,
+            "OD-test",
+            "ok",
+        )
+        .await;
         assert!(ok);
         assert_eq!(
             request,
-            r#"/dispatch hl.dsp.workspace.move({workspace="name:7", monitor="OD-test"})"#
+            r#"/dispatch hl.dsp.workspace.move({workspace="7", monitor="OD-test"})"#
         );
     }
 
     #[tokio::test]
     async fn workspace_restore_quotes_literal_names_and_rejects_warnings() {
         let (request, ok) = workspace_request(
-            "work \"notes\"\\draft\n\r",
+            r#"{"address":"work \"notes\"\\draft\n\r","name":"Label"}"#,
             "OD-\"test",
             "warning: Workspace not found",
         )
@@ -443,16 +487,21 @@ mod tests {
                 .into_iter()
                 .find(|w| w.monitor == source && w.windows == 0)
                 .context("temporary source output has no empty workspace")?;
-            ctl.move_workspace_to_monitor(&workspace.name, &target)
-                .await?;
-            let restored = ctl.workspaces().await?;
-            anyhow::ensure!(
-                restored
-                    .iter()
-                    .any(|w| w.name == workspace.name && w.monitor == target),
-                "workspace was not restored to target output: {restored:?}"
-            );
-            Ok::<_, anyhow::Error>(())
+            let mut events = BufReader::new(UnixStream::connect(ctl.event_socket()).await?).lines();
+            ctl.move_workspace_to_monitor(&workspace, &target).await?;
+            // 0.57 destroys the empty workspace immediately after moving it
+            // onto a monitor where it isn't active. The move event survives.
+            let moved = format!("moveworkspace>>{},{target}", workspace.address);
+            tokio::time::timeout(REQUEST_TIMEOUT, async {
+                while let Some(line) = events.next_line().await? {
+                    if line == moved {
+                        return Ok(());
+                    }
+                }
+                bail!("event socket closed before {moved}")
+            })
+            .await
+            .with_context(|| format!("did not observe {moved}"))?
         }
         .await;
         // Attempt both removals even if the operation or the first cleanup fails.
@@ -532,7 +581,30 @@ mod tests {
         assert_eq!(infos[0].logical_size(), (2560, 1440));
         assert!(!infos[0].is_virtual());
         assert!(infos[1].is_virtual());
-        assert_eq!(infos[1].active_workspace, Some((7, "7".to_string())));
+        assert_eq!(infos[1].active_workspace, Some((Some(7), "7".to_string())));
+    }
+
+    #[test]
+    fn monitor_json_accepts_057_workspaces_without_numeric_ids() {
+        let json = r#"[{"id":0,"name":"eDP-1","width":3024,"height":1964,"x":0,"y":0,
+          "disabled":true,"activeWorkspace":{"address":"","type":"","name":""}},
+          {"id":2,"name":"OD-test","width":2732,"height":2048,"x":1512,"y":0,
+          "activeWorkspace":{"address":"notes","type":"normal","name":"notes"}}]"#;
+        let raw: Vec<RawMonitor> = serde_json::from_str(json).unwrap();
+        let infos: Vec<_> = raw.into_iter().map(RawMonitor::into_info).collect();
+        assert_eq!(infos[0].active_workspace, None);
+        assert_eq!(infos[1].active_workspace, Some((None, "notes".into())));
+    }
+
+    #[test]
+    fn workspace_json_accepts_057_workspaces_without_numeric_ids() {
+        let json = r#"[{"id":7,"name":"7","monitor":"OD-test","type":"normal"},
+                       {"name":"notes","monitor":"OD-test","type":"normal"},
+                       {"name":"special:qconsole","monitor":"eDP-1","type":"special"}]"#;
+        let raw: Vec<RawWorkspace> = serde_json::from_str(json).unwrap();
+        assert_eq!(raw[0].id, Some(7));
+        assert_eq!(raw[1].id, None);
+        assert_eq!(raw[2].id, None);
     }
 
     #[test]
@@ -551,5 +623,17 @@ mod tests {
         let info = raw.into_iter().next().unwrap().into_info();
         assert_eq!(info.scale, 1.0);
         assert!(info.is_virtual());
+    }
+
+    #[test]
+    fn monitor_backend_disambiguates_empty_descriptions() {
+        for (backend, virtual_output) in [("drm", false), ("headless", true)] {
+            let json = format!(
+                r#"{{"id":3,"name":"X","width":800,"height":600,"x":0,"y":0,
+                "hardwareDetails":{{"backend":"{backend}"}}}}"#
+            );
+            let raw: RawMonitor = serde_json::from_str(&json).unwrap();
+            assert_eq!(raw.into_info().is_virtual(), virtual_output);
+        }
     }
 }

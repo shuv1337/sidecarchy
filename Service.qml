@@ -40,8 +40,8 @@ Item {
   property bool completed: false
   property int lifecycle: 0
   property bool disposing: false
-  property var lastAdopted: null
   property var pendingSelection: null
+  property var pendingUnitCheck: null
   property var launchedRow: null
   property string managedBackend: ""
   property bool hadHello: false
@@ -52,13 +52,15 @@ Item {
   property int unitPid: 0
   property int failures: 0
   property double lastStatsMs: 0
-  property bool statusProbed: false
+  property double lastWireMs: 0
+  property double statusProbeSentMs: 0
+  property bool statsStatusProbed: false
   property bool scanQueued: false
   property bool resolveQueued: false
   property bool scanOnProbe: false
   property bool stoppingViaUnit: false
-  property bool stopAnswered: false
   property bool confirmingStop: false
+  property bool hasControllerMarker: false
   property var startupMarker: null
 
   function snapshot() {
@@ -88,6 +90,7 @@ Item {
     if (markerPath) {
       try {
         const raw = markerFile.text()
+        hasControllerMarker = raw.length > 0
         if (raw.length <= 2048) {
           const stored = JSON.parse(raw)
           if (stored && stored.schema === 1 && typeof stored.startedMs === "number"
@@ -109,10 +112,8 @@ Item {
 
   function adoptSettings(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return
-    var serialized = JSON.stringify(value)
-    if (serialized === lastAdopted) return
-    lastAdopted = serialized
-    var next = Model.mergeInlineEntry(inlineEntry, value)
+    // This is a complete shell entry, not a local patch. Absence is deletion.
+    var next = Model.mergeInlineEntry({}, value)
     if (JSON.stringify(next) !== JSON.stringify(inlineEntry)) inlineEntry = next
   }
 
@@ -220,17 +221,29 @@ Item {
   }
 
   function checkUnit(callback) {
-    var token = lifecycle
-    return unit.run(["systemctl", "--user", "is-active", unitName], 2000, 4096, function(result) {
-      if (token !== lifecycle) return
-      var text = result.stdout.trim()
-      if ((result.exitCode === 0 || result.exitCode === 3)
-          && ["active", "reloading", "activating", "deactivating", "refreshing"].indexOf(text) !== -1)
-        callback("active")
-      else if ((result.exitCode === 3 || result.exitCode === 4)
-               && ["inactive", "failed", "unknown"].indexOf(text) !== -1)
-        callback("inactive")
-      else callback("unknown")
+    pendingUnitCheck = { token: lifecycle, callback: callback }
+    runPendingUnitCheck()
+  }
+
+  function runPendingUnitCheck() {
+    if (unit.busy || !pendingUnitCheck || disposing) return
+    var request = pendingUnitCheck
+    pendingUnitCheck = null
+    if (request.token !== lifecycle) return
+    unit.run(["systemctl", "--user", "is-active", unitName], 2000, 4096, function(result) {
+      try {
+        if (request.token !== lifecycle) return
+        const text = result.stdout.trim()
+        if ((result.exitCode === 0 || result.exitCode === 3)
+            && ["active", "reloading", "activating", "deactivating", "refreshing"].indexOf(text) !== -1)
+          request.callback("active")
+        else if ((result.exitCode === 3 || result.exitCode === 4)
+                 && ["inactive", "failed", "unknown"].indexOf(text) !== -1)
+          request.callback("inactive")
+        else request.callback("unknown")
+      } finally {
+        runPendingUnitCheck()
+      }
     })
   }
 
@@ -287,6 +300,8 @@ Item {
   function requestConnect() {
     if (["missing", "broken", "incompatible", "external", "unresponsive"].indexOf(phase) !== -1) return phase
     if (phase !== "idle" && phase !== "ended") return "busy"
+    // An older explicit systemctl stop may still be returning after bye.
+    if (stopper.busy || stopEvidence.busy) return "busy"
     if (backend && backend.phase !== "ok") {
       reportBackendProblem(backend.phase)
       return phase
@@ -416,7 +431,7 @@ Item {
   }
 
   function checkAttachUnit() {
-    if (!checkUnit(function(status) {
+    checkUnit(function(status) {
       if (phase !== "attaching") return
       if (status === "inactive") unitGone()
       else if (failures >= 10) unresponsive()
@@ -424,12 +439,20 @@ Item {
         nextAttempt.interval = Math.min(2000, 250 * Math.pow(2, failures - 1))
         nextAttempt.restart()
       }
-    })) retryUnit.restart()
+    })
   }
 
   function unresponsive() {
     phase = "unresponsive"
     notice = condition("unresponsive", "urgent", ["stopUnresponsive", "openLogs"])
+  }
+
+  function socketChunk(generation, frame, chunk) {
+    if (!isGeneration(generation)) return
+    Model.frameChunk(frame, chunk, function(line) {
+      socketLine(generation, line)
+      return isGeneration(generation)
+    })
   }
 
   function socketLine(generation, line) {
@@ -466,13 +489,17 @@ Item {
         sessionPid = doc.pid
       }
       startupMarker = null
-      if (markerPath) markerFile.setText(JSON.stringify({ schema: 1, pid: sessionPid,
-        startedMs: sessionStartedMs, expectedId: expectedId }))
+      if (markerPath) {
+        markerFile.setText(JSON.stringify({ schema: 1, pid: sessionPid, startedMs: sessionStartedMs, expectedId: expectedId }))
+        hasControllerMarker = true
+      }
       hadHello = true
       terminalState = null
       failures = 0
-      lastStatsMs = Date.now()
-      statusProbed = false
+      lastWireMs = Date.now()
+      lastStatsMs = lastWireMs
+      statusProbeSentMs = 0
+      statsStatusProbed = false
       phase = "attached"
       notice = null
       if (launchedRow) {
@@ -481,15 +508,21 @@ Item {
       }
       return
     }
-    if (doc.type === "state") session = doc
-    else if (doc.type === "stats") {
-      stats = doc
-      lastStatsMs = Date.now()
-      statusProbed = false
-      if (phase === "unresponsive" && !stoppingViaUnit) {
-        phase = "attached"
-        notice = null
+    if (doc.type === "state" || doc.type === "stats") {
+      lastWireMs = Date.now()
+      statusProbeSentMs = 0
+    }
+    if (doc.type === "state") {
+      if (!expectsStats(session) && expectsStats(doc)) {
+        // No stats were due before this state. Start its own full window.
+        lastStatsMs = lastWireMs
+        statsStatusProbed = false
       }
+      session = doc
+    } else if (doc.type === "stats") {
+      stats = doc
+      lastStatsMs = lastWireMs
+      statsStatusProbed = false
     } else if (doc.type === "bye") {
       const name = session && session.receiver ? session.receiver.name : null
       const ended = Model.noticeForEnded(doc.reason, { name: name || (selection ? selection.name : null), error: doc.last_error })
@@ -497,7 +530,42 @@ Item {
       // Mark this generation finished before the following peer-close callback.
       ++socketGeneration
       Qt.callLater(root.dropSocket)
-      finishSession(ended, true, true)
+      finishSession(ended, true, doc.reason !== "error")
+    }
+    if (phase === "unresponsive" && notice && notice.reason === "unresponsive"
+        && (doc.type === "stats" || (doc.type === "state" && !expectsStats(session)))) {
+      phase = "attached"
+      notice = null
+    }
+  }
+
+  function expectsStats(wire) {
+    return !!wire && ["streaming", "sleeping", "retrying"].indexOf(wire.state) !== -1
+  }
+
+  function watchdogExpired(now) {
+    return expectsStats(session) ? now - lastStatsMs >= 10000
+      : statusProbeSentMs > 0 && now - statusProbeSentMs >= 5000
+  }
+
+  function pollWatchdog() {
+    if (!handshake) return
+    var now = Date.now()
+    if (watchdogExpired(now)) {
+      // Only idle polls yield to a pending explicit transition.
+      if (!unit.busy) checkUnit(function(status) {
+        if (phase !== "attached" || !watchdogExpired(Date.now())) return
+        if (status === "inactive") unitGone()
+        else unresponsive()
+      })
+    } else if (expectsStats(session)) {
+      // A state reply proves the socket responds, but does not replace stats.
+      if (!statsStatusProbed && now - lastStatsMs >= 5000 && sendSocket("status")) {
+        statusProbeSentMs = now
+        statsStatusProbed = true
+      }
+    } else if (!statusProbeSentMs && now - lastWireMs >= 5000 && sendSocket("status")) {
+      statusProbeSentMs = now
     }
   }
 
@@ -515,9 +583,9 @@ Item {
     if (transitionBusy()) return "busy"
     if (phase !== "attached") return "not-running"
     ++lifecycle
+    clearStopAttempt()
     phase = "stopping"
     notice = null
-    stopAnswered = false
     if (sendSocket("stop")) stopDeadline.restart()
     else stopByUnit()
     return "ok"
@@ -526,9 +594,9 @@ Item {
   function stopUnresponsive() {
     if (phase !== "unresponsive") return
     ++lifecycle
+    clearStopAttempt()
     phase = "stopping"
     notice = null
-    stopAnswered = false
     stopByUnit()
   }
 
@@ -536,43 +604,36 @@ Item {
     if (phase !== "stopping" || stoppingViaUnit) return
     stoppingViaUnit = true
     var token = lifecycle
-    stopper.run(["systemctl", "--user", "stop", unitName], 15000, 4096, function(result) {
+    stopper.run(["systemctl", "--user", "stop", unitName], 15000, 4096, function() {
       if (lifecycle !== token || phase !== "stopping") return
-      stoppingViaUnit = false
-      stopAnswered = result.exitCode === 0 && !result.timedOut
-      stopCheck.restart()
+      checkStopped()
     })
   }
 
   function checkStopped() {
-    if (!checkUnit(function(status) {
+    checkUnit(function(status) {
       if (phase !== "stopping") return
       if (status === "inactive") confirmInactiveStop()
       else {
+        clearStopAttempt()
         phase = "unresponsive"
         notice = condition("stop_failed", "urgent", ["stopUnresponsive", "openLogs"])
       }
-    })) stopCheck.restart()
+    })
   }
 
   function confirmInactiveStop() {
     if (confirmingStop) return
     confirmingStop = true
     stopDeadline.stop()
-    if (stopAnswered) {
-      // A successful systemctl stop may have escalated. Recover still checks
-      // for stale outputs before we display the stopped confirmation.
-      autoRecover("stop")
-      return
-    }
+    // systemctl stop's exit code only tells us whether its job completed.
+    // The transient unit may already have been collected when we ask again.
     var token = lifecycle
     stopEvidence.run(["systemctl", "--user", "show", "--property=Result", "--property=ExecMainCode",
       "--property=ExecMainStatus", unitName], 2000, 4096, function(result) {
       if (token !== lifecycle || phase !== "stopping") return
-      var fields = result.stdout.trim().split("\n")
-      var cleanExit = result.exitCode === 0 && fields.indexOf("Result=success") !== -1
-        && fields.indexOf("ExecMainCode=1") !== -1 && fields.indexOf("ExecMainStatus=0") !== -1
-      autoRecover(cleanExit ? "stop" : "crash")
+      var evidence = Model.classifyStopEvidence(result)
+      autoRecover(evidence === "crashed" ? "crash" : evidence === "stopped" ? "stop" : "stop_unconfirmed")
     })
   }
 
@@ -582,7 +643,7 @@ Item {
 
   function autoRecover(origin, previousEnd) {
     dropSocket()
-    stopDeadline.stop()
+    clearStopAttempt()
     phase = "recovering"
     runRecover(origin, previousEnd)
   }
@@ -602,7 +663,8 @@ Item {
   }
 
   function runRecover(origin, previousEnd) {
-    var command = origin === "connect" || origin === "crash" || origin === "stop" || origin === "launch"
+    var stopRecovery = origin === "stop" || origin === "stop_unconfirmed"
+    var command = stopRecovery || ["connect", "crash", "launch"].indexOf(origin) !== -1
       ? managedBackend : backendCommand
     if (!command || (command !== Model.DEFAULT_BACKEND && !TextSafety.validateBackendPath(command))) {
       unitUnavailable()
@@ -620,6 +682,7 @@ Item {
       var removed = ok && report.removed.length > 0
       var skipped = ok && report.skipped.length > 0
       if (origin === "connect" && ok && !skipped) {
+        clearControllerMarker()
         if (scanning) resolveQueued = true
         else startScan(true)
         return
@@ -631,22 +694,25 @@ Item {
         finishSession(ended, true, ok && !skipped)
         if (skipped || !ok) phase = "stale"
       } else if (!ok || skipped) {
+        resetSession(false)
         phase = "stale"
         notice = condition(skipped ? "stale" : "recover_failed", skipped ? "dim" : "urgent", ["recover", "openLogs"],
           skipped ? report.skipped[0] : null)
-      } else if (origin === "stop") {
-        finishSession(Model.noticeForEnded("stopped", null), false, true)
+      } else if (stopRecovery) {
+        finishSession(Model.noticeForEnded(origin === "stop" ? "stopped" : "stop_unconfirmed", null), false, true)
       } else if (origin === "startup" && startupMarker) {
         finishSession(Model.noticeForEnded("shell_was_away", null), false, true)
       } else if (origin === "launch") {
         finishSession(condition("launch_failed", "urgent", ["recheck", "openLogs"]), false, true)
       } else if (previousEnd) {
+        if (previousEnd.reason === "error") terminalState = null
+        resetSession(true)
         phase = "ended"
         notice = previousEnd
       } else {
+        resetSession(true)
         phase = "idle"
         notice = origin === "manual" ? condition("recovered", "dim", []) : null
-        if (origin === "manual") resetSession(true)
       }
       maybePanelScan()
     })
@@ -662,12 +728,26 @@ Item {
 
   function finishSession(ended, allowNotify, clean) {
     ++lifecycle
-    stopDeadline.stop()
-    stopCheck.stop()
     resetSession(clean)
     notice = ended
     phase = "ended"
     if (allowNotify && Model.shouldNotifyReason(ended.reason)) notifyEnded(ended)
+  }
+
+  function clearStopAttempt() {
+    stopDeadline.stop()
+    stoppingViaUnit = false
+    confirmingStop = false
+  }
+
+  function clearControllerMarker() {
+    startupMarker = null
+    if (!hasControllerMarker || !markerPath) return
+    // FileView can atomically write, but exposes no unlink operation.
+    markerRemoval.run(["rm", "-f", "--", markerPath], 2000, 4096, function(result) {
+      if (result.exitCode !== 0) console.warn("Sidecarchy could not remove its controller marker")
+      else hasControllerMarker = false
+    })
   }
 
   function resetSession(clean) {
@@ -679,16 +759,8 @@ Item {
     sessionPid = 0
     pendingSelection = null
     launchedRow = null
-    stoppingViaUnit = false
-    stopAnswered = false
-    confirmingStop = false
-    if (clean) {
-      startupMarker = null
-      // FileView can atomically write, but exposes no unlink operation.
-      if (markerPath) markerRemoval.run(["rm", "-f", "--", markerPath], 2000, 4096, function(result) {
-        if (result.exitCode !== 0) console.warn("Sidecarchy could not remove its controller marker")
-      })
-    }
+    clearStopAttempt()
+    if (clean) clearControllerMarker()
   }
 
   function catalog(raw) {
@@ -716,7 +788,7 @@ Item {
 
   function notifyEnded(ended) {
     var name = ended.name || translate("receiver.generic")
-    var title = TextSafety.neutralizeMarkup(translate(ended.titleKey, [name]), 200)
+    var title = TextSafety.plainText(translate(ended.titleKey, [name]), 200)
     var body = TextSafety.neutralizeMarkup(translate(ended.bodyKey, [name]), 200)
     Quickshell.execDetached(["notify-send", "--app-name=Sidecarchy", "--urgency=" +
       (ended.tone === "urgent" ? "critical" : "normal"), "--", title, body])
@@ -774,9 +846,11 @@ Item {
       Socket {
         id: peer
         property int generation: 0
+        property var frame: ({ text: "", bytes: 0, skipping: false })
         path: root.socketPath
         parser: SplitParser {
-          onRead: function(line) { root.socketLine(peer.generation, line) }
+          splitMarker: ""
+          onRead: function(chunk) { root.socketChunk(peer.generation, peer.frame, chunk) }
         }
         onError: {
           // Before the first connect, connected may never change. After
@@ -801,13 +875,6 @@ Item {
     onTriggered: root.newSocket()
   }
   Timer {
-    id: retryUnit
-    interval: 100
-    onTriggered: {
-      if (root.phase === "attaching") root.checkAttachUnit()
-    }
-  }
-  Timer {
     id: handshakeDeadline
     interval: 3000
     onTriggered: root.socketLost(root.socketGeneration)
@@ -818,17 +885,14 @@ Item {
     onTriggered: root.stopByUnit()
   }
   Timer {
-    id: stopCheck
-    interval: 100
-    onTriggered: root.checkStopped()
-  }
-  Timer {
     interval: 2000
     repeat: true
     running: root.phase === "unresponsive"
-    onTriggered: root.checkUnit(function(status) {
-      if (root.phase === "unresponsive" && status === "inactive") root.unitGone()
-    })
+    onTriggered: {
+      if (!unit.busy) root.checkUnit(function(status) {
+        if (root.phase === "unresponsive" && status === "inactive") root.unitGone()
+      })
+    }
   }
   Timer {
     interval: 500
@@ -836,22 +900,11 @@ Item {
     running: root.phase === "attached" || root.phase === "stopping"
     onTriggered: {
       if (root.phase === "stopping") {
-        if (!root.stoppingViaUnit && !root.stopAnswered && !root.confirmingStop) root.checkUnit(function(status) {
+        if (!unit.busy && !root.stoppingViaUnit && !root.confirmingStop) root.checkUnit(function(status) {
           if (status === "inactive" && root.phase === "stopping" && !root.stoppingViaUnit)
             root.confirmInactiveStop()
         })
-      } else if (root.handshake) {
-        const silence = Date.now() - root.lastStatsMs
-        if (silence >= 10000) root.checkUnit(function(status) {
-          if (root.phase !== "attached" || Date.now() - root.lastStatsMs < 10000) return
-          if (status === "inactive") root.unitGone()
-          else root.unresponsive()
-        })
-        else if (silence >= 5000 && !root.statusProbed) {
-          root.statusProbed = true
-          root.sendSocket("status")
-        }
-      }
+      } else root.pollWatchdog()
     }
   }
 

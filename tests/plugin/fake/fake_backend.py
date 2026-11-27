@@ -11,6 +11,7 @@ from pathlib import Path
 
 STAGING = Path(os.environ["SIDECARCHY_TEST_DIR"])
 SOCKET = Path(os.environ["XDG_RUNTIME_DIR"]) / "sidecarchy/control.sock"
+CLEAN_EXIT = "Result=success\nExecMainCode=1\nExecMainStatus=0\n"
 
 
 def event(kind, value):
@@ -32,6 +33,15 @@ def file_text(name, default=None):
 def emit(doc):
     print(json.dumps(doc), flush=True)
     return 0
+
+
+def wait_for_gate(path, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists():
+            return True
+        time.sleep(0.01)
+    return False
 
 
 def hello(proto=1):
@@ -56,7 +66,10 @@ def backend(args):
             time.sleep(60)
         return emit(hello(settings.get("proto", 1)))
     if args == ["--list", "--json"]:
-        time.sleep(settings.get("scan_delay", 0))
+        if settings.get("scan_gate"):
+            event("scan-blocked", None)
+            if not wait_for_gate(STAGING / "scan-release", 7):
+                return 1
         return emit(dict(schema=1, receivers=settings.get("receivers", []), errors=dict(wifi=None, usb=None)))
     if args == ["--recover", "--json"]:
         if settings.get("recover_exit", 0):
@@ -68,20 +81,32 @@ def backend(args):
 def systemctl(args):
     if args == ["--user", "is-active", "sidecarchy-session"]:
         status = file_text("unit", "inactive")
+        gate = STAGING / "hold-unit-poll"
+        if gate.exists():
+            gate.unlink()
+            event("unit-poll-blocked", status)
+            if not wait_for_gate(STAGING / "release-unit-poll", 3):
+                return 1
         print(status)
         return 0 if status == "active" else 3
     if args == ["--user", "show", "--property=MainPID", "--value", "sidecarchy-session"]:
         print(file_text("unit-pid", "1") if file_text("unit", "inactive") == "active" else "0")
         return 0
     if args == ["--user", "stop", "sidecarchy-session"]:
-        if config().get("systemctl_stop_fails"):
+        settings = config()
+        if settings.get("systemctl_stop_fails"):
             return 1
+        if "fallback_exit_evidence" in settings:
+            (STAGING / "unit-result").write_text(settings["fallback_exit_evidence"])
         (STAGING / "unit").write_text("inactive")
         (STAGING / "unit-stop").touch()
         return 0
     if args == ["--user", "show", "--property=Result", "--property=ExecMainCode", "--property=ExecMainStatus",
                 "sidecarchy-session"]:
-        print(file_text("unit-result", ""))
+        result = file_text("unit-result")
+        if result is None:
+            return 1  # The transient unit was already collected.
+        print(result)
         return 0
     raise SystemExit(f"unexpected systemctl arguments: {args}")
 
@@ -99,18 +124,21 @@ def encode(doc):
 
 def state(settings):
     name = settings.get("name", "Test iPad")
-    return dict(type="state", state="streaming", since_ms=int(time.time() * 1000),
+    phase = settings.get("wire_state", "streaming")
+    return dict(type="state", state=phase, since_ms=int(time.time() * 1000),
                 receiver=dict(transport="wifi", name=name, address="192.0.2.22:9000", udid=None,
                               install_id="test-install", protocol_version=3),
-                output=dict(name="OD-test", width=2732, height=2048, scale=2, position=dict(x=1920, y=0)),
+                output=dict(name="OD-test", width=2732, height=2048, scale=2, position=dict(x=1920, y=0))
+                if phase == "streaming" else None,
                 encoder=dict(backend="libx264", fps_target=24, bitrate=12000000),
                 lease=dict(attached=True, grace_s=30), last_error=None, attempt=None, next_retry_ms=None)
 
 
 def send_bye(peer, session, reason):
-    ended = session | dict(state="ended", reason=reason, output=None, since_ms=int(time.time() * 1000))
-    peer.sendall(encode(ended) + encode(dict(type="bye", reason=reason, last_error=None)))
+    output = session["output"] if reason == "error" else None
+    ended = session | dict(state="ended", reason=reason, output=output, since_ms=int(time.time() * 1000))
     (STAGING / "unit").write_text("inactive")
+    peer.sendall(encode(ended) + encode(dict(type="bye", reason=reason, last_error=None)))
 
 
 def serve():
@@ -165,6 +193,17 @@ def serve_peer(peer, settings):
         if reason:
             send_bye(peer, session, reason)
             return True
+        if settings.get("oversize_gate") and (STAGING / "start-oversize").exists():
+            (STAGING / "start-oversize").unlink()
+            # Deliberately cross 64 KiB without a newline. The next chunk's
+            # bye-looking suffix is still part of the dropped line.
+            peer.sendall(b"x" * (128 * 1024))
+            event("oversize-partial-sent", None)
+        if settings.get("oversize_gate") and (STAGING / "end-oversize").exists():
+            (STAGING / "end-oversize").unlink()
+            peer.sendall(encode(dict(type="bye", reason="stopped"))
+                         + encode(session | {"receiver": session["receiver"] | {"name": "After overflow"}})
+                         + encode(dict(type="stats", fps=29)))
         now = time.monotonic()
         if not settings.get("silent") and not settings.get("no_stats") and now >= next_stats:
             peer.sendall(encode(dict(type="stats", fps=24, phone=dict(fps=23.5))))
@@ -182,12 +221,12 @@ def serve_peer(peer, settings):
             event("socket", cmd)
             if cmd == {"type": "stop"} and not settings.get("ignore_stop"):
                 if settings.get("no_stop_bye"):
-                    (STAGING / "unit-result").write_text("Result=success\nExecMainCode=1\nExecMainStatus=0\n")
+                    (STAGING / "unit-result").write_text(CLEAN_EXIT)
                     (STAGING / "unit").write_text("inactive")
                 else:
                     send_bye(peer, session, "stopped")
                 return True
-            if cmd == {"type": "status"} and not settings.get("silent"):
+            if cmd == {"type": "status"} and not settings.get("silent") and not settings.get("ignore_status"):
                 peer.sendall(encode(session))
     return True
 

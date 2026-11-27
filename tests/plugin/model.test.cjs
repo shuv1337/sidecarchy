@@ -5,7 +5,7 @@ const model = require('../../lib/Model.js')
 
 const { parseLine, parseList, parseRecover, resolveSelection, isSameDevice, normalizeSettings, mergeInlineEntry,
   findReceiverSettings, upsertReceiverSettings, buildLaunchArgv, deriveView, buildStatusJson,
-  shouldNotifyReason, noticeForEnded, classifyCapabilities } = model
+  shouldNotifyReason, noticeForEnded, classifyCapabilities, frameChunk, classifyStopEvidence } = model
 
 const wifi = (key = 'ipad-1', address = '192.0.2.4:9000') => ({
   transport: 'wifi', key, install_id: key.startsWith('addr:') ? null : key, name: 'My iPad',
@@ -68,6 +68,36 @@ test('NDJSON accepts only known messages, exact terminal reasons, and <=64 KiB i
   }
   for (const state of ['starting', 'connecting', 'streaming', 'sleeping', 'retrying', 'stopping'])
     assert.equal(line(state, { reason: 'stopped' }).reason, undefined)
+})
+
+test('chunk framing bounds a partial line in UTF-8 and resumes only after the overflowing line ends', () => {
+  const frame = { text: '', bytes: 0, skipping: false }
+  const lines = []
+  const feed = (chunk) => frameChunk(frame, chunk, (line) => { lines.push(line) })
+  const prefix = 'é'.repeat(32768)
+  feed(prefix)
+  assert.deepEqual(frame, { text: prefix, bytes: model.MAX_LINE_BYTES, skipping: false })
+  feed('é')
+  assert.deepEqual(frame, { text: '', bytes: 0, skipping: true })
+  feed('{"type":"bye","reason":"stopped"}')
+  assert.deepEqual(lines, [])
+  feed('\n{"type":"st')
+  assert.deepEqual(frame, { text: '{"type":"st', bytes: 11, skipping: false })
+  feed('ats","fps":19}\nignored\n')
+  assert.deepEqual(lines.map(parseLine), [{ type: 'stats', fps: 19, encode_ms: null, queue_bytes: null, phone: null }, null])
+  assert.deepEqual(frame, { text: '', bytes: 0, skipping: false })
+})
+
+test('unit exit evidence distinguishes clean exit, crash and collected or unconfirmed unit', () => {
+  const evidence = (stdout, overrides = {}) => classifyStopEvidence({ stdout, exitCode: 0, ...overrides })
+  const clean = 'Result=success\nExecMainCode=1\nExecMainStatus=0\n'
+  assert.equal(evidence(clean), 'stopped')
+  assert.equal(evidence(clean, { exitCode: 1 }), 'unconfirmed')
+  assert.equal(evidence(clean, { timedOut: true }), 'unconfirmed')
+  assert.equal(evidence('Result=success\nExecMainCode=0\nExecMainStatus=0'), 'unconfirmed')
+  assert.equal(evidence('Result=exit-code\nExecMainCode=1\nExecMainStatus=13'), 'crashed')
+  assert.equal(evidence('Result=timeout\nExecMainCode=2\nExecMainStatus=9'), 'crashed')
+  assert.equal(evidence('Result=exit-code\nExecMainCode=1'), 'unconfirmed')
 })
 
 test('hello version and typed fields in state and stats are sanitized', () => {
@@ -250,6 +280,13 @@ test('synthetic status reports controller phase without stale wire output; attac
   assert.equal(stale.state, 'unresponsive')
   assert.equal(stale.receiver, null)
   assert.equal(stale.scanning, true)
+  const streaming = line('streaming', { receiver: { transport: 'wifi', name: 'iPad' },
+    output: { name: 'OD-test', width: 2560, height: 1440, scale: 2, position: { x: 0, y: 0 } } })
+  const stopping = JSON.parse(buildStatusJson({ phase: 'stopping', session: streaming }))
+  assert.equal(stopping.phase, 'stopping')
+  assert.equal(stopping.state, 'streaming')
+  assert.deepEqual(stopping.output, streaming.output)
+  assert.deepEqual(stopping.receiver, streaming.receiver)
   const notice = noticeForEnded('stopped', null)
   const syntheticEnd = JSON.parse(buildStatusJson({ phase: 'ended', notice }))
   assert.equal(syntheticEnd.reason, 'stopped')
@@ -261,7 +298,8 @@ test('synthetic status reports controller phase without stale wire output; attac
 test('end notices encode exact notification gating, severity and next action; strings exist in catalog', () => {
   const en = require('../../i18n/en.json')
   const reasons = new Map([
-    ['stopped', [false, 'dim']], ['receiver_closed', [false, 'dim']], ['shell_was_away', [false, 'dim']],
+    ['stopped', [false, 'dim']], ['stop_unconfirmed', [false, 'dim']], ['receiver_closed', [false, 'dim']],
+    ['shell_was_away', [false, 'dim']],
     ['lease_expired', [true, 'dim']], ['receiver_withdrawn', [true, 'dim']], ['receiver_refused', [true, 'urgent']],
     ['identity_mismatch', [true, 'urgent']], ['error', [true, 'urgent']], ['crashed', [true, 'urgent']]
   ])
@@ -278,6 +316,8 @@ test('end notices encode exact notification gating, severity and next action; st
   assert.equal(shouldNotifyReason('unknown'), false)
   assert.equal(noticeForEnded('unknown', null), null)
   assert.deepEqual(noticeForEnded('identity_mismatch', null).actions, ['rescan', 'openLogs'])
+  assert.deepEqual(noticeForEnded('error', null).actions, ['recover', 'reconnect', 'openLogs'])
+  assert.deepEqual(noticeForEnded('stop_unconfirmed', null).actions, ['reconnect', 'openLogs'])
   assert.equal(noticeForEnded('crashed', { removed: true }).titleKey, 'end.crash_removed.title')
   assert.equal(en['receiver.count'].one, '%1 receiver')
   assert.equal(en['receiver.count'].other, '%1 receivers')

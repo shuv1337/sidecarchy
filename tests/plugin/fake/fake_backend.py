@@ -204,6 +204,18 @@ def serve_peer(peer, settings):
             peer.sendall(encode(dict(type="bye", reason="stopped"))
                          + encode(session | {"receiver": session["receiver"] | {"name": "After overflow"}})
                          + encode(dict(type="stats", fps=29)))
+        if settings.get("split_utf8") and (STAGING / "send-split-utf8").exists():
+            (STAGING / "send-split-utf8").unlink()
+            updated = session | {"receiver": session["receiver"] | {"name": "Café — Kyle’s iPad"}}
+            raw = (json.dumps(updated, ensure_ascii=False) + "\n").encode("utf-8")
+            cut1 = raw.index("é".encode("utf-8")) + 1
+            cut2 = raw.index("’".encode("utf-8")) + 2
+            peer.sendall(raw[:cut1])
+            time.sleep(0.05)
+            peer.sendall(raw[cut1:cut2])
+            time.sleep(0.05)
+            peer.sendall(raw[cut2:])
+            event("split-utf8-sent", None)
         now = time.monotonic()
         if not settings.get("silent") and not settings.get("no_stats") and now >= next_stats:
             peer.sendall(encode(dict(type="stats", fps=24, phone=dict(fps=23.5))))

@@ -73,7 +73,7 @@
   "notice.scan_failed.body": "Check that OpenDisplay is open on the iPad or that the iPad is plugged in, then rescan.",
   "end.stopped.title": "Session disconnected",
   "end.stopped.body": "The display was removed.",
-  "end.stop_unconfirmed.title": "Display cleanup verified",
+  "end.stop_unconfirmed.title": "Session ended · exit unconfirmed",
   "end.stop_unconfirmed.body": "No stale display remains, but Sidecarchy could not confirm that the backend exited cleanly.",
   "end.shell_was_away.title": "Session ended while the shell was away",
   "end.shell_was_away.body": "No stale display remains. Reconnect to start a new session.",

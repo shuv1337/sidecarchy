@@ -455,6 +455,17 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(doc["stats"]["fps"], 29)
         self.assertEqual(rig.events("notify-send"), [])
 
+    def test_split_utf8_across_socket_reads_preserves_receiver_name(self):
+        rig = self.rig(split_utf8=True, no_stats=True).start_server().start_shell()
+        rig.wait_status("attached", "streaming")
+        rig.write("send-split-utf8", "")
+        await_value(lambda: rig.events("split-utf8-sent"), "split UTF-8 chunks sent")
+        expected = "Café — Kyle’s iPad"
+        doc = await_value(lambda: (s if (s := rig.status()).get("receiver", {}).get("name") == expected else None),
+                          "exact UTF-8 receiver name after split reads")
+        self.assertEqual(doc["receiver"]["name"], expected)
+        self.assertNotIn("\ufffd", doc["receiver"]["name"])
+
     def test_crash_without_bye_recovers_and_notifies_once(self):
         rig = self.rig(recover={"removed": ["OD-test"]}).start_server().start_shell()
         rig.streaming()

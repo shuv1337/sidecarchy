@@ -447,14 +447,6 @@ Item {
     notice = condition("unresponsive", "urgent", ["stopUnresponsive", "openLogs"])
   }
 
-  function socketChunk(generation, frame, chunk) {
-    if (!isGeneration(generation)) return
-    Model.frameChunk(frame, chunk, function(line) {
-      socketLine(generation, line)
-      return isGeneration(generation)
-    })
-  }
-
   function socketLine(generation, line) {
     if (!isGeneration(generation) || !sessionExists()) return
     var doc = Model.parseLine(line)
@@ -846,11 +838,14 @@ Item {
       Socket {
         id: peer
         property int generation: 0
-        property var frame: ({ text: "", bytes: 0, skipping: false })
         path: root.socketPath
+        // Quickshell 0.3.2's SplitParser splits on raw LF bytes before UTF-8
+        // decoding; splitMarker: "" decodes each read independently and
+        // corrupts multi-byte UTF-8 split across socket reads. Model.parseLine
+        // enforces the 64 KiB UTF-8 cap on every complete line from the
+        // same-UID 0600 control socket.
         parser: SplitParser {
-          splitMarker: ""
-          onRead: function(chunk) { root.socketChunk(peer.generation, peer.frame, chunk) }
+          onRead: function(line) { root.socketLine(peer.generation, line) }
         }
         onError: {
           // Before the first connect, connected may never change. After

@@ -358,7 +358,7 @@ Ui.PanelKeyCatcher {
   onCursorStopsChanged: syncCursorToStops()
   onCursorActiveChanged: scheduleScrollIntoView()
   onCursorIndexChanged: scheduleScrollIntoView()
-  onActiveStopChanged: scheduleScrollIntoView()
+  onCursorStopIdChanged: scheduleScrollIntoView()
   onScanChanged: refreshScanAge()
   onSessionChanged: {
     retryReceivedMs = Date.now()

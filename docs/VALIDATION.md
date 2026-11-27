@@ -162,3 +162,21 @@ A fresh `makepkg -Csi` from the Sidecarchy repository has not been validated.
 VA-API is likewise not accepted in v1: the current CPU-frame encoder path has
 no VAAPI hardware-frame upload context, so auto-selection skips it and explicit
 selection fails closed. NVENC and x264 are validated on the target machine.
+
+## Omarchy plugin automated verification — 2026-11-27
+
+Verified on branch `feat/sidecarchy-ui` (`dev.shuv.sidecarchy`, Slice 1 controller + Slice 2 bar widget and panel UI):
+
+- **Unit and static safety checks** (`node --test tests/plugin/*.test.cjs`): 21/21 passed (14 `model.test.cjs` + 7 `static.test.cjs`, covering markup neutralization, single-pass placeholder formatting, option/systemd injection rejection, prototype-key safety, view derivation matrix, `Text.PlainText` enforcement, zero `IpcHandler`/`ShellIpc` in UI, zero `?.`/`??`, zero hardcoded hex colors, zero symlinks, and manifest/catalog schema).
+- **Seam-3 headless Quickshell controller suite** (`tests/plugin/run.sh`): 18/18 passed in 92.2 s under `QT_QPA_PLATFORM=offscreen`, including socket reconnect-by-recreate wedge regression, silent-hello unresponsive escalation, crash auto-recover + single notification, markup-neutralized `notify-send`, hot-reload lease preservation, and single-target IPC verification.
+- **Qt 6 `qmllint`**: exited 0 across `Service.qml`, `BarWidget.qml`, `lib/OneShot.qml`, `ui/*.qml`, and `tests/plugin/harness/shell.qml` (no syntax, shadowing, attached-property, or block-scope warnings).
+- **Manifest and layout validation** (`omarchy plugin validate`): exited 0 on both the working tree and a clean `git archive` export of `HEAD`.
+- **Bar widget visual render** (`omarchy agent look plugin`): rendered cleanly at `32x30` in the Omarchy bar strip with zero QML warnings or errors, visually inspected (`󰍹` dim idle glyph centered in the right-aligned bar slot).
+
+### Pending live acceptance (`shuvmbp`, Hyprland 0.57.2 + physical iPad)
+
+The following live hardware and compositor matrix rows are **not** inferred from automated checks and remain pending Kyle's live run on `shuvmbp`:
+
+- Live Hyprland 0.57.2 `omarchy-shell` panel interaction (mouse + full keyboard navigation, `Dropdown`, `ButtonGroup`, `ToggleSwitch`, RTL mirroring, `prefers-reduced-motion`).
+- Live physical iPad Wi-Fi and USB sessions via the panel (discovery, explicit selection, Connect, streaming telemetry, iPad lock/wake workspace restoration, retrying, Disconnect readback confirmation, crash recovery, and shell restart within/beyond the 30 s lease).
+- Fresh `makepkg -Csi` from `https://github.com/shuv1337/sidecarchy` followed by `omarchy plugin add` / `enable` / `bar put` / `remove`.

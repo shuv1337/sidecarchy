@@ -32,8 +32,8 @@ Item {
   property string expectedId: ""
   property double sessionStartedMs: 0
   readonly property var view: Model.deriveView(snapshot())
-  readonly property string installCommand: "git clone https://github.com/shuv/opendisplay-hypr && cd opendisplay-hypr/packaging/arch && makepkg -si"
-  readonly property string upgradeCommand: "cd opendisplay-hypr && git pull && cd packaging/arch && makepkg -si"
+  readonly property string installCommand: "git clone https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi"
+  readonly property string upgradeCommand: "cd sidecarchy && git pull && cd packaging/arch && makepkg -Csi"
 
   // The controller is the sole writer; widgets can adopt, but do not persist.
   property bool initialized: false

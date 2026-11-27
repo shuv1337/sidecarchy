@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.shuv.sidecarchy",
+  "name": "Sidecarchy",
+  "version": "0.1.0",
+  "author": "shuv1337",
+  "description": "Connect an OpenDisplay receiver as a Hyprland display.",
+  "keepLoaded": true,
+  "kinds": ["service"],
+  "entryPoints": { "service": "Service.qml" },
+  "tags": ["bar", "hyprland", "quickshell"]
+}

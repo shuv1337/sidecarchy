@@ -1,0 +1,67 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import Quickshell
+import Quickshell.Io
+
+ShellRoot {
+  id: harness
+  readonly property var service: loader.item
+
+  QtObject {
+    id: facade
+    property var writes: []
+    property var entry: {
+      const path = Quickshell.env("SIDECARCHY_TEST_BACKEND")
+      return { id: "dev.shuv.sidecarchy", unknownKey: { keep: "intact" }, backendPath: path || "",
+        selection: Quickshell.env("SIDECARCHY_TEST_NO_SELECTION") ? null
+          : { transport: "wifi", key: "test-install", name: "Test iPad" },
+        receiverSettings: [
+          { transport: "wifi", key: "test-install", position: "left", scale: 2, encoder: "x264",
+            fps: 24, bitrate: 12000000, showCursor: false }
+        ] }
+    }
+    readonly property var barConfig: ({ layout: { right: [entry] } })
+    function updateEntryInline(id, value) {
+      if (id !== "dev.shuv.sidecarchy") return false
+      entry = JSON.parse(JSON.stringify(value))
+      writes = writes.concat([entry])
+      return true
+    }
+  }
+
+  Item {
+    Loader {
+      id: loader
+      active: true
+      // Omarchy also loads installed services by absolute file URL. A
+      // relative import outside this config folder hits QS's qrc interceptor.
+      source: "file://" + Quickshell.shellDir + "/../../../Service.qml"
+      onLoaded: {
+        Qt.callLater(function() {
+          if (harness.service) harness.service.shell = facade
+        })
+      }
+    }
+  }
+
+  IpcHandler {
+    target: "sidecarchy.harness"
+    function reload(): void {
+      loader.active = false
+      Qt.callLater(function() { loader.active = true })
+    }
+    function writes(): string { return JSON.stringify(facade.writes) }
+    function view(): string { return JSON.stringify(harness.service.view) }
+    function stopUnresponsive(): void { harness.service.stopUnresponsive() }
+    function recover(): void { harness.service.recover() }
+    function recheck(): void { harness.service.recheck() }
+    function panelOpened(): void { harness.service.panelOpened() }
+    function selectReceiver(index: int): bool {
+      return harness.service.selectReceiver(harness.service.scan.receivers[index])
+    }
+    function saveReceiverSettings(): void {
+      harness.service.saveReceiverSettings("wifi", "test-install", { position: "above", fps: 15 })
+    }
+    function adoptCurrent(): void { harness.service.adoptSettings(facade.entry) }
+  }
+}

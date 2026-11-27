@@ -15,6 +15,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PLUGIN = "dev.shuv.sidecarchy"
 HARNESS = "sidecarchy.harness"
+CLEAN_EXIT = "Result=success\nExecMainCode=1\nExecMainStatus=0\n"
 
 
 def receiver(key="test-install", address="192.0.2.22:9000"):
@@ -85,6 +86,10 @@ class Rig:
 
     def unit_checks(self):
         return self.events("systemctl").count(["--user", "is-active", "sidecarchy-session"])
+
+    def stop_evidence_checks(self):
+        return self.events("systemctl").count(["--user", "show", "--property=Result", "--property=ExecMainCode",
+                                               "--property=ExecMainStatus", "sidecarchy-session"])
 
     def calls(self, verb):
         return self.events("backend").count([verb, "--json"])
@@ -233,7 +238,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(rig.system_stops(), [])
 
     def test_silent_hello_times_out_ten_times_then_explicit_stop(self):
-        rig = self.rig(silent=True).start_server().start_shell()
+        rig = self.rig(silent=True, fallback_exit_evidence=CLEAN_EXIT).start_server().start_shell()
         rig.wait_status("unresponsive", reason="unresponsive", seconds=59)
         self.assertEqual(len(rig.events("accept")), 10)
         self.assertEqual(rig.system_stops(), [])
@@ -242,6 +247,24 @@ class ControllerTests(unittest.TestCase):
         rig.wait_status("ended", reason="stopped")
         self.assertEqual(len(rig.system_stops()), 1)
         self.assertEqual(rig.events("notify-send"), [])
+
+    def test_connecting_accepts_state_replies_without_stats_but_times_out_if_ignored(self):
+        for ignore in (False, True):
+            with self.subTest(ignore_status=ignore):
+                rig = self.rig(wire_state="connecting", no_stats=True, ignore_status=ignore).start_server().start_shell()
+                rig.wait_status("attached", "connecting")
+                if ignore:
+                    rig.wait_status("unresponsive", reason="unresponsive", seconds=14)
+                    self.assertEqual(rig.events("socket"), [{"type": "status"}])
+                else:
+                    await_value(lambda: rig.events("socket").count({"type": "status"}) >= 2,
+                                "second state probe after first was answered", 14)
+                    doc = rig.status()
+                    self.assertEqual(doc["phase"], "attached")
+                    self.assertEqual(doc["state"], "connecting")
+                    self.assertIsNone(doc["stats"])
+                self.assertEqual(rig.system_stops(), [])
+                rig.stop_shell()
 
     def test_stats_silence_probes_status_then_offers_stop_without_killing_unit(self):
         rig = self.rig(no_stats=True).start_server().start_shell()
@@ -338,17 +361,98 @@ class ControllerTests(unittest.TestCase):
         rig.wait_status("ended", reason="stopped")
         self.assertEqual(rig.events("socket"), [{"type": "stop"}])
         self.assertEqual(rig.system_stops(), [])
+        self.assertEqual(rig.stop_evidence_checks(), 1)
         self.assertEqual(rig.events("notify-send"), [])
 
     def test_disconnect_stop_timeout_falls_back_to_systemctl(self):
+        cases = [("stopped", {"fallback_exit_evidence": CLEAN_EXIT}),
+                 ("stop_unconfirmed", {"recover": {"removed": ["OD-test"]}}),
+                 ("crashed", {"fallback_exit_evidence": "Result=timeout\nExecMainCode=2\nExecMainStatus=9\n"})]
+        for reason, opts in cases:
+            with self.subTest(reason=reason):
+                rig = self.rig(ignore_stop=True, **opts).start_server().start_shell()
+                session = rig.streaming()
+                now = time.monotonic()
+                self.assertEqual(rig.ipc("disconnect"), "ok")
+                pending = rig.wait_status("stopping", "streaming")
+                self.assertEqual(pending["output"], session["output"])
+                self.assertEqual(pending["receiver"], session["receiver"])
+                ended = rig.wait_status("ended", reason=reason, seconds=16)
+                self.assertGreaterEqual(time.monotonic() - now, 9)
+                self.assertIsNone(ended["output"])
+                self.assertEqual(rig.events("socket"), [{"type": "stop"}])
+                self.assertEqual(len(rig.system_stops()), 1)
+                self.assertEqual(rig.stop_evidence_checks(), 1)
+                await_value(lambda: not rig.marker.exists(), "marker cleared after verified cleanup")
+                if reason == "crashed":
+                    self.assertEqual(len(await_value(lambda: rig.events("notify-send"), "crash notice")), 1)
+                else:
+                    self.assertEqual(rig.events("notify-send"), [])
+                if reason == "stop_unconfirmed":
+                    self.assertEqual(ended["notice"]["tone"], "dim")
+                    self.assertEqual(ended["notice"]["actions"], ["reconnect", "openLogs"])
+
+    def test_skipped_stop_recovery_does_not_poison_next_session(self):
+        rig = self.rig(no_stop_bye=True, recover={"skipped": ["OD-test"]}).start_server().start_shell()
+        rig.streaming()
+        self.assertEqual(rig.ipc("disconnect"), "ok")
+        rig.wait_status("stale", reason="stale")
+        self.assertTrue(rig.marker.exists())
+        rig.update(recover={})
+        rig.harness("recheck")
+        rig.wait_status("idle")
+        await_value(lambda: not rig.marker.exists(), "recheck removed old marker after successful sweep")
+        self.assertEqual(rig.ipc("connect"), "ok")
+        await_value(lambda: rig.events("systemd-run"), "second session launch")
+        rig.start_server()
+        rig.streaming()
+        self.assertEqual(rig.ipc("disconnect"), "ok")
+        rig.wait_status("ended", reason="stopped")
+        self.assertEqual(rig.events("socket"), [{"type": "stop"}, {"type": "stop"}])
+        self.assertEqual(rig.stop_evidence_checks(), 2)
+        self.assertEqual(rig.system_stops(), [])
+
+    def test_connect_queues_unit_check_behind_old_stopping_poll(self):
         rig = self.rig(ignore_stop=True).start_server().start_shell()
         rig.streaming()
-        now = time.monotonic()
+        rig.write("hold-unit-poll", "")
         self.assertEqual(rig.ipc("disconnect"), "ok")
-        rig.wait_status("ended", reason="stopped", seconds=15)
-        self.assertGreaterEqual(time.monotonic() - now, 9)
-        self.assertEqual(rig.events("socket"), [{"type": "stop"}])
-        self.assertEqual(len(rig.system_stops()), 1)
+        await_value(lambda: rig.events("unit-poll-blocked"), "in-flight unit poll")
+        rig.write("bye", "stopped")
+        rig.wait_status("ended", reason="stopped")
+        self.assertEqual(rig.ipc("connect"), "ok")
+        self.assertEqual(rig.status()["phase"], "resolving")
+        self.assertEqual(rig.events("systemd-run"), [])
+        rig.write("release-unit-poll", "")
+        await_value(lambda: rig.events("systemd-run"), "launch after queued unit check")
+        (rig.path / "bye").unlink()
+        rig.start_server()
+        rig.streaming()
+
+    def test_teardown_error_keeps_marker_and_manual_recover_removes_it(self):
+        rig = self.rig(ignore_stop=True, recover={"removed": ["OD-test"]}).start_server().start_shell()
+        rig.streaming()
+        self.assertEqual(rig.ipc("disconnect"), "ok")
+        rig.write("bye", "error")
+        doc = rig.wait_status("ended", reason="error")
+        self.assertIn("recover", doc["notice"]["actions"])
+        self.assertEqual(doc["output"]["name"], "OD-test")
+        self.assertTrue(rig.marker.exists())
+        rig.harness("recover")
+        rig.wait_status("idle", reason="recovered")
+        await_value(lambda: not rig.marker.exists(), "manual recovery removed marker")
+        self.assertEqual(rig.calls("--recover"), 1)
+
+    def test_oversized_partial_line_drops_until_newline_then_resumes(self):
+        rig = self.rig(oversize_gate=True, no_stats=True).start_server().start_shell()
+        rig.wait_status("attached", "streaming")
+        rig.write("start-oversize", "")
+        await_value(lambda: rig.events("oversize-partial-sent"), "oversized partial line without LF")
+        self.assertEqual(rig.status()["receiver"]["name"], "Test iPad")
+        rig.write("end-oversize", "")
+        doc = rig.wait_status("attached", "streaming", has_stats=True)
+        self.assertEqual(doc["receiver"]["name"], "After overflow")
+        self.assertEqual(doc["stats"]["fps"], 29)
         self.assertEqual(rig.events("notify-send"), [])
 
     def test_crash_without_bye_recovers_and_notifies_once(self):
@@ -378,14 +482,17 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(rig.events("notify-send"), [])
                 rig.write("bye", reason)
                 rig.wait_status("ended", reason=reason)
-                await_value(lambda: not rig.marker.exists(), "marker to be removed after bye")
+                if reason == "error":
+                    self.assertTrue(rig.marker.exists())
+                else:
+                    await_value(lambda: not rig.marker.exists(), "marker to be removed after bye")
                 if notify:
                     notifications = await_value(lambda: rig.events("notify-send"), "notification")
                     self.assertEqual(len(notifications), 1)
                     title, body = notifications[0][-2:]
                     self.assertIn("&lt;img", body)
                     self.assertIn("&amp;&lt;b&gt;", body)
-                    self.assertNotIn("<", title + body)
+                    self.assertNotIn("<", body)
                     self.assertLessEqual(max(len(title), len(body)), 200)
                 else:
                     self.assertEqual(rig.events("notify-send"), [])
@@ -450,10 +557,15 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(rig.system_stops(), [])
 
     def test_rapid_rescan_coalesces_and_connect_waits_for_fresh_scan(self):
-        rig = self.rig(scan_delay=0.7).start_shell()
+        rig = self.rig(scan_gate=True).start_shell()
         rig.wait_status("idle")
+        rig.ipc("rescan")
+        await_value(lambda: rig.events("scan-blocked"), "first scan held")
         for _ in range(8):
             rig.ipc("rescan")
+        self.assertEqual(rig.calls("--list"), 1, "no overlapping scanner")
+        rig.update(scan_gate=False)
+        rig.write("scan-release", "")
         await_value(lambda: rig.calls("--list") == 2 and not rig.status().get("scanning"), "coalesced scan")
         self.assertEqual(rig.calls("--list"), 2)
         caps = rig.calls("--capabilities")
@@ -461,10 +573,14 @@ class ControllerTests(unittest.TestCase):
         await_value(lambda: rig.calls("--capabilities") == caps + 1, "panel open re-probe")
         rig.wait_status("idle")
         self.assertEqual(rig.calls("--list"), 2, "fresh panel cache should not start another scan")
+        (rig.path / "scan-release").unlink()
+        rig.update(scan_gate=True)
         rig.ipc("rescan")
-        await_value(lambda: rig.calls("--list") == 3, "ordinary scan underway")
-        rig.update(receivers=[receiver(address="192.0.2.77:9000")])
+        await_value(lambda: len(rig.events("scan-blocked")) == 2, "ordinary scan held")
+        rig.update(scan_gate=False, receivers=[receiver(address="192.0.2.77:9000")])
         self.assertEqual(rig.ipc("connect"), "ok")
+        await_value(lambda: rig.calls("--recover") == 3, "connect preflight reached recovery")
+        rig.write("scan-release", "")
         args = await_value(lambda: rig.events("systemd-run"), "launch after fresh scan")[0]
         self.assertIn("--host=192.0.2.77:9000", args)
         self.assertEqual(rig.calls("--list"), 4)

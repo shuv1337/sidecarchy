@@ -58,9 +58,9 @@ Every interactive element has default / hover / focus / pressed / disabled. Load
 | connecting | `󰍹` + progress line | Connecting… |
 | streaming | `󰍺` | Streaming |
 | sleeping | `󰤄` | Asleep |
-| retrying | `󰑓` | Retrying · n |
+| retrying | `󰑐` | Retrying · n |
 | error / ended | `󰅙` | names the reason |
-| backend missing / broken / incompatible | `󰋔` | names the condition |
+| backend missing / broken / incompatible | `󰀦` | names the condition |
 | external session | `󰌾` | External session |
-| unresponsive | `󰋔` | Unresponsive |
-| unverified receiver | `󰌿` badge | unverified |
+| unresponsive | `󰀦` | Unresponsive |
+| unverified receiver | `󰋗` badge | unverified |

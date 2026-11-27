@@ -21,6 +21,7 @@ Ui.PanelKeyCatcher {
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.popups.text
   readonly property string fontFamily: bar && bar.fontFamily ? bar.fontFamily : Style.font.family
+  readonly property string phase: service ? service.phase : "idle"
   readonly property var notice: service ? service.notice : null
   readonly property var scan: service ? service.scan : null
   readonly property bool scanning: !!(service && service.scanning)
@@ -29,13 +30,17 @@ Ui.PanelKeyCatcher {
   readonly property var settings: service && service.settings ? service.settings : Model.normalizeSettings({})
   readonly property var receivers: scan && Array.isArray(scan.receivers) ? scan.receivers : []
   readonly property bool isLive: !!(view && (view.showSession || view.toggleChecked))
+  readonly property real scrollContentY: scrollArea.contentY
 
   property bool listExpandedWhileLive: false
   property bool settingsExpanded: false
   property bool cursorActive: false
   property int cursorIndex: 0
   property int cursorSubIndex: 0
+  property string cursorStopId: ""
   property int scanAgeSeconds: -1
+  property double retryReceivedMs: 0
+  property int retryCountdownSeconds: 1
 
   readonly property bool receiversCollapsed: !!(view && view.collapseList) && !listExpandedWhileLive
   readonly property bool showSkeleton: scanning && receivers.length === 0
@@ -75,6 +80,16 @@ Ui.PanelKeyCatcher {
     scanAgeSeconds = Math.max(0, Math.floor((Date.now() - scan.atMs) / 1000))
   }
 
+  function refreshRetryCountdown() {
+    if (!session || session.state !== "retrying") {
+      retryCountdownSeconds = 1
+      return
+    }
+    const baseMs = session.next_retry_ms != null ? session.next_retry_ms : 1000
+    const elapsed = Math.max(0, Date.now() - retryReceivedMs)
+    retryCountdownSeconds = Math.max(1, Math.ceil((baseMs - elapsed) / 1000))
+  }
+
   readonly property string scanAgeText: {
     if (!scan || scanAgeSeconds < 0) return t("receiver.never_scanned")
     if (scanAgeSeconds < 2) return t("receiver.scanned_now")
@@ -82,7 +97,6 @@ Ui.PanelKeyCatcher {
   }
 
   readonly property string heroSubtitle: {
-    var phase = service ? service.phase : "idle"
     var rxName = session && session.receiver && session.receiver.name
       ? TextSafety.plainText(session.receiver.name, 120)
       : (selection && selection.name ? TextSafety.plainText(selection.name, 120) : t("receiver.generic"))
@@ -96,16 +110,14 @@ Ui.PanelKeyCatcher {
               Commons.I18n.formatNumber(session.output.scale)
             ])
           : t("state.streaming")
-        let summary = TextSafety.formatArgs(t("hero.streaming"), [rxName, transport, tail])
-        if (view && !view.verified && view.identityGlyph)
-          summary = summary + " · " + view.identityGlyph + " " + t("receiver.unverified")
-        return summary
+        const key = (view && !view.verified) ? "hero.streaming_unverified" : "hero.streaming"
+        return TextSafety.formatArgs(t(key), [rxName, transport, tail])
       }
       if (session.state === "sleeping")
         return TextSafety.formatArgs(t("hero.sleeping"), [rxName])
       if (session.state === "retrying") {
         const attempt = Commons.I18n.formatNumber(session.attempt != null ? session.attempt : 1)
-        const secs = Math.max(1, Math.round((session.next_retry_ms || 1000) / 1000))
+        const secs = Math.max(1, retryCountdownSeconds)
         const waitText = TextSafety.formatArgs(tn("hero.seconds", secs), [Commons.I18n.formatNumber(secs)])
         return TextSafety.formatArgs(t("hero.retrying"), [rxName, attempt, waitText])
       }
@@ -149,32 +161,37 @@ Ui.PanelKeyCatcher {
   }
 
   readonly property var cursorStops: {
-    var stops = [{ section: "header", row: 0, subCount: 1 }]
+    var stops = []
+    if (view && view.toggleEnabled)
+      stops.push({ id: "header", section: "header", row: 0, subCount: 1 })
     if (notice && Array.isArray(notice.actions) && notice.actions.length > 0)
-      stops.push({ section: "notice", row: 0, subCount: notice.actions.length })
+      stops.push({ id: "notice:" + String(notice.reason || ""), section: "notice", row: 0, subCount: notice.actions.length })
     if (view && view.showSession)
-      stops.push({ section: "session", row: 0, subCount: 1 })
+      stops.push({ id: "session", section: "session", row: 0, subCount: 1 })
     if (view && view.showList) {
       if (receiversHeaderActions.length > 0)
-        stops.push({ section: "receiversHeader", row: 0, subCount: receiversHeaderActions.length })
+        stops.push({ id: "receiversHeader", section: "receiversHeader", row: 0, subCount: receiversHeaderActions.length })
       if (!receiversCollapsed) {
-        for (let i = 0; i < receivers.length; i++)
-          stops.push({ section: "receivers", row: i, subCount: 1 })
+        for (let i = 0; i < receivers.length; i++) {
+          const r = receivers[i]
+          if (r && !r.ambiguous)
+            stops.push({ id: "receiver:" + r.transport + ":" + r.key, section: "receivers", row: i, subCount: 1 })
+        }
       }
     }
     if (view && view.showSettings && selection) {
-      stops.push({ section: "settings", row: 0, subCount: 1 })
+      stops.push({ id: "settingsHeader", section: "settings", row: 0, subCount: 1 })
       if (settingsExpanded) {
-        stops.push({ section: "settings", row: 1, subCount: 1 })
-        stops.push({ section: "settings", row: 2, subCount: settingsBlock.optionCount(2) })
-        stops.push({ section: "settings", row: 3, subCount: settingsBlock.optionCount(3) })
-        stops.push({ section: "settings", row: 4, subCount: settingsBlock.optionCount(4) })
-        stops.push({ section: "settings", row: 5, subCount: settingsBlock.optionCount(5) })
-        stops.push({ section: "settings", row: 6, subCount: 1 })
+        stops.push({ id: "settings:position", section: "settings", row: 1, subCount: 1 })
+        stops.push({ id: "settings:scale", section: "settings", row: 2, subCount: settingsBlock.optionCount(2) })
+        stops.push({ id: "settings:encoder", section: "settings", row: 3, subCount: settingsBlock.optionCount(3) })
+        stops.push({ id: "settings:fps", section: "settings", row: 4, subCount: settingsBlock.optionCount(4) })
+        stops.push({ id: "settings:bitrate", section: "settings", row: 5, subCount: settingsBlock.optionCount(5) })
+        stops.push({ id: "settings:showCursor", section: "settings", row: 6, subCount: 1 })
       }
     }
     if (showFooterLogs)
-      stops.push({ section: "footer", row: 0, subCount: 1 })
+      stops.push({ id: "footerLogs", section: "footer", row: 0, subCount: 1 })
     return stops
   }
 
@@ -190,35 +207,94 @@ Ui.PanelKeyCatcher {
       if (cursorStops[i].section === section && cursorStops[i].row === row) {
         cursorActive = true
         cursorIndex = i
+        cursorStopId = cursorStops[i].id
         cursorSubIndex = Math.max(0, Math.min(subIndex || 0, cursorStops[i].subCount - 1))
         return
       }
     }
   }
 
-  function clampCursor() {
+  function syncCursorToStops() {
     if (cursorStops.length === 0) {
+      cursorActive = false
       cursorIndex = 0
       cursorSubIndex = 0
+      cursorStopId = ""
       return
     }
-    if (cursorIndex >= cursorStops.length) cursorIndex = cursorStops.length - 1
-    if (cursorIndex < 0) cursorIndex = 0
-    var stop = cursorStops[cursorIndex]
-    if (cursorSubIndex >= stop.subCount) cursorSubIndex = Math.max(0, stop.subCount - 1)
-    if (cursorSubIndex < 0) cursorSubIndex = 0
+    if (!cursorActive) {
+      cursorIndex = 0
+      cursorSubIndex = 0
+      cursorStopId = cursorStops[0].id
+      return
+    }
+    if (cursorStopId !== "") {
+      for (let i = 0; i < cursorStops.length; i++) {
+        if (cursorStops[i].id === cursorStopId) {
+          cursorIndex = i
+          if (cursorSubIndex >= cursorStops[i].subCount)
+            cursorSubIndex = Math.max(0, cursorStops[i].subCount - 1)
+          if (cursorSubIndex < 0) cursorSubIndex = 0
+          return
+        }
+      }
+    }
+    // Focused stop disappeared; clear cursor so Enter cannot fire a different control.
+    cursorActive = false
+    cursorIndex = 0
+    cursorSubIndex = 0
+    cursorStopId = ""
+  }
+
+  function cursorTargetItem() {
+    if (!activeStop) return null
+    if (activeStop.section === "notice") return conditionNotice
+    if (activeStop.section === "session") return sessionBlock
+    if (activeStop.section === "receiversHeader") return receiversHeaderRow
+    if (activeStop.section === "receivers") return receiverRepeater.itemAt(activeStop.row)
+    if (activeStop.section === "settings") return settingsBlock.rowItem(activeStop.row)
+    if (activeStop.section === "footer") return footerLogsRow
+    return null
+  }
+
+  function scrollCursorIntoView() {
+    if (!cursorActive || !activeStop) return
+    if (activeStop.section === "header") {
+      if (scrollArea.contentY !== 0) scrollArea.contentY = 0
+      return
+    }
+    const target = cursorTargetItem()
+    if (!target || scrollArea.contentHeight <= scrollArea.height) return
+    const pos = target.mapToItem(bodyColumn, 0, 0)
+    const top = pos.y
+    const bottom = top + target.height
+    const maxY = Math.max(0, scrollArea.contentHeight - scrollArea.height)
+    let nextY = scrollArea.contentY
+    if (top < nextY) nextY = top
+    else if (bottom > nextY + scrollArea.height) nextY = bottom - scrollArea.height
+    nextY = Math.max(0, Math.min(maxY, nextY))
+    if (nextY !== scrollArea.contentY) scrollArea.contentY = nextY
+  }
+
+  function scheduleScrollIntoView() {
+    if (cursorActive) Qt.callLater(scrollCursorIntoView)
   }
 
   function moveCursor(dx, dy) {
+    if (cursorStops.length === 0) return
     if (!cursorActive) {
       cursorActive = true
-      clampCursor()
+      cursorIndex = 0
+      cursorStopId = cursorStops[0].id
+      cursorSubIndex = (cursorStops[0].section === "settings" && cursorStops[0].row >= 2 && cursorStops[0].row <= 5)
+        ? settingsBlock.selectedIndexFor(cursorStops[0].row) : 0
       return
     }
     if (dy !== 0) {
       const next = Math.max(0, Math.min(cursorStops.length - 1, cursorIndex + dy))
       cursorIndex = next
       const stop = cursorStops[next]
+      cursorStopId = stop.id
       if (stop.section === "settings" && stop.row >= 2 && stop.row <= 5)
         cursorSubIndex = settingsBlock.selectedIndexFor(stop.row)
       else
@@ -267,7 +343,7 @@ Ui.PanelKeyCatcher {
       if (hAct) handleReceiversHeaderAction(hAct)
     } else if (activeStop.section === "receivers") {
       const row = receivers[activeStop.row]
-      if (!row || !service) return
+      if (!row || row.ambiguous || !service) return
       const isSelected = !!selection && selection.transport === row.transport && selection.key === row.key
       if (isSelected) {
         if (!isLive && view && view.toggleEnabled) service.requestConnect()
@@ -279,19 +355,32 @@ Ui.PanelKeyCatcher {
     }
   }
 
-  onCursorStopsChanged: clampCursor()
+  onCursorStopsChanged: syncCursorToStops()
+  onCursorActiveChanged: scheduleScrollIntoView()
+  onCursorIndexChanged: scheduleScrollIntoView()
+  onActiveStopChanged: scheduleScrollIntoView()
   onScanChanged: refreshScanAge()
+  onSessionChanged: {
+    retryReceivedMs = Date.now()
+    refreshRetryCountdown()
+  }
   onOpenedChanged: {
     if (opened) {
       cursorActive = false
       cursorIndex = 0
       cursorSubIndex = 0
+      cursorStopId = ""
       refreshScanAge()
+      refreshRetryCountdown()
     } else {
       listExpandedWhileLive = false
     }
   }
-  Component.onCompleted: refreshScanAge()
+  Component.onCompleted: {
+    refreshScanAge()
+    retryReceivedMs = Date.now()
+    refreshRetryCountdown()
+  }
 
   blocked: settingsBlock.dropdownOpen
   onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
@@ -317,6 +406,15 @@ Ui.PanelKeyCatcher {
     repeat: true
     running: root.opened && !!(root.view && root.view.showList) && !root.receiversCollapsed && !!root.scan
     onTriggered: root.refreshScanAge()
+  }
+
+  Timer {
+    id: retryTimer
+    interval: 1000
+    repeat: true
+    running: root.opened && root.phase === "attached" && !!root.session && root.session.state === "retrying"
+    onRunningChanged: if (running) root.refreshRetryCountdown()
+    onTriggered: root.refreshRetryCountdown()
   }
 
   readonly property real bodyCap: Style.space(480)
@@ -353,15 +451,17 @@ Ui.PanelKeyCatcher {
           opacity: interactive ? 1.0 : 0.4
           hasCursor: root.isCursor("header", 0)
           foreground: root.foreground
-          onHovered: function(isHovered) { if (isHovered) root.setCursorTo("header", 0, 0) }
+          onHovered: function(isHovered) { if (isHovered && interactive) root.setCursorTo("header", 0, 0) }
           onToggled: root.handleToggle()
         }
       }
     }
 
     ProgressLine {
+      id: progressLine
       width: parent.width
-      active: !!(root.view && root.view.progress)
+      opened: root.opened
+      active: root.opened && !!(root.view && root.view.progress)
       foreground: root.foreground
     }
   }
@@ -387,6 +487,7 @@ Ui.PanelKeyCatcher {
       spacing: Style.space(10)
 
       ConditionNotice {
+        id: conditionNotice
         width: parent.width
         notice: root.notice
         backend: root.service ? root.service.backend : null
@@ -404,6 +505,7 @@ Ui.PanelKeyCatcher {
       }
 
       SessionBlock {
+        id: sessionBlock
         width: parent.width
         visible: !!(root.view && root.view.showSession)
         service: root.service
@@ -428,6 +530,7 @@ Ui.PanelKeyCatcher {
         spacing: Style.space(6)
 
         RowLayout {
+          id: receiversHeaderRow
           width: parent.width
           spacing: Style.space(6)
 
@@ -536,6 +639,7 @@ Ui.PanelKeyCatcher {
           }
 
           Repeater {
+            id: receiverRepeater
             model: root.receivers
 
             delegate: ReceiverRow {
@@ -549,7 +653,7 @@ Ui.PanelKeyCatcher {
               width: bodyColumn.width
               row: modelData
               selected: rowSelected
-              streaming: rowSelected && root.isLive
+              streaming: rowSelected && root.phase === "attached" && !!root.session && root.session.state === "streaming"
               sameDevice: Model.isSameDevice(modelData, root.receivers)
               lastUsed: root.lastUsedIdentity === (modelData.transport + "/" + modelData.key)
               canConnect: !!(root.view && root.view.toggleEnabled && !root.isLive)
@@ -557,9 +661,9 @@ Ui.PanelKeyCatcher {
               foreground: root.foreground
               fontFamily: root.fontFamily
               strings: root.strings
-              onHovered: function(isHovered) { if (isHovered) root.setCursorTo("receivers", index, 0) }
-              onSelectRequested: if (root.service) root.service.selectReceiver(modelData)
-              onConnectRequested: if (root.service) root.service.requestConnect()
+              onHovered: function(isHovered) { if (isHovered && !modelData.ambiguous) root.setCursorTo("receivers", index, 0) }
+              onSelectRequested: if (root.service && !modelData.ambiguous) root.service.selectReceiver(modelData)
+              onConnectRequested: if (root.service && !modelData.ambiguous) root.service.requestConnect()
             }
           }
 
@@ -600,6 +704,7 @@ Ui.PanelKeyCatcher {
         receiverSettings: root.selectedReceiverSettings
         isLive: root.isLive
         expanded: root.settingsExpanded
+        opened: root.opened
         strings: root.strings
         foreground: root.foreground
         fontFamily: root.fontFamily
@@ -614,6 +719,7 @@ Ui.PanelKeyCatcher {
       }
 
       RowLayout {
+        id: footerLogsRow
         width: parent.width
         visible: root.showFooterLogs
 

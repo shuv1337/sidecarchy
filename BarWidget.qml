@@ -77,10 +77,13 @@ Ui.Panel {
     labelText: root.view.label
     fixedWidth: vertical ? -1
       : (labelText !== "" ? Math.max(slotSize, Math.round(slotSize + labelText.length * Style.space(8) + Style.space(4))) : slotSize)
-    foreground: root.view.tone === "dim" ? Qt.darker(root.barForeground, 1.5) : root.barForeground
+    foreground: root.barForeground
+    dimmed: root.view.tone === "dim"
     active: root.view.tone === "accent" || root.view.tone === "urgent"
-    activeColor: root.view.tone === "urgent" ? Commons.Color.urgent : Commons.Color.accent
-    tooltipText: TextSafety.neutralizeMarkup(root.buildTooltip(), 200)
+    activeColor: root.view.tone === "urgent"
+      ? ((root.bar && root.bar.urgent) ? root.bar.urgent : Commons.Color.urgent)
+      : Commons.Color.accent
+    tooltipText: TextSafety.plainText(root.buildTooltip(), 200)
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.LeftButton) root.toggle()
     }
@@ -101,8 +104,8 @@ Ui.Panel {
       SequentialAnimation on opacity {
         running: scanDot.visible && root.visible && !Style.reduceMotion
         loops: Animation.Infinite
-        NumberAnimation { to: 0.25; duration: Style.duration(260); easing.type: Easing.OutCubic }
-        NumberAnimation { to: 1.0; duration: Style.duration(260); easing.type: Easing.OutCubic }
+        NumberAnimation { to: 0.25; duration: Style.duration(180); easing.type: Easing.OutCubic }
+        NumberAnimation { to: 1.0; duration: Style.duration(180); easing.type: Easing.OutCubic }
         onRunningChanged: if (!running) scanDot.opacity = 1.0
       }
     }

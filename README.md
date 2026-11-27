@@ -88,8 +88,9 @@ The `-git` package fetches the Sidecarchy source repository and needs access to 
 
 ## Omarchy plugin
 
-Plugin ID: `dev.shuv.sidecarchy` (control protocol `1..=1`, tested with
-`opendisplay-hypr` `0.1.0`).
+Plugin ID: `dev.shuv.sidecarchy` — targets `opendisplay-hypr` `0.1.0` (control
+protocol `1..=1`); live backend + iPad pairing is pending (see
+[docs/VALIDATION.md](docs/VALIDATION.md)).
 
 ### Install
 
@@ -148,10 +149,11 @@ omarchy-shell dev.shuv.sidecarchy status
 omarchy-shell dev.shuv.sidecarchy rescan
 ```
 
-Optional Hyprland Lua keybind snippet (not written automatically):
+Optional Hyprland Lua keybind snippet (not written automatically;
+`SUPER + CTRL + D` is reserved by Omarchy's built-in Display panel):
 
 ```lua
-o.bind("SUPER + CTRL + D", "Sidecarchy", "omarchy-shell shell toggle dev.shuv.sidecarchy")
+o.bind("SUPER + ALT + D", "Sidecarchy", "omarchy-shell shell toggle dev.shuv.sidecarchy")
 ```
 
 See the [backend control protocol](docs/CONTROL-PROTOCOL.md) for wire details.

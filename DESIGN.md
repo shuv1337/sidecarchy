@@ -54,7 +54,7 @@ Every interactive element has default / hover / focus / pressed / disabled. Load
 | Condition | Glyph | Word |
 |---|---|---|
 | idle | `󰍹` | Sidecarchy |
-| scanning | `󰍹` + skeleton | Scanning… |
+| scanning | `󰍹` + bar dot / skeleton | Scanning… |
 | connecting | `󰍹` + progress line | Connecting… |
 | streaming | `󰍺` | Streaming |
 | sleeping | `󰤄` | Asleep |

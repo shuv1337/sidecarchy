@@ -13,6 +13,7 @@ ColumnLayout {
   property var receiverSettings: ({ position: "auto", scale: "auto", encoder: "auto", fps: 30, bitrate: "auto", showCursor: true })
   property bool isLive: false
   property bool expanded: false
+  property bool opened: false
   property var strings: null
   property color foreground: Commons.Color.popups.text
   property string fontFamily: Style.font.family
@@ -20,6 +21,7 @@ ColumnLayout {
   property int groupCursorIndex: 0
 
   readonly property bool dropdownOpen: positionDropdown.popupOpen
+  readonly property string currentPositionValue: positionDropdown.value
 
   signal toggleExpanded()
   signal settingChanged(var patch)
@@ -28,6 +30,32 @@ ColumnLayout {
   function t(key) {
     return strings ? strings.t(key) : key
   }
+
+  function syncDropdownValue() {
+    const wanted = String(receiverSettings && receiverSettings.position ? receiverSettings.position : "auto")
+    if (positionDropdown.value !== wanted) positionDropdown.value = wanted
+  }
+
+  function rowItem(row) {
+    if (row === 0) return settingsHeaderSurface
+    if (row === 1) return positionRowItem
+    if (row === 2) return scaleRowItem
+    if (row === 3) return encoderRowItem
+    if (row === 4) return fpsRowItem
+    if (row === 5) return bitrateRowItem
+    if (row === 6) return cursorRowItem
+    return null
+  }
+
+  // For automated tests and keyboard helpers to select a dropdown option cleanly.
+  function selectPosition(value) {
+    positionDropdown.value = String(value)
+    positionDropdown.changed(String(value))
+  }
+
+  onOpenedChanged: if (!opened) positionDropdown.close()
+  onReceiverSettingsChanged: syncDropdownValue()
+  onSelectionChanged: syncDropdownValue()
 
   readonly property var positionOptions: [
     { value: "auto", label: t("settings.auto") },
@@ -112,6 +140,7 @@ ColumnLayout {
   spacing: Style.space(6)
 
   Ui.CursorSurface {
+    id: settingsHeaderSurface
     Layout.fillWidth: true
     implicitHeight: Math.max(Style.spacing.popupRowHeight, headerRow.implicitHeight + Style.space(4))
     foreground: root.foreground
@@ -157,6 +186,7 @@ ColumnLayout {
     spacing: Style.space(8)
 
     RowLayout {
+      id: positionRowItem
       Layout.fillWidth: true
       spacing: Style.space(8)
 
@@ -173,16 +203,25 @@ ColumnLayout {
         Layout.preferredWidth: Style.space(160)
         showLabel: false
         options: root.positionOptions
-        value: String(root.receiverSettings.position || "auto")
         foreground: root.foreground
         fontFamily: root.fontFamily
         hasCursor: root.cursorRow === 1
         onHovered: function(isHovered) { if (isHovered) root.rowHovered(1, 0) }
         onChanged: function(v) { root.settingChanged({ position: v }) }
       }
+
+      // Omarchy's Dropdown writes `root.value = v` inside selectCurrent(), which
+      // would sever a plain property binding; Binding + onReceiverSettingsChanged
+      // keeps Position synced whenever the user switches receivers.
+      Binding {
+        target: positionDropdown
+        property: "value"
+        value: String(root.receiverSettings && root.receiverSettings.position ? root.receiverSettings.position : "auto")
+      }
     }
 
     RowLayout {
+      id: scaleRowItem
       Layout.fillWidth: true
       spacing: Style.space(8)
 
@@ -209,6 +248,7 @@ ColumnLayout {
     }
 
     RowLayout {
+      id: encoderRowItem
       Layout.fillWidth: true
       spacing: Style.space(8)
 
@@ -235,6 +275,7 @@ ColumnLayout {
     }
 
     RowLayout {
+      id: fpsRowItem
       Layout.fillWidth: true
       spacing: Style.space(8)
 
@@ -261,6 +302,7 @@ ColumnLayout {
     }
 
     RowLayout {
+      id: bitrateRowItem
       Layout.fillWidth: true
       spacing: Style.space(8)
 
@@ -287,6 +329,7 @@ ColumnLayout {
     }
 
     RowLayout {
+      id: cursorRowItem
       Layout.fillWidth: true
       spacing: Style.space(8)
 

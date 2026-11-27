@@ -95,7 +95,7 @@ const allQmlAndJsFiles = () => [
   path.join(ROOT, 'BarWidget.qml'),
   ...listFiles(path.join(ROOT, 'lib'), (p) => p.endsWith('.qml') || p.endsWith('.js')),
   ...listFiles(path.join(ROOT, 'ui'), (p) => p.endsWith('.qml') || p.endsWith('.js')),
-  ...listFiles(path.join(ROOT, 'tests/plugin/harness'), (p) => p.endsWith('.qml') || p.endsWith('.js'))
+  ...listFiles(path.join(ROOT, 'tests/plugin'), (p) => p.endsWith('.qml') || p.endsWith('.js'))
 ]
 
 test('every Text block in BarWidget.qml and ui/*.qml explicitly sets textFormat: Text.PlainText', () => {

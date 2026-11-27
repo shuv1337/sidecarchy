@@ -44,6 +44,7 @@ Ui.CursorSurface {
     return TextSafety.formatArgs(t("receiver.tooltip"), [transportLabel, endpointText])
   }
   readonly property bool unverified: !!row && !row.install_id
+  readonly property bool ambiguous: !!(row && row.ambiguous)
 
   current: selected
   implicitHeight: Math.max(Style.spacing.popupRowHeight, rowLayout.implicitHeight + Style.space(4))
@@ -52,10 +53,10 @@ Ui.CursorSurface {
     id: rowMouse
     anchors.fill: parent
     hoverEnabled: true
-    cursorShape: Qt.PointingHandCursor
-    onContainsMouseChanged: root.hovered(containsMouse)
+    cursorShape: root.ambiguous ? Qt.ArrowCursor : Qt.PointingHandCursor
+    onContainsMouseChanged: if (!root.ambiguous) root.hovered(containsMouse)
     onClicked: {
-      if (root.streaming) return
+      if (root.ambiguous || root.streaming) return
       if (root.selected) {
         if (root.canConnect) root.connectRequested()
       } else {
@@ -66,7 +67,7 @@ Ui.CursorSurface {
 
   Ui.PanelToolTip {
     visible: rowMouse.containsMouse && root.tooltipDetail !== ""
-    text: TextSafety.neutralizeMarkup(root.tooltipDetail, 200)
+    text: TextSafety.plainText(root.tooltipDetail, 200)
     fontFamily: root.fontFamily
   }
 
@@ -155,6 +156,25 @@ Ui.CursorSurface {
       }
     }
 
+    Ui.BorderSurface {
+      visible: root.ambiguous
+      implicitWidth: ambiguousLabel.implicitWidth + Style.space(8)
+      implicitHeight: ambiguousLabel.implicitHeight + Style.space(2)
+      radius: Style.cornerRadius
+      color: "transparent"
+      borderSpec: Border.flat(Commons.Util.alpha(Commons.Color.urgent, 0.55), 1)
+      Layout.alignment: Qt.AlignVCenter
+
+      PlainLabel {
+        id: ambiguousLabel
+        anchors.centerIn: parent
+        text: root.t("receiver.ambiguous")
+        color: Commons.Color.urgent
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+    }
+
     PlainLabel {
       visible: root.streaming
       text: "󰄬"
@@ -168,7 +188,7 @@ Ui.CursorSurface {
       visible: !root.streaming && root.selected
       text: root.t("action.connect")
       bordered: true
-      enabled: root.canConnect
+      enabled: root.canConnect && !root.ambiguous
       opacity: enabled ? 1.0 : 0.45
       foreground: Commons.Color.accent
       fontFamily: root.fontFamily
@@ -176,22 +196,24 @@ Ui.CursorSurface {
       horizontalPadding: Style.space(7)
       verticalPadding: Style.space(2)
       Layout.alignment: Qt.AlignVCenter
-      onHovered: function(isHovered) { if (isHovered) root.hovered(true) }
-      onClicked: root.connectRequested()
+      onHovered: function(isHovered) { if (isHovered && !root.ambiguous) root.hovered(true) }
+      onClicked: if (!root.ambiguous) root.connectRequested()
     }
 
     Ui.Button {
       visible: !root.streaming && !root.selected
       text: root.t("action.select")
       bordered: true
+      enabled: !root.ambiguous
+      opacity: enabled ? 1.0 : 0.45
       foreground: root.foreground
       fontFamily: root.fontFamily
       fontSize: Style.font.caption
       horizontalPadding: Style.space(7)
       verticalPadding: Style.space(2)
       Layout.alignment: Qt.AlignVCenter
-      onHovered: function(isHovered) { if (isHovered) root.hovered(true) }
-      onClicked: root.selectRequested()
+      onHovered: function(isHovered) { if (isHovered && !root.ambiguous) root.hovered(true) }
+      onClicked: if (!root.ambiguous) root.selectRequested()
     }
   }
 }

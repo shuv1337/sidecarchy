@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""File-scripted subprocesses and Unix socket peer for the isolated Seam 3 harness."""
+import json
+import os
+import signal
+import socket
+import sys
+import time
+from pathlib import Path
+
+
+STAGING = Path(os.environ["SIDECARCHY_TEST_DIR"])
+SOCKET = Path(os.environ["XDG_RUNTIME_DIR"]) / "sidecarchy/control.sock"
+CLEAN_EXIT = "Result=success\nExecMainCode=1\nExecMainStatus=0\n"
+
+
+def event(kind, value):
+    with (STAGING / "events").open("a") as log:
+        log.write(json.dumps([kind, value]) + "\n")
+
+
+def config():
+    return json.loads((STAGING / "config.json").read_text())
+
+
+def file_text(name, default=None):
+    try:
+        return (STAGING / name).read_text()
+    except FileNotFoundError:
+        return default
+
+
+def emit(doc):
+    print(json.dumps(doc), flush=True)
+    return 0
+
+
+def wait_for_gate(path, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def hello(proto=1):
+    return dict(type="hello", proto=proto, backend_version="0.1.0-test", pid=os.getpid(), features=["wifi", "usb"])
+
+
+def backend(args):
+    settings = config()
+    if args == ["--capabilities", "--json"]:
+        if settings.get("caps") == "broken":
+            print("not-json")
+            return 0
+        if settings.get("caps") == "nonzero":
+            emit(hello())
+            return 2
+        if settings.get("caps") == "blocked":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            time.sleep(60)
+        if settings.get("caps") == "overflow":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            print("x" * 150000, flush=True)
+            time.sleep(60)
+        return emit(hello(settings.get("proto", 1)))
+    if args == ["--list", "--json"]:
+        if settings.get("scan_gate"):
+            event("scan-blocked", None)
+            if not wait_for_gate(STAGING / "scan-release", 7):
+                return 1
+        return emit(dict(schema=1, receivers=settings.get("receivers", []), errors=dict(wifi=None, usb=None)))
+    if args == ["--recover", "--json"]:
+        if settings.get("recover_exit", 0):
+            return settings["recover_exit"]
+        return emit(dict(schema=1, **(dict(removed=[], forgotten=[], skipped=[]) | settings.get("recover", {}))))
+    raise SystemExit(f"unexpected backend arguments: {args}")
+
+
+def systemctl(args):
+    if args == ["--user", "is-active", "sidecarchy-session"]:
+        status = file_text("unit", "inactive")
+        gate = STAGING / "hold-unit-poll"
+        if gate.exists():
+            gate.unlink()
+            event("unit-poll-blocked", status)
+            if not wait_for_gate(STAGING / "release-unit-poll", 3):
+                return 1
+        print(status)
+        return 0 if status == "active" else 3
+    if args == ["--user", "show", "--property=MainPID", "--value", "sidecarchy-session"]:
+        print(file_text("unit-pid", "1") if file_text("unit", "inactive") == "active" else "0")
+        return 0
+    if args == ["--user", "stop", "sidecarchy-session"]:
+        settings = config()
+        if settings.get("systemctl_stop_fails"):
+            return 1
+        if "fallback_exit_evidence" in settings:
+            (STAGING / "unit-result").write_text(settings["fallback_exit_evidence"])
+        (STAGING / "unit").write_text("inactive")
+        (STAGING / "unit-stop").touch()
+        return 0
+    if args == ["--user", "show", "--property=Result", "--property=ExecMainCode", "--property=ExecMainStatus",
+                "sidecarchy-session"]:
+        result = file_text("unit-result")
+        if result is None:
+            return 1  # The transient unit was already collected.
+        print(result)
+        return 0
+    raise SystemExit(f"unexpected systemctl arguments: {args}")
+
+
+def systemd_run(args):
+    code = config().get("launch_exit", 0)
+    if code == 0:
+        (STAGING / "unit").write_text("active")
+    return code
+
+
+def encode(doc):
+    return (json.dumps(doc) + "\n").encode()
+
+
+def state(settings):
+    name = settings.get("name", "Test iPad")
+    phase = settings.get("wire_state", "streaming")
+    return dict(type="state", state=phase, since_ms=int(time.time() * 1000),
+                receiver=dict(transport="wifi", name=name, address="192.0.2.22:9000", udid=None,
+                              install_id="test-install", protocol_version=3),
+                output=dict(name="OD-test", width=2732, height=2048, scale=2, position=dict(x=1920, y=0))
+                if phase == "streaming" else None,
+                encoder=dict(backend="libx264", fps_target=24, bitrate=12000000),
+                lease=dict(attached=True, grace_s=30), last_error=None, attempt=None, next_retry_ms=None)
+
+
+def send_bye(peer, session, reason):
+    output = session["output"] if reason == "error" else None
+    ended = session | dict(state="ended", reason=reason, output=output, since_ms=int(time.time() * 1000))
+    (STAGING / "unit").write_text("inactive")
+    peer.sendall(encode(ended) + encode(dict(type="bye", reason=reason, last_error=None)))
+
+
+def serve():
+    settings = config()
+    SOCKET.parent.mkdir(mode=0o700, exist_ok=True)
+    SOCKET.unlink(missing_ok=True)
+    try:
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(SOCKET))
+            server.listen()
+            server.settimeout(0.1)
+            event("listening", os.getpid())
+            disconnected = None
+            while not (STAGING / "unit-stop").exists():
+                if disconnected is not None and time.monotonic() - disconnected >= settings.get("grace", 30):
+                    (STAGING / "unit").write_text("inactive")
+                    event("lease-expired-offline", None)
+                    return 0
+                try:
+                    peer, _ = server.accept()
+                except TimeoutError:
+                    continue
+                with peer:
+                    event("accept", os.getpid())
+                    peer.settimeout(0.075)
+                    try:
+                        if serve_peer(peer, settings):
+                            return 0
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    event("peer-closed", os.getpid())
+                    disconnected = time.monotonic()
+    finally:
+        SOCKET.unlink(missing_ok=True)
+    return 0
+
+
+def serve_peer(peer, settings):
+    session = state(settings)
+    if not settings.get("silent"):
+        if settings.get("invalid_lines"):
+            peer.sendall(b'{"type":"bye","reason":"error","last_error":"' + (b"x" * 65536) + b'"}\n')
+            peer.sendall(b'{"type":"hello", garbage\n')
+        peer.sendall(encode(hello()) + encode(session))
+        if settings.get("invalid_lines"):
+            peer.sendall(b'{"type":"bye","reason":"error","last_error":"' + (b"x" * 65536) + b'"}\n')
+            peer.sendall(b'{"type":"bye","reason":"stopped"\n')
+    read = b""
+    next_stats = 0
+    while not (STAGING / "unit-stop").exists():
+        reason = file_text("bye")
+        if reason:
+            send_bye(peer, session, reason)
+            return True
+        if settings.get("oversize_gate") and (STAGING / "start-oversize").exists():
+            (STAGING / "start-oversize").unlink()
+            # Deliberately cross 64 KiB without a newline. The next chunk's
+            # bye-looking suffix is still part of the dropped line.
+            peer.sendall(b"x" * (128 * 1024))
+            event("oversize-partial-sent", None)
+        if settings.get("oversize_gate") and (STAGING / "end-oversize").exists():
+            (STAGING / "end-oversize").unlink()
+            peer.sendall(encode(dict(type="bye", reason="stopped"))
+                         + encode(session | {"receiver": session["receiver"] | {"name": "After overflow"}})
+                         + encode(dict(type="stats", fps=29)))
+        if settings.get("split_utf8") and (STAGING / "send-split-utf8").exists():
+            (STAGING / "send-split-utf8").unlink()
+            updated = session | {"receiver": session["receiver"] | {"name": "Café — Kyle’s iPad"}}
+            raw = (json.dumps(updated, ensure_ascii=False) + "\n").encode("utf-8")
+            cut1 = raw.index("é".encode("utf-8")) + 1
+            cut2 = raw.index("’".encode("utf-8")) + 2
+            peer.sendall(raw[:cut1])
+            time.sleep(0.05)
+            peer.sendall(raw[cut1:cut2])
+            time.sleep(0.05)
+            peer.sendall(raw[cut2:])
+            event("split-utf8-sent", None)
+        now = time.monotonic()
+        if not settings.get("silent") and not settings.get("no_stats") and now >= next_stats:
+            peer.sendall(encode(dict(type="stats", fps=24, phone=dict(fps=23.5))))
+            next_stats = now + 1
+        try:
+            data = peer.recv(4096)
+        except TimeoutError:
+            continue
+        if not data:
+            return False
+        read += data
+        while b"\n" in read:
+            line, read = read.split(b"\n", 1)
+            cmd = json.loads(line)
+            event("socket", cmd)
+            if cmd == {"type": "stop"} and not settings.get("ignore_stop"):
+                if settings.get("no_stop_bye"):
+                    (STAGING / "unit-result").write_text(CLEAN_EXIT)
+                    (STAGING / "unit").write_text("inactive")
+                else:
+                    send_bye(peer, session, "stopped")
+                return True
+            if cmd == {"type": "status"} and not settings.get("silent") and not settings.get("ignore_status"):
+                peer.sendall(encode(session))
+    return True
+
+
+if __name__ == "__main__":
+    kind, *argv = sys.argv[1:]
+    event(kind, argv if kind != "serve" else os.getpid())
+    if kind != "serve":
+        event("process", os.getpid())
+    functions = dict(backend=backend, systemctl=systemctl)
+    functions.update({"systemd-run": systemd_run, "notify-send": lambda _: 0, "serve": lambda _: serve()})
+    raise SystemExit(functions[kind](argv))

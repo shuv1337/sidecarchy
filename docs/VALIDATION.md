@@ -162,3 +162,23 @@ A fresh `makepkg -Csi` from the Sidecarchy repository has not been validated.
 VA-API is likewise not accepted in v1: the current CPU-frame encoder path has
 no VAAPI hardware-frame upload context, so auto-selection skips it and explicit
 selection fails closed. NVENC and x264 are validated on the target machine.
+
+## Omarchy plugin automated verification — 2026-11-27
+
+Verified on `batch/sidecarchy-1` (`dev.shuv.sidecarchy`, Slice 1 controller + Slice 2 bar widget and panel UI, including review-fix rounds `fix/sidecarchy-service-review` and `fix/sidecarchy-ui-review`):
+
+- **Unit and static safety checks** (`node --test tests/plugin/*.test.cjs`): 23/23 passed (16 `model.test.cjs` + 7 `static.test.cjs`, covering chunked UTF-8 line framing, unit exit-evidence classification, markup neutralization, single-pass placeholder formatting, option/systemd injection rejection, prototype-key safety, view derivation matrix, `Text.PlainText` enforcement, zero `IpcHandler`/`ShellIpc` in UI, zero `?.`/`??`, zero hardcoded hex colors, zero symlinks, and manifest/catalog schema).
+- **Offscreen Quickshell UI behavioral suite** (`tests/plugin/run_ui.sh` driving `tests/plugin/tst_ui.qml` against real `/usr/share/omarchy/shell/{Commons,Ui}`): 4/4 test groups passed with zero QML runtime errors (`ProgressLine` stops animating when `opened: false`, `SettingsBlock` Position `Dropdown` re-syncs across receiver switches after imperative writes and closes on panel close, `PanelContent` clears cursor when a focused stop vanishes while preserving stop identity across insertions and excluding disabled header / ambiguous rows, and `PanelContent` scrolls `Flickable` to keep the keyboard cursor in view). Note: standalone `/usr/lib/qt6/bin/qmltestrunner` cannot load Omarchy's `qs.Commons` because `quickshell-coreplugin` is statically linked into `/usr/bin/quickshell`, so `run_ui.sh` runs `tst_ui.qml` inside offscreen `quickshell`.
+- **Seam-3 headless Quickshell controller suite** (`tests/plugin/run.sh`): 24/24 passed under `QT_QPA_PLATFORM=offscreen` (all spawned processes reaped), including socket reconnect-by-recreate wedge regression, silent-hello unresponsive escalation, `connecting` state-reply watchdog without false unresponsive, queued `checkUnit` across overlapping transitions, skipped-stop-recovery two-session non-poisoning, fallback stop exit-evidence verification, teardown `bye{error}` marker retention + manual recovery, split multi-byte UTF-8 across socket reads (`Café — Kyle’s iPad`) alongside oversized >64 KiB line rejection, crash auto-recover + single notification, markup-neutralized `notify-send` body, hot-reload lease preservation, deterministic scan coalescing, and single-target IPC verification.
+- **Clean-archive Rust suite** (run locally because GitHub Actions billing limits prevented hosted runners from starting): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, 193/193 unit tests, and 11/11 `tests/controlled.rs` integration tests (with `TMPDIR=/tmp`) all passed; zero Rust files modified in this PR.
+- **Qt 6 `qmllint`**: exited 0 across `Service.qml`, `BarWidget.qml`, `lib/OneShot.qml`, `ui/*.qml`, `tests/plugin/harness/shell.qml`, and `tests/plugin/tst_ui.qml` (zero syntax, shadowing, attached-property, or block-scope warnings).
+- **Manifest and layout validation** (`omarchy plugin validate`): exited 0 on both the working tree and a clean `git archive` export of `HEAD`.
+- **Bar widget slot visual render** (`omarchy agent look plugin`): renders the bar widget slot only (not the open popup panel); rendered cleanly at `32x30` in the Omarchy bar strip with zero QML warnings or errors, visually inspected (`󰍹` dim idle glyph centered in the right-aligned bar slot).
+
+### Pending live acceptance (`shuvmbp`, Hyprland 0.57.2 + physical iPad)
+
+The following live hardware and compositor matrix rows are **not** inferred from automated checks and remain pending Kyle's live run on `shuvmbp`:
+
+- Live Hyprland 0.57.2 `omarchy-shell` panel interaction (mouse + full keyboard navigation, `Dropdown`, `ButtonGroup`, `ToggleSwitch`, RTL mirroring, `prefers-reduced-motion`).
+- Live physical iPad Wi-Fi and USB sessions via the panel (discovery, explicit selection, Connect, streaming telemetry, iPad lock/wake workspace restoration, retrying, Disconnect readback confirmation, crash recovery, and shell restart within/beyond the 30 s lease).
+- Fresh `makepkg -Csi` from `https://github.com/shuv1337/sidecarchy` followed by `omarchy plugin add` / `enable` / `bar put` / `remove`.

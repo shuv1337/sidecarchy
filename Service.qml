@@ -1,0 +1,916 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "lib" as Lib
+import "lib/Model.js" as Model
+import "lib/TextSafety.js" as TextSafety
+
+Item {
+  id: root
+
+  property var shell: null
+  property string language: "en"
+  property string runtimeDirOverride: ""
+  readonly property string runtimeDir: runtimeDirOverride || Quickshell.env("XDG_RUNTIME_DIR") || ""
+  readonly property string socketPath: runtimeDir ? runtimeDir + "/sidecarchy/control.sock" : ""
+  readonly property string markerPath: runtimeDir ? runtimeDir + "/sidecarchy/controller.json" : ""
+  readonly property string unitName: Model.UNIT_NAME
+
+  property string phase: "probing"
+  property var backend: null
+  property var inlineEntry: ({})
+  readonly property var settings: Model.normalizeSettings(inlineEntry)
+  readonly property var selection: settings.selection
+  readonly property string backendCommand: settings.backendPath || Model.DEFAULT_BACKEND
+  property var session: null
+  property var terminalState: null
+  property var stats: null
+  property var scan: null
+  property bool scanning: false
+  property var notice: null
+  property string expectedId: ""
+  property double sessionStartedMs: 0
+  readonly property var view: Model.deriveView(snapshot())
+  readonly property string installCommand: "git clone https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi"
+  readonly property string upgradeCommand: "cd sidecarchy && git pull && cd packaging/arch && makepkg -Csi"
+
+  // The controller is the sole writer; widgets can adopt, but do not persist.
+  property bool initialized: false
+  property bool completed: false
+  property int lifecycle: 0
+  property bool disposing: false
+  property var pendingSelection: null
+  property var pendingUnitCheck: null
+  property var launchedRow: null
+  property string managedBackend: ""
+  property bool hadHello: false
+  property bool handshake: false
+  property int sessionPid: 0
+  property int socketGeneration: 0
+  property Socket currentPeer: null
+  property int unitPid: 0
+  property int failures: 0
+  property double lastStatsMs: 0
+  property double lastWireMs: 0
+  property double statusProbeSentMs: 0
+  property bool statsStatusProbed: false
+  property bool scanQueued: false
+  property bool resolveQueued: false
+  property bool scanOnProbe: false
+  property bool stoppingViaUnit: false
+  property bool confirmingStop: false
+  property bool hasControllerMarker: false
+  property var startupMarker: null
+
+  function snapshot() {
+    return { phase: phase, session: session, stats: stats, scan: scan, scanning: scanning,
+      notice: notice, selection: selection, backend: backend, expectedId: expectedId, terminalState: terminalState }
+  }
+
+  function entryFromShell() {
+    var layout = shell && shell.barConfig ? shell.barConfig.layout : null
+    if (!layout) return null
+    var sections = Object.keys(layout)
+    for (let s = 0; s < sections.length; s++) {
+      const items = layout[sections[s]]
+      if (!Array.isArray(items)) continue
+      for (let i = 0; i < items.length; i++) {
+        if (items[i] && items[i].id === Model.PLUGIN_ID) return items[i]
+      }
+    }
+    return null
+  }
+
+  function initialize() {
+    if (!completed || !shell || initialized) return
+    initialized = true
+    var entry = entryFromShell()
+    if (entry) adoptSettings(entry)
+    if (markerPath) {
+      try {
+        const raw = markerFile.text()
+        hasControllerMarker = raw.length > 0
+        if (raw.length <= 2048) {
+          const stored = JSON.parse(raw)
+          if (stored && stored.schema === 1 && typeof stored.startedMs === "number"
+              && stored.startedMs > 0 && stored.startedMs <= Date.now()) startupMarker = stored
+        }
+      } catch (e) { /* no usable marker */ }
+    }
+    probe(true)
+  }
+  onShellChanged: initialize()
+  Component.onCompleted: {
+    completed = true
+    initialize()
+  }
+  Component.onDestruction: {
+    disposing = true
+    // Do not send stop: destroying the Socket relinquishes the backend Lease.
+  }
+
+  function adoptSettings(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return
+    // This is a complete shell entry, not a local patch. Absence is deletion.
+    var next = Model.mergeInlineEntry({}, value)
+    if (JSON.stringify(next) !== JSON.stringify(inlineEntry)) inlineEntry = next
+  }
+
+  function persist(next) {
+    if (JSON.stringify(next) === JSON.stringify(inlineEntry)) return
+    inlineEntry = next
+    if (shell && typeof shell.updateEntryInline === "function")
+      shell.updateEntryInline(Model.PLUGIN_ID, next)
+  }
+
+  function selectReceiver(row) {
+    var selected = scan ? Model.resolveSelection(row, scan.receivers) : null
+    if (!selected) return false
+    persist(Model.mergeInlineEntry(inlineEntry, { selection: Model.normalizeSelection(selected) }))
+    if (notice && notice.reason === "not_found") notice = null
+    return true
+  }
+
+  function saveReceiverSettings(transport, key, patch) {
+    // lastUsedMs is owned by the controller and only set once attached.
+    if (!patch || typeof patch !== "object") return
+    var edited = {}
+    var fields = ["position", "scale", "encoder", "fps", "bitrate", "showCursor"]
+    fields.forEach(function(field) {
+      if (Object.prototype.hasOwnProperty.call(patch, field)) edited[field] = patch[field]
+    })
+    persist(Model.upsertReceiverSettings(inlineEntry, transport, key, edited))
+  }
+
+  function panelOpened() {
+    if (!initialized) return
+    scanOnProbe = !scan || Date.now() - scan.atMs > Model.SCAN_STALE_MS
+    if (!probe(false) && !caps.busy) maybePanelScan()
+  }
+
+  function recheck() {
+    if (!initialized) return
+    if (phase === "unresponsive") {
+      if (probe(false)) checkUnit(function(status) {
+        if (phase !== "unresponsive") return
+        if (status === "active") startAttach()
+        else if (status === "inactive") unitGone()
+      })
+    } else probe(false)
+  }
+
+  function sessionExists() {
+    return ["launching", "attaching", "attached", "unresponsive", "stopping"].indexOf(phase) !== -1
+  }
+
+  function transitionBusy() {
+    return ["probing", "checking", "recovering", "resolving", "launching", "attaching", "stopping"].indexOf(phase) !== -1
+  }
+
+  function condition(reason, tone, actions, detail, command) {
+    return { reason: reason, tone: tone, titleKey: "notice." + reason + ".title",
+      bodyKey: "notice." + reason + ".body", actions: actions,
+      detail: detail || null, command: command || null }
+  }
+
+  function reportBackendProblem(problem) {
+    phase = problem
+    var cmd = problem === "missing" ? installCommand : problem === "incompatible" ? upgradeCommand : ""
+    notice = condition(problem, problem === "missing" ? "dim" : "urgent",
+      cmd ? ["recheck", "copyCommand", "openLogs"] : ["recheck", "openLogs"], null, cmd)
+    scanOnProbe = false
+  }
+
+  function probe(initial) {
+    if (caps.busy || (!initial && transitionBusy())) return false
+    var live = sessionExists()
+    var previousEnd = phase === "ended" ? notice : null
+    // Live file upgrades must not make Disconnect disappear or drop the Lease.
+    var token = live ? lifecycle : ++lifecycle
+    if (!live) phase = "probing"
+    var command = backendCommand
+    var handle = function(result) {
+      if (token !== lifecycle) return
+      var classification = Model.classifyCapabilities(result)
+      backend = classification
+      if (live) {
+        maybePanelScan()
+        return
+      }
+      if (classification.phase !== "ok") {
+        reportBackendProblem(classification.phase)
+        return
+      }
+      phase = "checking"
+      checkUnit(function(status) {
+        if (status === "active") {
+          managedBackend = command
+          startAttach()
+          maybePanelScan()
+        } else if (status === "inactive") {
+          autoRecover("startup", previousEnd)
+        } else unitUnavailable()
+      })
+    }
+    if (command !== Model.DEFAULT_BACKEND && !TextSafety.validateBackendPath(command)) {
+      handle({ exitCode: -1 })
+      notice = condition("invalid_backend_path", "urgent", ["recheck", "openLogs"])
+    } else caps.run([command, "--capabilities", "--json"], 5000, Model.MAX_LINE_BYTES, handle)
+    return true
+  }
+
+  function checkUnit(callback) {
+    pendingUnitCheck = { token: lifecycle, callback: callback }
+    runPendingUnitCheck()
+  }
+
+  function runPendingUnitCheck() {
+    if (unit.busy || !pendingUnitCheck || disposing) return
+    var request = pendingUnitCheck
+    pendingUnitCheck = null
+    if (request.token !== lifecycle) return
+    unit.run(["systemctl", "--user", "is-active", unitName], 2000, 4096, function(result) {
+      try {
+        if (request.token !== lifecycle) return
+        const text = result.stdout.trim()
+        if ((result.exitCode === 0 || result.exitCode === 3)
+            && ["active", "reloading", "activating", "deactivating", "refreshing"].indexOf(text) !== -1)
+          request.callback("active")
+        else if ((result.exitCode === 3 || result.exitCode === 4)
+                 && ["inactive", "failed", "unknown"].indexOf(text) !== -1)
+          request.callback("inactive")
+        else request.callback("unknown")
+      } finally {
+        runPendingUnitCheck()
+      }
+    })
+  }
+
+  function unitUnavailable() {
+    phase = "broken"
+    notice = condition("unit_check_failed", "urgent", ["recheck", "openLogs"])
+    scanOnProbe = false
+  }
+
+  function maybePanelScan() {
+    if (!scanOnProbe || phase === "probing" || phase === "checking" || phase === "recovering") return
+    scanOnProbe = false
+    if (!scan || Date.now() - scan.atMs > Model.SCAN_STALE_MS) requestScan()
+  }
+
+  function requestScan() {
+    if (!backend || backend.phase !== "ok" || phase === "external") return
+    if (listing.busy || scanning) {
+      scanQueued = true
+      return
+    }
+    startScan(false)
+  }
+
+  function startScan(forConnect) {
+    var command = forConnect ? managedBackend : backendCommand
+    if (command !== Model.DEFAULT_BACKEND && !TextSafety.validateBackendPath(command)) return
+    scanning = true
+    listing.run([command, "--list", "--json"], 8000, Model.MAX_LIST_BYTES, function(result) {
+      var parsed = result.exitCode === 0 && !result.overflow && !result.timedOut ? Model.parseList(result.stdout) : null
+      if (parsed) {
+        parsed.atMs = Date.now()
+        scan = parsed
+        if (notice && (notice.reason === "scan_failed" || (notice.reason === "not_found"
+            && Model.resolveSelection(selection, parsed.receivers)))) notice = null
+      }
+      scanning = false
+      if (forConnect) {
+        scanQueued = false
+        resolveAndLaunch(parsed)
+      } else if (resolveQueued) {
+        resolveQueued = false
+        scanQueued = false
+        startScan(true)
+      } else if (scanQueued) {
+        scanQueued = false
+        startScan(false)
+      } else if (!parsed && (phase === "idle" || phase === "ended")) {
+        notice = condition("scan_failed", "dim", ["rescan", "openLogs"])
+      }
+    })
+  }
+
+  function requestConnect() {
+    if (["missing", "broken", "incompatible", "external", "unresponsive"].indexOf(phase) !== -1) return phase
+    if (phase !== "idle" && phase !== "ended") return "busy"
+    // An older explicit systemctl stop may still be returning after bye.
+    if (stopper.busy || stopEvidence.busy) return "busy"
+    if (backend && backend.phase !== "ok") {
+      reportBackendProblem(backend.phase)
+      return phase
+    }
+    if (!selection) return "no-selection"
+    if (backendCommand !== Model.DEFAULT_BACKEND && !TextSafety.validateBackendPath(backendCommand)) {
+      notice = condition("invalid_backend_path", "urgent", ["recheck", "openLogs"])
+      phase = "broken"
+      return "broken"
+    }
+    if (!socketPath || !TextSafety.validateBackendPath(socketPath) || TextSafety.utf8Length(socketPath) > 107) {
+      notice = condition("invalid_runtime", "urgent", ["openLogs"])
+      phase = "broken"
+      return "broken"
+    }
+    ++lifecycle
+    pendingSelection = selection
+    terminalState = null
+    managedBackend = backendCommand
+    phase = "resolving"
+    notice = null
+    checkUnit(function(status) {
+      if (status === "active") startAttach()
+      else if (status === "inactive") runRecover("connect")
+      else unitUnavailable()
+    })
+    return "ok"
+  }
+
+  function resolveAndLaunch(parsed) {
+    if (phase !== "resolving") return
+    var wanted = pendingSelection
+    pendingSelection = null
+    var row = parsed ? Model.resolveSelection(wanted, parsed.receivers) : null
+    if (!row) {
+      phase = "idle"
+      notice = parsed ? condition("not_found", "dim", ["rescan"], wanted.name)
+        : condition("scan_failed", "dim", ["rescan", "openLogs"])
+      return
+    }
+    // Selecting another row while discovery is running cannot launch the older selection.
+    if (!selection || selection.transport !== wanted.transport || selection.key !== wanted.key) {
+      phase = "idle"
+      return
+    }
+    var argv = Model.buildLaunchArgv({ backend: managedBackend, sockPath: socketPath, row: row,
+      receiverSettings: Model.findReceiverSettings(settings, row.transport, row.key) })
+    if (!argv) {
+      phase = "idle"
+      notice = condition("launch_failed", "urgent", ["recheck", "openLogs"])
+      return
+    }
+    launchedRow = row
+    expectedId = row.install_id || ""
+    phase = "launching"
+    launcher.run(argv, 8000, 4096, function(result) {
+      if (phase !== "launching") return
+      if (result.exitCode === 10) external()
+      else if (result.exitCode === 0 && !result.timedOut && !result.overflow) startAttach()
+      else checkUnit(function(status) {
+        if (status === "active") startAttach()
+        else if (status === "inactive") autoRecover("launch")
+        else unitUnavailable()
+      })
+    })
+  }
+
+  function startAttach() {
+    pendingSelection = null
+    phase = "attaching"
+    notice = null
+    failures = 0
+    dropSocket()
+    nextAttempt.interval = 1
+    nextAttempt.restart()
+  }
+
+  function dropSocket() {
+    ++socketGeneration
+    handshake = false
+    unitPid = 0
+    handshakeDeadline.stop()
+    nextAttempt.stop()
+    currentPeer = null
+    socketLoader.active = false
+  }
+
+  function newSocket() {
+    if (phase !== "attaching") return
+    dropSocket()
+    var generation = socketGeneration
+    // Match the control peer to the managed unit, not just the socket path.
+    // A terminal launch can take the backend lock during our fresh scan.
+    unitIdentity.run(["systemctl", "--user", "show", "--property=MainPID", "--value", unitName], 2000, 4096, function(result) {
+      if (!isGeneration(generation) || phase !== "attaching") return
+      var pid = result.stdout.trim()
+      if (result.exitCode !== 0 || !/^[1-9][0-9]{0,8}$/.test(pid)) {
+        socketLost(generation)
+        return
+      }
+      unitPid = Number(pid)
+      Qt.callLater(function() {
+        if (!root.isGeneration(generation) || root.phase !== "attaching") return
+        handshakeDeadline.restart()
+        socketLoader.active = true
+      })
+    })
+  }
+
+  function isGeneration(generation) {
+    return !disposing && generation === socketGeneration
+  }
+
+  function socketLost(generation) {
+    if (!isGeneration(generation) || (phase !== "attached" && phase !== "attaching"
+        && phase !== "stopping" && phase !== "unresponsive")) return
+    // Do not unload a Socket during its own C++ error/readyRead signal.
+    Qt.callLater(function() {
+      if (!root.isGeneration(generation) || !root.sessionExists()) return
+      root.dropSocket()
+      // The phase's unit watcher owns exit confirmation in these states.
+      if (root.phase === "stopping" || root.phase === "unresponsive") return
+      root.phase = "attaching"
+      root.failures++
+      root.checkAttachUnit()
+    })
+  }
+
+  function checkAttachUnit() {
+    checkUnit(function(status) {
+      if (phase !== "attaching") return
+      if (status === "inactive") unitGone()
+      else if (failures >= 10) unresponsive()
+      else {
+        nextAttempt.interval = Math.min(2000, 250 * Math.pow(2, failures - 1))
+        nextAttempt.restart()
+      }
+    })
+  }
+
+  function unresponsive() {
+    phase = "unresponsive"
+    notice = condition("unresponsive", "urgent", ["stopUnresponsive", "openLogs"])
+  }
+
+  function socketLine(generation, line) {
+    if (!isGeneration(generation) || !sessionExists()) return
+    var doc = Model.parseLine(line)
+    if (!doc) return
+    if (!handshake) {
+      if (doc.type !== "hello") return
+      if (doc.pid !== unitPid) {
+        socketLost(generation)
+        return
+      }
+      if (!Model.compatible(doc)) {
+        Qt.callLater(function() {
+          if (!root.isGeneration(generation)) return
+          root.dropSocket()
+          root.backend = { phase: "incompatible", hello: doc }
+          root.reportBackendProblem("incompatible")
+        })
+        return
+      }
+      handshake = true
+      handshakeDeadline.stop()
+      if (sessionPid !== doc.pid) {
+        session = null
+        stats = null
+        if (!launchedRow) expectedId = ""
+        sessionStartedMs = Date.now()
+        if (startupMarker && startupMarker.pid === doc.pid) {
+          sessionStartedMs = startupMarker.startedMs
+          const savedId = startupMarker.expectedId
+          if (TextSafety.validateToken(savedId, /^[A-Za-z0-9][A-Za-z0-9._-]*$/, 128)) expectedId = savedId
+        }
+        sessionPid = doc.pid
+      }
+      startupMarker = null
+      if (markerPath) {
+        markerFile.setText(JSON.stringify({ schema: 1, pid: sessionPid, startedMs: sessionStartedMs, expectedId: expectedId }))
+        hasControllerMarker = true
+      }
+      hadHello = true
+      terminalState = null
+      failures = 0
+      lastWireMs = Date.now()
+      lastStatsMs = lastWireMs
+      statusProbeSentMs = 0
+      statsStatusProbed = false
+      phase = "attached"
+      notice = null
+      if (launchedRow) {
+        persist(Model.upsertReceiverSettings(inlineEntry, launchedRow.transport, launchedRow.key, { lastUsedMs: Date.now() }))
+        launchedRow = null
+      }
+      return
+    }
+    if (doc.type === "state" || doc.type === "stats") {
+      lastWireMs = Date.now()
+      statusProbeSentMs = 0
+    }
+    if (doc.type === "state") {
+      if (!expectsStats(session) && expectsStats(doc)) {
+        // No stats were due before this state. Start its own full window.
+        lastStatsMs = lastWireMs
+        statsStatusProbed = false
+      }
+      session = doc
+    } else if (doc.type === "stats") {
+      stats = doc
+      lastStatsMs = lastWireMs
+      statsStatusProbed = false
+    } else if (doc.type === "bye") {
+      const name = session && session.receiver ? session.receiver.name : null
+      const ended = Model.noticeForEnded(doc.reason, { name: name || (selection ? selection.name : null), error: doc.last_error })
+      terminalState = session && session.state === "ended" && session.reason === doc.reason ? session : null
+      // Mark this generation finished before the following peer-close callback.
+      ++socketGeneration
+      Qt.callLater(root.dropSocket)
+      finishSession(ended, true, doc.reason !== "error")
+    }
+    if (phase === "unresponsive" && notice && notice.reason === "unresponsive"
+        && (doc.type === "stats" || (doc.type === "state" && !expectsStats(session)))) {
+      phase = "attached"
+      notice = null
+    }
+  }
+
+  function expectsStats(wire) {
+    return !!wire && ["streaming", "sleeping", "retrying"].indexOf(wire.state) !== -1
+  }
+
+  function watchdogExpired(now) {
+    return expectsStats(session) ? now - lastStatsMs >= 10000
+      : statusProbeSentMs > 0 && now - statusProbeSentMs >= 5000
+  }
+
+  function pollWatchdog() {
+    if (!handshake) return
+    var now = Date.now()
+    if (watchdogExpired(now)) {
+      // Only idle polls yield to a pending explicit transition.
+      if (!unit.busy) checkUnit(function(status) {
+        if (phase !== "attached" || !watchdogExpired(Date.now())) return
+        if (status === "inactive") unitGone()
+        else unresponsive()
+      })
+    } else if (expectsStats(session)) {
+      // A state reply proves the socket responds, but does not replace stats.
+      if (!statsStatusProbed && now - lastStatsMs >= 5000 && sendSocket("status")) {
+        statusProbeSentMs = now
+        statsStatusProbed = true
+      }
+    } else if (!statusProbeSentMs && now - lastWireMs >= 5000 && sendSocket("status")) {
+      statusProbeSentMs = now
+    }
+  }
+
+  function sendSocket(type) {
+    var socket = currentPeer
+    if (!handshake || !socket || !socket.connected) return false
+    socket.write(JSON.stringify({ type: type }) + "\n")
+    socket.flush()
+    return true
+  }
+
+  function requestDisconnect() {
+    if (phase === "unresponsive") return "unresponsive"
+    if (phase === "external") return "external"
+    if (transitionBusy()) return "busy"
+    if (phase !== "attached") return "not-running"
+    ++lifecycle
+    clearStopAttempt()
+    phase = "stopping"
+    notice = null
+    if (sendSocket("stop")) stopDeadline.restart()
+    else stopByUnit()
+    return "ok"
+  }
+
+  function stopUnresponsive() {
+    if (phase !== "unresponsive") return
+    ++lifecycle
+    clearStopAttempt()
+    phase = "stopping"
+    notice = null
+    stopByUnit()
+  }
+
+  function stopByUnit() {
+    if (phase !== "stopping" || stoppingViaUnit) return
+    stoppingViaUnit = true
+    var token = lifecycle
+    stopper.run(["systemctl", "--user", "stop", unitName], 15000, 4096, function() {
+      if (lifecycle !== token || phase !== "stopping") return
+      checkStopped()
+    })
+  }
+
+  function checkStopped() {
+    checkUnit(function(status) {
+      if (phase !== "stopping") return
+      if (status === "inactive") confirmInactiveStop()
+      else {
+        clearStopAttempt()
+        phase = "unresponsive"
+        notice = condition("stop_failed", "urgent", ["stopUnresponsive", "openLogs"])
+      }
+    })
+  }
+
+  function confirmInactiveStop() {
+    if (confirmingStop) return
+    confirmingStop = true
+    stopDeadline.stop()
+    // systemctl stop's exit code only tells us whether its job completed.
+    // The transient unit may already have been collected when we ask again.
+    var token = lifecycle
+    stopEvidence.run(["systemctl", "--user", "show", "--property=Result", "--property=ExecMainCode",
+      "--property=ExecMainStatus", unitName], 2000, 4096, function(result) {
+      if (token !== lifecycle || phase !== "stopping") return
+      var evidence = Model.classifyStopEvidence(result)
+      autoRecover(evidence === "crashed" ? "crash" : evidence === "stopped" ? "stop" : "stop_unconfirmed")
+    })
+  }
+
+  function unitGone() {
+    autoRecover(hadHello ? "crash" : launchedRow ? "launch" : "startup")
+  }
+
+  function autoRecover(origin, previousEnd) {
+    dropSocket()
+    clearStopAttempt()
+    phase = "recovering"
+    runRecover(origin, previousEnd)
+  }
+
+  function recover() {
+    if (!initialized || recovery.busy || sessionExists() || transitionBusy()
+        || !backend || backend.phase !== "ok") return
+    ++lifecycle
+    phase = "checking"
+    checkUnit(function(status) {
+      if (status === "active") {
+        managedBackend = backendCommand
+        startAttach()
+      } else if (status === "inactive") autoRecover("manual")
+      else unitUnavailable()
+    })
+  }
+
+  function runRecover(origin, previousEnd) {
+    var stopRecovery = origin === "stop" || origin === "stop_unconfirmed"
+    var command = stopRecovery || ["connect", "crash", "launch"].indexOf(origin) !== -1
+      ? managedBackend : backendCommand
+    if (!command || (command !== Model.DEFAULT_BACKEND && !TextSafety.validateBackendPath(command))) {
+      unitUnavailable()
+      return
+    }
+    var token = lifecycle
+    recovery.run([command, "--recover", "--json"], 8000, Model.MAX_LIST_BYTES, function(result) {
+      if (token !== lifecycle) return
+      var report = Model.parseRecover(result.stdout, result.overflow || result.timedOut ? -1 : result.exitCode)
+      if (report.status === "external") {
+        external()
+        return
+      }
+      var ok = report.status === "ok"
+      var removed = ok && report.removed.length > 0
+      var skipped = ok && report.skipped.length > 0
+      if (origin === "connect" && ok && !skipped) {
+        clearControllerMarker()
+        if (scanning) resolveQueued = true
+        else startScan(true)
+        return
+      }
+      if (origin === "crash" || (origin === "startup" && removed) || (origin === "stop" && removed)) {
+        const name = session && session.receiver ? session.receiver.name : null
+        const ended = Model.noticeForEnded("crashed", { name: name || (selection ? selection.name : null), removed: removed })
+        if (skipped || !ok) ended.actions = ["recover", "openLogs"]
+        finishSession(ended, true, ok && !skipped)
+        if (skipped || !ok) phase = "stale"
+      } else if (!ok || skipped) {
+        resetSession(false)
+        phase = "stale"
+        notice = condition(skipped ? "stale" : "recover_failed", skipped ? "dim" : "urgent", ["recover", "openLogs"],
+          skipped ? report.skipped[0] : null)
+      } else if (stopRecovery) {
+        finishSession(Model.noticeForEnded(origin === "stop" ? "stopped" : "stop_unconfirmed", null), false, true)
+      } else if (origin === "startup" && startupMarker) {
+        finishSession(Model.noticeForEnded("shell_was_away", null), false, true)
+      } else if (origin === "launch") {
+        finishSession(condition("launch_failed", "urgent", ["recheck", "openLogs"]), false, true)
+      } else if (previousEnd) {
+        if (previousEnd.reason === "error") terminalState = null
+        resetSession(true)
+        phase = "ended"
+        notice = previousEnd
+      } else {
+        resetSession(true)
+        phase = "idle"
+        notice = origin === "manual" ? condition("recovered", "dim", []) : null
+      }
+      maybePanelScan()
+    })
+  }
+
+  function external() {
+    dropSocket()
+    resetSession(false)
+    phase = "external"
+    notice = condition("external", "dim", ["recheck", "openLogs"])
+    scanOnProbe = false
+  }
+
+  function finishSession(ended, allowNotify, clean) {
+    ++lifecycle
+    resetSession(clean)
+    notice = ended
+    phase = "ended"
+    if (allowNotify && Model.shouldNotifyReason(ended.reason)) notifyEnded(ended)
+  }
+
+  function clearStopAttempt() {
+    stopDeadline.stop()
+    stoppingViaUnit = false
+    confirmingStop = false
+  }
+
+  function clearControllerMarker() {
+    startupMarker = null
+    if (!hasControllerMarker || !markerPath) return
+    // FileView can atomically write, but exposes no unlink operation.
+    markerRemoval.run(["rm", "-f", "--", markerPath], 2000, 4096, function(result) {
+      if (result.exitCode !== 0) console.warn("Sidecarchy could not remove its controller marker")
+      else hasControllerMarker = false
+    })
+  }
+
+  function resetSession(clean) {
+    hadHello = false
+    session = null
+    stats = null
+    expectedId = ""
+    sessionStartedMs = 0
+    sessionPid = 0
+    pendingSelection = null
+    launchedRow = null
+    clearStopAttempt()
+    if (clean) clearControllerMarker()
+  }
+
+  function catalog(raw) {
+    try {
+      const parsed = JSON.parse(raw)
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
+    } catch (e) {
+      return {}
+    }
+  }
+
+  readonly property string localeCode: /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(language) ? language : "en"
+  readonly property string baseCode: localeCode.split("-")[0]
+  readonly property var englishStrings: catalog(englishFile.text())
+  readonly property var baseStrings: baseFile.path ? catalog(baseFile.text()) : ({})
+  readonly property var localStrings: localFile.path ? catalog(localFile.text()) : ({})
+
+  function translate(key, args) {
+    var text = localStrings[key] || baseStrings[key] || englishStrings[key]
+    if (typeof text !== "string") text = key
+    return text.replace(/%([1-9])/g, function(all, num) {
+      return args && args[Number(num) - 1] != null ? String(args[Number(num) - 1]) : all
+    })
+  }
+
+  function notifyEnded(ended) {
+    var name = ended.name || translate("receiver.generic")
+    var title = TextSafety.plainText(translate(ended.titleKey, [name]), 200)
+    var body = TextSafety.neutralizeMarkup(translate(ended.bodyKey, [name]), 200)
+    Quickshell.execDetached(["notify-send", "--app-name=Sidecarchy", "--urgency=" +
+      (ended.tone === "urgent" ? "critical" : "normal"), "--", title, body])
+  }
+
+  function openLogs() {
+    Quickshell.execDetached(["xdg-terminal-exec", "journalctl", "--user", "-u", unitName, "-f"])
+  }
+
+  function copyCommand(cmd) {
+    if (cmd === installCommand || cmd === upgradeCommand)
+      Quickshell.execDetached(["wl-copy", "--", cmd])
+  }
+
+  Lib.OneShot { id: caps }
+  Lib.OneShot { id: listing }
+  Lib.OneShot { id: unit }
+  Lib.OneShot { id: unitIdentity }
+  Lib.OneShot { id: recovery }
+  Lib.OneShot { id: launcher }
+  Lib.OneShot { id: stopper }
+  Lib.OneShot { id: stopEvidence }
+  Lib.OneShot { id: markerRemoval }
+
+  FileView {
+    id: markerFile
+    path: root.markerPath
+    printErrors: false
+    blockLoading: true
+    blockWrites: true
+    atomicWrites: true
+  }
+  FileView {
+    id: englishFile
+    path: Qt.resolvedUrl("i18n/en.json")
+    blockLoading: true
+  }
+  FileView {
+    id: baseFile
+    path: root.baseCode !== root.localeCode && root.baseCode !== "en" ? Qt.resolvedUrl("i18n/" + root.baseCode + ".json") : ""
+    blockLoading: true
+    printErrors: false
+  }
+  FileView {
+    id: localFile
+    path: root.localeCode !== "en" ? Qt.resolvedUrl("i18n/" + root.localeCode + ".json") : ""
+    blockLoading: true
+    printErrors: false
+  }
+
+  Loader {
+    id: socketLoader
+    active: false
+    sourceComponent: Component {
+      Socket {
+        id: peer
+        property int generation: 0
+        path: root.socketPath
+        // Quickshell 0.3.2's SplitParser splits on raw LF bytes before UTF-8
+        // decoding; splitMarker: "" decodes each read independently and
+        // corrupts multi-byte UTF-8 split across socket reads. Model.parseLine
+        // enforces the 64 KiB UTF-8 cap on every complete line from the
+        // same-UID 0600 control socket.
+        parser: SplitParser {
+          onRead: function(line) { root.socketLine(peer.generation, line) }
+        }
+        onError: {
+          // Before the first connect, connected may never change. After
+          // connect, the state change (not PeerClosedError) owns teardown.
+          if (!connected) root.socketLost(generation)
+        }
+        onConnectionStateChanged: {
+          if (!connected) root.socketLost(generation)
+        }
+        Component.onCompleted: {
+          generation = root.socketGeneration
+          root.currentPeer = peer
+          connected = true
+        }
+      }
+    }
+  }
+
+  Timer {
+    id: nextAttempt
+    interval: 1
+    onTriggered: root.newSocket()
+  }
+  Timer {
+    id: handshakeDeadline
+    interval: 3000
+    onTriggered: root.socketLost(root.socketGeneration)
+  }
+  Timer {
+    id: stopDeadline
+    interval: 10000
+    onTriggered: root.stopByUnit()
+  }
+  Timer {
+    interval: 2000
+    repeat: true
+    running: root.phase === "unresponsive"
+    onTriggered: {
+      if (!unit.busy) root.checkUnit(function(status) {
+        if (root.phase === "unresponsive" && status === "inactive") root.unitGone()
+      })
+    }
+  }
+  Timer {
+    interval: 500
+    repeat: true
+    running: root.phase === "attached" || root.phase === "stopping"
+    onTriggered: {
+      if (root.phase === "stopping") {
+        if (!unit.busy && !root.stoppingViaUnit && !root.confirmingStop) root.checkUnit(function(status) {
+          if (status === "inactive" && root.phase === "stopping" && !root.stoppingViaUnit)
+            root.confirmInactiveStop()
+        })
+      } else root.pollWatchdog()
+    }
+  }
+
+  IpcHandler {
+    target: "dev.shuv.sidecarchy"
+    function toggle(): string {
+      return root.sessionExists() ? root.requestDisconnect() : root.requestConnect()
+    }
+    function connect(): string { return root.requestConnect() }
+    function disconnect(): string { return root.requestDisconnect() }
+    function status(): string { return Model.buildStatusJson(root.snapshot()) }
+    function rescan(): void { root.requestScan() }
+  }
+}

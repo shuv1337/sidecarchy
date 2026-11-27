@@ -1,8 +1,7 @@
 # Sidecarchy
 
-Sidecarchy is an Omarchy plugin in development for using an iPad as a second
-display. The native sender is available now as `opendisplay-hypr`; the Omarchy
-bar widget, panel, and controller are not shipped yet.
+Sidecarchy is an Omarchy plugin (`dev.shuv.sidecarchy`) and native Hyprland
+sender (`opendisplay-hypr`) for using an iPad as an extended display.
 
 `opendisplay-hypr` turns an iPad running the unmodified OpenDisplay iOS app
 into an extended Hyprland display. It talks OpenDisplay protocol v3 directly,
@@ -89,9 +88,74 @@ The `-git` package fetches the Sidecarchy source repository and needs access to 
 
 ## Omarchy plugin
 
-The planned plugin ID is `dev.shuv.sidecarchy`. The next step is the Quickshell
-controller and its headless IPC tests, followed by the bar widget and panel.
-See the [plugin spec](.scratch/sidecarchy/spec.md) and
-[backend control protocol](docs/CONTROL-PROTOCOL.md).
+Plugin ID: `dev.shuv.sidecarchy` — targets `opendisplay-hypr` `0.1.0` (control
+protocol `1..=1`); live backend + iPad pairing is pending (see
+[docs/VALIDATION.md](docs/VALIDATION.md)).
+
+### Install
+
+1. Build and install the native backend package:
+
+```sh
+git clone https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi
+```
+
+2. Add, enable, and place the Omarchy plugin on the bar:
+
+```sh
+omarchy plugin add https://github.com/shuv1337/sidecarchy
+omarchy plugin enable dev.shuv.sidecarchy
+omarchy bar put dev.shuv.sidecarchy --section right
+```
+
+### Removal
+
+```sh
+omarchy plugin disable dev.shuv.sidecarchy
+omarchy plugin remove dev.shuv.sidecarchy
+```
+
+Disabling or removing the plugin mid-stream drops the control socket without
+forcibly killing the backend; the backend's 30 s lease tears down the session
+and virtual output cleanly. To remove the backend package as well:
+
+```sh
+sudo pacman -Rns opendisplay-hypr-git
+```
+
+### Development backend override
+
+To test against an uninstalled build of `opendisplay-hypr`, set `backendPath` to
+an absolute binary path (no spaces or shell characters) on the
+`dev.shuv.sidecarchy` inline entry in `~/.config/omarchy/shell.json`, e.g.
+`"backendPath": "/path/to/target/release/opendisplay-hypr"`. Leave it empty or
+unset to resolve `opendisplay-hypr` from `PATH`.
+
+### CLI, IPC, and Hyprland keybind
+
+Panel summon on the focused monitor:
+
+```sh
+omarchy-shell shell toggle dev.shuv.sidecarchy
+```
+
+Session IPC verbs (registered on the controller service):
+
+```sh
+omarchy-shell dev.shuv.sidecarchy toggle
+omarchy-shell dev.shuv.sidecarchy connect
+omarchy-shell dev.shuv.sidecarchy disconnect
+omarchy-shell dev.shuv.sidecarchy status
+omarchy-shell dev.shuv.sidecarchy rescan
+```
+
+Optional Hyprland Lua keybind snippet (not written automatically;
+`SUPER + CTRL + D` is reserved by Omarchy's built-in Display panel):
+
+```lua
+o.bind("SUPER + ALT + D", "Sidecarchy", "omarchy-shell shell toggle dev.shuv.sidecarchy")
+```
+
+See the [backend control protocol](docs/CONTROL-PROTOCOL.md) for wire details.
 
 Licensed under GPL-3.0-only.

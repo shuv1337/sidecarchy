@@ -9,10 +9,12 @@ use opendisplay_hypr::compositor::Compositor;
 use opendisplay_hypr::compositor::hypr::HyprCompositor;
 use opendisplay_hypr::compositor::hypr::OutputGuard;
 use opendisplay_hypr::compositor::hypr::layout::{LayoutPrefs, PanelSize, plan};
-use opendisplay_hypr::config::{Command, Config, CtlVerb, DevicePreferences, TransportKind};
+use opendisplay_hypr::config::{
+    Command, Config, CtlVerb, DevicePreferences, MarkerVerb, TransportKind,
+};
 use opendisplay_hypr::control::{
-    self, ControlServer, CtlAction, EndedReason, LockError, PublicState, ReceiverInfo, SessionLock,
-    Status, StopCause,
+    self, ControlServer, CtlAction, EndedReason, LockError, MarkerAction, PublicState,
+    ReceiverInfo, SessionLock, Status, StopCause,
 };
 use opendisplay_hypr::encode::SwscaleFrameConverter;
 use opendisplay_hypr::input::InputEvent;
@@ -111,6 +113,18 @@ async fn run(config: Config) -> Result<u8> {
             CtlVerb::Stop => CtlAction::Stop,
         };
         return control::ctl(action, &path).await;
+    }
+    if let Some(Command::Marker {
+        action,
+        runtime_dir,
+    }) = &config.command
+    {
+        let action = match action {
+            MarkerVerb::Read => MarkerAction::Read,
+            MarkerVerb::Write => MarkerAction::Write,
+            MarkerVerb::Clear => MarkerAction::Clear,
+        };
+        return control::marker(action, runtime_dir.as_deref());
     }
     if config.capabilities {
         println!("{}", control::hello_doc());

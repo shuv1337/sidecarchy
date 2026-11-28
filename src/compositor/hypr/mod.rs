@@ -36,10 +36,13 @@ use crate::compositor::{
     WorkspaceSnapshot,
 };
 use crate::state::LiveOutput;
-use ctl::{Hyprctl, MonitorRule};
+use ctl::{CursorPos, Hyprctl, MonitorRule};
 
 /// How long to wait for a freshly created output to show up in `monitors`.
 const CREATE_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Best-effort wait for Omarchy bar/background layer surfaces on a new output
+/// so the first streamed frame avoids capturing unstyled compositor empty space.
+const LAYER_SETTLE_TIMEOUT: Duration = Duration::from_millis(800);
 /// Poll interval while waiting. `output create` is synchronous in practice but
 /// the monitor list is refreshed asynchronously.
 const SETTLE_POLL: Duration = Duration::from_millis(50);
@@ -123,6 +126,29 @@ impl HyprCompositor {
             tokio::time::sleep(SETTLE_POLL).await;
         }
     }
+
+    async fn await_layers(&self, output: &str) {
+        let deadline = tokio::time::Instant::now() + LAYER_SETTLE_TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
+            match self.ctl.layer_counts().await {
+                Ok(counts) if counts.get(output).copied().unwrap_or(0) > 0 => return,
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::debug!(output = %output, error = %err, "stopping layer settle on error");
+                    return;
+                }
+            }
+            tokio::time::sleep(SETTLE_POLL).await;
+        }
+        tracing::debug!(output = %output, "layer settle timed out; continuing");
+    }
+
+    async fn restore_cursor(&self, saved: Option<CursorPos>) {
+        let Some(pos) = saved else { return };
+        if let Err(err) = self.ctl.move_cursor(pos).await {
+            tracing::debug!(x = pos.x, y = pos.y, error = %err, "failed to restore cursor position");
+        }
+    }
 }
 
 #[async_trait]
@@ -140,6 +166,13 @@ impl Compositor for HyprCompositor {
     }
 
     async fn create(&self, spec: &MonitorSpec) -> Result<OutputHandle> {
+        let saved_cursor = self.ctl.cursor_pos().await.ok();
+        let had_layers = self
+            .ctl
+            .layer_counts()
+            .await
+            .map(|counts| counts.values().any(|&count| count > 0))
+            .unwrap_or(false);
         let monitors = self.monitors().await?;
         if let Some(existing) = monitors.iter().find(|monitor| monitor.name == spec.name) {
             if !existing.is_virtual() {
@@ -156,6 +189,10 @@ impl Compositor for HyprCompositor {
             };
             self.reapply(&handle).await?;
             self.await_readback(&handle).await?;
+            if had_layers {
+                self.await_layers(&handle.name).await;
+            }
+            self.restore_cursor(saved_cursor).await;
             tracing::warn!(output = %spec.name, "adopted an existing virtual output after an interrupted create");
             return Ok(handle);
         }
@@ -216,6 +253,10 @@ impl Compositor for HyprCompositor {
         // preserved, load-bearing when it was not.
         self.reapply(&handle).await?;
         self.await_readback(&handle).await?;
+        if had_layers {
+            self.await_layers(&handle.name).await;
+        }
+        self.restore_cursor(saved_cursor).await;
         tracing::info!(
             output = %handle.name,
             requested = %handle.requested_name,

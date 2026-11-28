@@ -1,22 +1,275 @@
+use std::ffi::c_int;
+use std::ptr::{self, NonNull};
+
 use anyhow::{Context, Result, anyhow};
 use ffmpeg_next as ffmpeg;
 
 use ffmpeg::{
-    codec,
-    format::Pixel,
-    frame,
-    software::scaling::{context::Context as ScaleContext, flag::Flags},
-    util::picture::Type as PictureType,
+    codec, format::Pixel, frame, software::scaling::flag::Flags, util::picture::Type as PictureType,
 };
 
 use super::{AccessUnit, Encoder, RawFrame};
+use crate::capture::PixelFormat;
 use crate::encode::select::EncoderBackend;
 use crate::wire::annexb::AnnexBNormalizer;
 
+const MIN_BANDED_HEIGHT: u32 = 256;
+const MIN_ROWS_PER_BAND: usize = 128;
+const MAX_SCALER_BANDS: usize = 8;
+
+struct ScalerBand {
+    ctx: NonNull<ffmpeg::ffi::SwsContext>,
+    y_start: usize,
+    height: usize,
+}
+
+// SAFETY: Each ScalerBand owns an independent `SwsContext` and writes only to its
+// disjoint row slice inside a `BandedScaler::convert` call.
+unsafe impl Send for ScalerBand {}
+
+impl Drop for ScalerBand {
+    fn drop(&mut self) {
+        unsafe {
+            ffmpeg::ffi::sws_freeContext(self.ctx.as_ptr());
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SendConstPtr(*const u8);
+// SAFETY: Used inside `std::thread::scope` to read disjoint non-mutated source rows.
+unsafe impl Send for SendConstPtr {}
+
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut u8);
+// SAFETY: Used inside `std::thread::scope` to write disjoint non-overlapping NV12 output rows.
+unsafe impl Send for SendMutPtr {}
+
+struct BandedScaler {
+    bands: Vec<ScalerBand>,
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+}
+
+impl BandedScaler {
+    fn new(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Result<Self> {
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        Self::with_bands(src_w, src_h, dst_w, dst_h, workers)
+    }
+
+    fn with_bands(
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        requested_bands: usize,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            src_w > 0 && src_h > 0 && dst_w > 0 && dst_h > 0,
+            "empty scaler size"
+        );
+        let band_count = if src_w == dst_w
+            && src_h == dst_h
+            && src_h >= MIN_BANDED_HEIGHT
+            && src_h.is_multiple_of(2)
+            && src_w.is_multiple_of(2)
+        {
+            requested_bands
+                .clamp(1, MAX_SCALER_BANDS)
+                .min((src_h as usize / MIN_ROWS_PER_BAND).max(1))
+        } else {
+            1
+        };
+
+        let src_fmt: ffmpeg::ffi::AVPixelFormat = Pixel::BGRA.into();
+        let dst_fmt: ffmpeg::ffi::AVPixelFormat = Pixel::NV12.into();
+        // Use box-averaged AREA chroma subsampling when unscaled (1:1 luma) so every
+        // 2-row chroma pair stays independent of neighboring bands across seams.
+        let flags = if src_w == dst_w && src_h == dst_h {
+            Flags::AREA.bits()
+        } else {
+            Flags::BILINEAR.bits()
+        };
+
+        if band_count <= 1 {
+            let ptr = unsafe {
+                ffmpeg::ffi::sws_getContext(
+                    src_w as c_int,
+                    src_h as c_int,
+                    src_fmt,
+                    dst_w as c_int,
+                    dst_h as c_int,
+                    dst_fmt,
+                    flags,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            let ctx = NonNull::new(ptr).ok_or_else(|| anyhow!("sws_getContext returned null"))?;
+            return Ok(Self {
+                bands: vec![ScalerBand {
+                    ctx,
+                    y_start: 0,
+                    height: src_h as usize,
+                }],
+                src_width: src_w,
+                src_height: src_h,
+                dst_width: dst_w,
+                dst_height: dst_h,
+            });
+        }
+
+        let nominal = ((src_h as usize / band_count) & !15).max(16);
+        let mut bands = Vec::with_capacity(band_count);
+        for index in 0..band_count {
+            let y_start = index * nominal;
+            let height = if index + 1 == band_count {
+                src_h as usize - y_start
+            } else {
+                nominal
+            };
+            let ptr = unsafe {
+                ffmpeg::ffi::sws_getContext(
+                    src_w as c_int,
+                    height as c_int,
+                    src_fmt,
+                    dst_w as c_int,
+                    height as c_int,
+                    dst_fmt,
+                    flags,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            let ctx = NonNull::new(ptr).ok_or_else(|| anyhow!("sws_getContext returned null"))?;
+            bands.push(ScalerBand {
+                ctx,
+                y_start,
+                height,
+            });
+        }
+
+        Ok(Self {
+            bands,
+            src_width: src_w,
+            src_height: src_h,
+            dst_width: dst_w,
+            dst_height: dst_h,
+        })
+    }
+
+    fn convert(&mut self, bgra: &[u8], src_stride: usize, dst: &mut frame::Video) -> Result<()> {
+        let min_src_stride = self.src_width as usize * 4;
+        anyhow::ensure!(src_stride >= min_src_stride, "short BGRA stride");
+        let required = src_stride.saturating_mul(self.src_height as usize);
+        anyhow::ensure!(bgra.len() >= required, "short BGRA frame");
+        anyhow::ensure!(
+            dst.format() == Pixel::NV12
+                && dst.width() == self.dst_width
+                && dst.height() == self.dst_height,
+            "destination NV12 frame mismatch"
+        );
+        let writable = unsafe { ffmpeg::ffi::av_frame_make_writable(dst.as_mut_ptr()) };
+        anyhow::ensure!(writable >= 0, "av_frame_make_writable failed: {writable}");
+
+        let dst_y_stride = dst.stride(0);
+        let dst_uv_stride = dst.stride(1);
+        anyhow::ensure!(
+            dst_y_stride >= self.dst_width as usize && dst_uv_stride >= self.dst_width as usize,
+            "short NV12 stride"
+        );
+        let y_base = unsafe { (*dst.as_mut_ptr()).data[0] };
+        let uv_base = unsafe { (*dst.as_mut_ptr()).data[1] };
+        anyhow::ensure!(!y_base.is_null() && !uv_base.is_null(), "null NV12 plane");
+
+        let src_c_stride = c_int::try_from(src_stride).context("BGRA stride overflow")?;
+        let y_c_stride = c_int::try_from(dst_y_stride).context("NV12 Y stride overflow")?;
+        let uv_c_stride = c_int::try_from(dst_uv_stride).context("NV12 UV stride overflow")?;
+        let src_ptr = SendConstPtr(bgra.as_ptr());
+        let y_ptr = SendMutPtr(y_base);
+        let uv_ptr = SendMutPtr(uv_base);
+
+        if self.bands.len() == 1 {
+            scale_band(
+                &mut self.bands[0],
+                src_ptr,
+                src_stride,
+                src_c_stride,
+                y_ptr,
+                dst_y_stride,
+                y_c_stride,
+                uv_ptr,
+                dst_uv_stride,
+                uv_c_stride,
+            );
+            return Ok(());
+        }
+
+        std::thread::scope(|scope| {
+            for band in &mut self.bands {
+                scope.spawn(move || {
+                    scale_band(
+                        band,
+                        src_ptr,
+                        src_stride,
+                        src_c_stride,
+                        y_ptr,
+                        dst_y_stride,
+                        y_c_stride,
+                        uv_ptr,
+                        dst_uv_stride,
+                        uv_c_stride,
+                    );
+                });
+            }
+        });
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scale_band(
+    band: &mut ScalerBand,
+    src_ptr: SendConstPtr,
+    src_stride: usize,
+    src_c_stride: c_int,
+    y_ptr: SendMutPtr,
+    dst_y_stride: usize,
+    y_c_stride: c_int,
+    uv_ptr: SendMutPtr,
+    dst_uv_stride: usize,
+    uv_c_stride: c_int,
+) {
+    let y0 = band.y_start;
+    let src_band = unsafe { src_ptr.0.add(y0 * src_stride) };
+    let y_band = unsafe { y_ptr.0.add(y0 * dst_y_stride) };
+    let uv_band = unsafe { uv_ptr.0.add((y0 / 2) * dst_uv_stride) };
+    let src_slices = [src_band, ptr::null(), ptr::null(), ptr::null()];
+    let src_strides = [src_c_stride, 0, 0, 0];
+    let dst_slices = [y_band, uv_band, ptr::null_mut(), ptr::null_mut()];
+    let mut dst_strides = [y_c_stride, uv_c_stride, 0, 0];
+    unsafe {
+        ffmpeg::ffi::sws_scale(
+            band.ctx.as_ptr(),
+            src_slices.as_ptr() as _,
+            src_strides.as_ptr(),
+            0,
+            band.height as c_int,
+            dst_slices.as_ptr(),
+            dst_strides.as_mut_ptr() as _,
+        );
+    }
+}
+
 pub struct FfmpegEncoder {
     encoder: codec::encoder::video::Encoder,
-    scaler: ScaleContext,
-    source: frame::Video,
+    scaler: BandedScaler,
     yuv: frame::Video,
     normalizer: AnnexBNormalizer,
     next_pts: i64,
@@ -26,8 +279,7 @@ pub struct FfmpegEncoder {
 }
 
 pub struct SwscaleFrameConverter {
-    scaler: Option<ScaleContext>,
-    source: Option<frame::Video>,
+    scaler: Option<BandedScaler>,
     output: Option<frame::Video>,
     dimensions: Option<(u32, u32, u32, u32)>,
     target: Option<(u32, u32)>,
@@ -38,7 +290,6 @@ impl SwscaleFrameConverter {
     pub fn new() -> Self {
         Self {
             scaler: None,
-            source: None,
             output: None,
             dimensions: None,
             target: None,
@@ -63,39 +314,36 @@ impl Default for SwscaleFrameConverter {
 impl crate::capture::FrameConverter for SwscaleFrameConverter {
     fn convert(&mut self, input: &crate::capture::RawFrame) -> Result<()> {
         ffmpeg::init().context("initialize FFmpeg")?;
-        let raw = crate::encode::capture_to_bgra(input, std::mem::take(&mut self.bgra));
         let (output_width, output_height) = self.target.unwrap_or((input.width, input.height));
         let dimensions = (input.width, input.height, output_width, output_height);
         if self.dimensions != Some(dimensions) {
-            self.scaler = Some(ScaleContext::get(
-                Pixel::BGRA,
+            self.scaler = Some(BandedScaler::new(
                 input.width,
                 input.height,
-                Pixel::NV12,
                 output_width,
                 output_height,
-                Flags::BILINEAR,
             )?);
-            self.source = Some(frame::Video::new(Pixel::BGRA, input.width, input.height));
             self.output = Some(frame::Video::new(Pixel::NV12, output_width, output_height));
             self.dimensions = Some(dimensions);
         }
-        let source = self.source.as_mut().expect("source initialized");
-        for row in 0..input.height as usize {
-            let src = &raw.bgra[row * raw.stride..row * raw.stride + raw.width as usize * 4];
-            let stride = source.stride(0);
-            source.data_mut(0)[row * stride..row * stride + src.len()].copy_from_slice(src);
+        let scaler = self.scaler.as_mut().expect("scaler initialized");
+        let output = self.output.as_mut().expect("output initialized");
+        match input.format {
+            PixelFormat::Xrgb8888 | PixelFormat::Argb8888 => {
+                scaler.convert(&input.data, input.stride as usize, output)?;
+            }
+            PixelFormat::Xbgr8888 | PixelFormat::Abgr8888 => {
+                let raw = crate::encode::capture_to_bgra(input, std::mem::take(&mut self.bgra));
+                let res = scaler.convert(&raw.bgra, raw.stride, output);
+                self.bgra = raw.bgra;
+                res?;
+            }
         }
-        self.scaler
-            .as_mut()
-            .expect("scaler initialized")
-            .run(source, self.output.as_mut().expect("output initialized"))?;
-        self.bgra = raw.bgra;
         Ok(())
     }
 
     fn describe(&self) -> String {
-        "swscale packed-rgb->nv12".to_owned()
+        "swscale banded-bgra->nv12".to_owned()
     }
 }
 
@@ -178,21 +426,11 @@ impl FfmpegEncoder {
             }
         }
         let encoder = video.open_with(options)?;
-        let scaler = ScaleContext::get(
-            Pixel::BGRA,
-            input_width,
-            input_height,
-            Pixel::NV12,
-            width,
-            height,
-            Flags::BILINEAR,
-        )?;
-        let source = frame::Video::new(Pixel::BGRA, input_width, input_height);
+        let scaler = BandedScaler::new(input_width, input_height, width, height)?;
         let yuv = frame::Video::new(Pixel::NV12, width, height);
         Ok(Self {
             encoder,
             scaler,
-            source,
             yuv,
             normalizer: AnnexBNormalizer::default(),
             next_pts: 0,
@@ -212,24 +450,16 @@ impl Encoder for FfmpegEncoder {
             "frame size changed; recreate encoder"
         );
 
-        for row in 0..input.height as usize {
-            let src =
-                &input.bgra[row * input.stride..row * input.stride + input.width as usize * 4];
-            let dst_stride = self.source.stride(0);
-            self.source.data_mut(0)[row * dst_stride..row * dst_stride + src.len()]
-                .copy_from_slice(src);
-        }
-        self.source.set_pts(Some(self.next_pts));
-        self.source.set_kind(PictureType::None);
+        self.scaler
+            .convert(&input.bgra, input.stride, &mut self.yuv)?;
+        self.yuv.set_pts(Some(self.next_pts));
         self.force_pending |= force_idr;
-        if self.force_pending {
-            self.source.set_kind(PictureType::I);
-        }
+        self.yuv.set_kind(if self.force_pending {
+            PictureType::I
+        } else {
+            PictureType::None
+        });
         self.next_pts += 1;
-
-        self.yuv.set_pts(self.source.pts());
-        self.yuv.set_kind(self.source.kind());
-        self.scaler.run(&self.source, &mut self.yuv)?;
         self.encoder.send_frame(&self.yuv)?;
 
         let mut units = Vec::new();
@@ -286,5 +516,51 @@ mod tests {
         let types = crate::wire::walk_nal_types(&idr.bytes);
         assert_eq!(&types[..2], &[crate::wire::NAL_SPS, crate::wire::NAL_PPS]);
         assert!(types.contains(&crate::wire::NAL_IDR));
+    }
+
+    #[test]
+    fn banded_scaler_matches_single_band_nv12_output() {
+        ffmpeg::init().unwrap();
+        let (w, h) = (640u32, 512u32);
+        let stride = w as usize * 4 + 64;
+        let mut bgra = vec![0u8; stride * h as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                bgra[off] = ((x * 3 + y * 5) & 0xff) as u8;
+                bgra[off + 1] = (((x * 7) ^ (y * 11)) & 0xff) as u8;
+                bgra[off + 2] = ((y * 13 + x) & 0xff) as u8;
+                bgra[off + 3] = 0xff;
+            }
+        }
+
+        let mut single = BandedScaler::with_bands(w, h, w, h, 1).unwrap();
+        let mut banded = BandedScaler::with_bands(w, h, w, h, 4).unwrap();
+        assert_eq!(single.bands.len(), 1);
+        assert_eq!(banded.bands.len(), 4);
+
+        let mut yuv_single = frame::Video::new(Pixel::NV12, w, h);
+        let mut yuv_banded = frame::Video::new(Pixel::NV12, w, h);
+        single.convert(&bgra, stride, &mut yuv_single).unwrap();
+        banded.convert(&bgra, stride, &mut yuv_banded).unwrap();
+
+        let y_s0 = yuv_single.stride(0);
+        let y_s1 = yuv_banded.stride(0);
+        for row in 0..h as usize {
+            assert_eq!(
+                &yuv_single.data(0)[row * y_s0..row * y_s0 + w as usize],
+                &yuv_banded.data(0)[row * y_s1..row * y_s1 + w as usize],
+                "Y mismatch at row {row}"
+            );
+        }
+        let uv_s0 = yuv_single.stride(1);
+        let uv_s1 = yuv_banded.stride(1);
+        for row in 0..(h as usize / 2) {
+            assert_eq!(
+                &yuv_single.data(1)[row * uv_s0..row * uv_s0 + w as usize],
+                &yuv_banded.data(1)[row * uv_s1..row * uv_s1 + w as usize],
+                "UV mismatch at chroma row {row}"
+            );
+        }
     }
 }

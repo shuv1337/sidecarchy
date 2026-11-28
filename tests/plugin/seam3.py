@@ -471,7 +471,8 @@ class ControllerTests(unittest.TestCase):
         row = receiver() | {"name": expected}
         rig = self.rig(receivers=[row], split_list_ascii=True).start_shell()
         rig.wait_status("idle")
-        await_value(lambda: rig.status().get("scan", {}).get("count") == 1, "split ASCII listing scan")
+        rig.ipc("rescan")
+        await_value(lambda: (rig.status().get("scan") or {}).get("count") == 1, "split ASCII listing scan")
         self.assertEqual(rig.harness("selectReceiver", "0"), "true")
         selected = rig.status().get("selection") or {}
         self.assertEqual(selected.get("name"), expected)

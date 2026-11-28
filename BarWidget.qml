@@ -86,7 +86,9 @@ Ui.Panel {
     tooltipText: TextSafety.hostText(root.buildTooltip(), 200)
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.LeftButton) root.toggle()
-      else if (mouseButton === Qt.RightButton && root.service) root.service.toggleSession()
+      else if (mouseButton === Qt.RightButton && root.service) {
+        if (root.service.toggleSession() === "no-selection") root.open()
+      }
     }
 
     Rectangle {

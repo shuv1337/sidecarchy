@@ -70,7 +70,18 @@ def backend(args):
             event("scan-blocked", None)
             if not wait_for_gate(STAGING / "scan-release", 7):
                 return 1
-        return emit(dict(schema=1, receivers=settings.get("receivers", []), errors=dict(wifi=None, usb=None)))
+        doc = dict(schema=1, receivers=settings.get("receivers", []), errors=dict(wifi=None, usb=None))
+        if settings.get("split_list_ascii"):
+            raw = (json.dumps(doc, ensure_ascii=True) + "\n").encode("ascii")
+            token = b"\\u00e9" if b"\\u00e9" in raw else b"\\u2019"
+            cut = raw.index(token) + 3
+            sys.stdout.buffer.write(raw[:cut])
+            sys.stdout.buffer.flush()
+            time.sleep(0.05)
+            sys.stdout.buffer.write(raw[cut:])
+            sys.stdout.buffer.flush()
+            return 0
+        return emit(doc)
     if args == ["--recover", "--json"]:
         if settings.get("recover_exit", 0):
             return settings["recover_exit"]

@@ -125,12 +125,30 @@ pub enum Command {
         #[arg(long, value_name = "PATH")]
         socket: Option<PathBuf>,
     },
+    /// Read, write, or clear the Quickshell controller marker safely.
+    Marker {
+        #[arg(value_enum)]
+        action: MarkerVerb,
+        /// Base runtime directory (defaults to XDG_RUNTIME_DIR); marker lives at <DIR>/sidecarchy/controller.json.
+        #[arg(long, value_name = "DIR")]
+        runtime_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CtlVerb {
     Status,
     Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MarkerVerb {
+    /// Print the stored marker JSON line if present, or nothing when absent.
+    Read,
+    /// Validate a single-line JSON object from stdin and write it atomically.
+    Write,
+    /// Remove the stored marker file if present.
+    Clear,
 }
 
 impl Config {

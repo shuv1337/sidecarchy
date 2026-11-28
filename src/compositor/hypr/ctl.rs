@@ -15,11 +15,13 @@
 //! * `hyprctl keyword monitor` is gone; runtime monitor rules go through
 //!   `eval 'hl.monitor({...})'`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
@@ -204,6 +206,46 @@ impl Hyprctl {
     pub async fn reload(&self) -> Result<()> {
         self.request_ok("/reload").await.map(|_| ())
     }
+
+    /// `hyprctl -j cursorpos` — current pointer coordinates in layout space.
+    pub async fn cursor_pos(&self) -> Result<CursorPos> {
+        self.request_json("cursorpos").await
+    }
+
+    /// Move the pointer back through Hyprland's Lua dispatcher (`hl.dsp.cursor.move`).
+    pub async fn move_cursor(&self, pos: CursorPos) -> Result<()> {
+        self.request_ok(&format!(
+            "/dispatch hl.dsp.cursor.move({{x={}, y={}}})",
+            pos.x, pos.y
+        ))
+        .await
+        .map(|_| ())
+    }
+
+    /// `hyprctl -j layers` — layer-surface count per output name.
+    pub async fn layer_counts(&self) -> Result<HashMap<String, usize>> {
+        let raw: HashMap<String, RawLayersOutput> = self.request_json("layers").await?;
+        Ok(raw
+            .into_iter()
+            .map(|(output, entry)| {
+                let total = entry.levels.values().map(Vec::len).sum();
+                (output, total)
+            })
+            .collect())
+    }
+}
+
+/// Compositor pointer coordinates reported by `hyprctl -j cursorpos`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct CursorPos {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawLayersOutput {
+    #[serde(default)]
+    levels: HashMap<String, Vec<IgnoredAny>>,
 }
 
 /// A runtime monitor rule, serialised as an `hl.monitor({...})` call.
@@ -635,5 +677,52 @@ mod tests {
             let raw: RawMonitor = serde_json::from_str(&json).unwrap();
             assert_eq!(raw.into_info().is_virtual(), virtual_output);
         }
+    }
+
+    #[tokio::test]
+    async fn cursor_pos_move_and_layers_match_hyprland_057_ipc() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        fn spawn_once(socket: &PathBuf, reply: &'static str) -> tokio::task::JoinHandle<String> {
+            let _ = std::fs::remove_file(socket);
+            let listener = UnixListener::bind(socket).unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).await.unwrap();
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+                String::from_utf8_lossy(&buf[..n]).into_owned()
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join(".socket.sock");
+        let ctl = Hyprctl {
+            socket: sock.clone(),
+            instance: "test".to_owned(),
+        };
+
+        let srv = spawn_once(&sock, r#"{"x":399,"y":183}"#);
+        let pos = ctl.cursor_pos().await.unwrap();
+        assert_eq!(pos, CursorPos { x: 399, y: 183 });
+        assert_eq!(srv.await.unwrap(), "j/cursorpos");
+
+        let srv = spawn_once(&sock, "ok");
+        ctl.move_cursor(pos).await.unwrap();
+        assert_eq!(
+            srv.await.unwrap(),
+            "/dispatch hl.dsp.cursor.move({x=399, y=183})"
+        );
+
+        let srv = spawn_once(
+            &sock,
+            r#"{"DP-1":{"levels":{"0":[{"address":"0x1"}],"2":[{"address":"0x2"},{"address":"0x3"}]}},"OD-1":{"levels":{}}}"#,
+        );
+        let counts = ctl.layer_counts().await.unwrap();
+        assert_eq!(counts.get("DP-1"), Some(&3));
+        assert_eq!(counts.get("OD-1"), Some(&0));
+        assert_eq!(srv.await.unwrap(), "j/layers");
     }
 }

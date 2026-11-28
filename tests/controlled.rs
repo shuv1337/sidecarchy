@@ -425,3 +425,123 @@ fn plain_cli_is_unchanged_without_the_new_flags() {
     backend.signal(libc::SIGTERM);
     assert_eq!(backend.wait().code(), Some(0));
 }
+
+#[test]
+fn marker_cli_round_trip_and_security_validation() {
+    use std::os::unix::fs::symlink;
+
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let dir_arg = format!("--runtime-dir={}", runtime_dir.path().display());
+
+    // Read when absent exits 0 with empty stdout.
+    let empty = Command::new(BIN)
+        .args(["marker", "read", &dir_arg])
+        .output()
+        .unwrap();
+    assert_eq!(empty.status.code(), Some(0));
+    assert!(empty.stdout.is_empty());
+
+    // Write via stdin and read back.
+    let mut child = Command::new(BIN)
+        .args(["marker", "write", &dir_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all("{\"pid\":999,\"expectedId\":\"Café — iPad\"}\n".as_bytes())
+        .unwrap();
+    let write_out = child.wait_with_output().unwrap();
+    assert_eq!(
+        write_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&write_out.stderr)
+    );
+
+    let read = Command::new(BIN)
+        .args(["marker", "read", &dir_arg])
+        .output()
+        .unwrap();
+    assert_eq!(read.status.code(), Some(0));
+    let line = String::from_utf8(read.stdout).unwrap();
+    assert!(line.is_ascii(), "marker read must emit pure ASCII: {line}");
+    let parsed: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(parsed["pid"], 999);
+    assert_eq!(parsed["expectedId"], "Café — iPad");
+
+    // Clear removes it.
+    let clear = Command::new(BIN)
+        .args(["marker", "clear", &dir_arg])
+        .output()
+        .unwrap();
+    assert_eq!(clear.status.code(), Some(0));
+    let after = Command::new(BIN)
+        .args(["marker", "read", &dir_arg])
+        .output()
+        .unwrap();
+    assert_eq!(after.status.code(), Some(0));
+    assert!(after.stdout.is_empty());
+
+    // Symlink target fails closed.
+    let decoy = runtime_dir.path().join("decoy");
+    std::fs::write(&decoy, "secret").unwrap();
+    symlink(
+        &decoy,
+        runtime_dir.path().join("sidecarchy/controller.json"),
+    )
+    .unwrap();
+    let sym_read = Command::new(BIN)
+        .args(["marker", "read", &dir_arg])
+        .output()
+        .unwrap();
+    assert_ne!(sym_read.status.code(), Some(0));
+
+    // Oversize input fails closed.
+    let fresh = tempfile::tempdir().unwrap();
+    let fresh_arg = format!("--runtime-dir={}", fresh.path().display());
+    let mut big = Command::new(BIN)
+        .args(["marker", "write", &fresh_arg])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    big.stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{{\"x\":\"{}\"}}\n", "a".repeat(2500)).as_bytes())
+        .unwrap();
+    assert_ne!(big.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+fn control_socket_emits_pure_ascii_json_lines() {
+    let port = fake_receiver(Some("Café-—-Kyle’s-😀"));
+    let host = format!("127.0.0.1:{port}");
+    let mut backend = Backend::spawn(&["--control-socket", "--host", &host]);
+    let sock = backend.socket_path();
+    let until = Instant::now() + PATIENCE;
+    while !sock.exists() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let stream = UnixStream::connect(&sock).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut lines = Vec::new();
+    for _ in 0..3 {
+        let mut raw = String::new();
+        reader.read_line(&mut raw).unwrap();
+        assert!(raw.is_ascii(), "socket line must be ASCII: {raw:?}");
+        lines.push(raw);
+    }
+    let ctl = Backend::command(backend.runtime_dir.path())
+        .args(["ctl", "stop"])
+        .output()
+        .unwrap();
+    assert_eq!(ctl.status.code(), Some(0));
+    let _ = backend.wait();
+    assert!(lines.iter().any(|l| l.contains("\\u")));
+}

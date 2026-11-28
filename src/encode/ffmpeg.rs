@@ -21,7 +21,8 @@ const INPUT_PADDING_BYTES: usize = 64;
 struct ScalerBand {
     ctx: NonNull<ffmpeg::ffi::SwsContext>,
     y_start: usize,
-    height: usize,
+    src_height: usize,
+    dst_height: usize,
 }
 
 // SAFETY: Each ScalerBand owns an independent `SwsContext` and writes only to its
@@ -117,7 +118,8 @@ impl BandedScaler {
                 bands: vec![ScalerBand {
                     ctx,
                     y_start: 0,
-                    height: src_h as usize,
+                    src_height: src_h as usize,
+                    dst_height: dst_h as usize,
                 }],
                 src_width: src_w,
                 src_height: src_h,
@@ -154,7 +156,8 @@ impl BandedScaler {
             bands.push(ScalerBand {
                 ctx,
                 y_start,
-                height,
+                src_height: height,
+                dst_height: height,
             });
         }
 
@@ -286,15 +289,15 @@ fn scale_band(
             src_slices.as_ptr() as _,
             src_strides.as_ptr(),
             0,
-            band.height as c_int,
+            band.src_height as c_int,
             dst_slices.as_ptr(),
             dst_strides.as_mut_ptr() as _,
         )
     };
     anyhow::ensure!(
-        scaled_rows == band.height as c_int,
+        scaled_rows == band.dst_height as c_int,
         "sws_scale converted {scaled_rows} rows, expected {}",
-        band.height
+        band.dst_height
     );
     Ok(())
 }
@@ -602,6 +605,24 @@ mod tests {
                 &yuv_banded.data(1)[row * uv_s1..row * uv_s1 + w as usize],
                 "UV mismatch at chroma row {row}"
             );
+        }
+    }
+
+    #[test]
+    fn banded_scaler_handles_vertical_rescaling() {
+        ffmpeg::init().unwrap();
+        for (src_w, src_h, dst_w, dst_h) in [(640u32, 480u32, 320u32, 240u32), (320, 240, 640, 480)]
+        {
+            let stride = src_w as usize * 4;
+            let unpadded = vec![0x7f; stride * src_h as usize];
+            let mut padded = unpadded.clone();
+            padded.resize(unpadded.len() + INPUT_PADDING_BYTES, 0);
+
+            let mut scaler = BandedScaler::new(src_w, src_h, dst_w, dst_h).unwrap();
+            assert_eq!(scaler.bands.len(), 1);
+            let mut yuv = frame::Video::new(Pixel::NV12, dst_w, dst_h);
+            scaler.convert(&unpadded, stride, &mut yuv).unwrap();
+            scaler.convert(&padded, stride, &mut yuv).unwrap();
         }
     }
 }

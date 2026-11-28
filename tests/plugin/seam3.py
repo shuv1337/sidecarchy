@@ -466,6 +466,18 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(doc["receiver"]["name"], expected)
         self.assertNotIn("\ufffd", doc["receiver"]["name"])
 
+    def test_split_listing_json_preserves_non_ascii_receiver_name(self):
+        expected = "Café — Kyle’s iPad"
+        row = receiver() | {"name": expected}
+        rig = self.rig(receivers=[row], split_list_ascii=True).start_shell()
+        rig.wait_status("idle")
+        rig.ipc("rescan")
+        await_value(lambda: (rig.status().get("scan") or {}).get("count") == 1, "split ASCII listing scan")
+        self.assertEqual(rig.harness("selectReceiver", "0"), "true")
+        selected = rig.status().get("selection") or {}
+        self.assertEqual(selected.get("name"), expected)
+        self.assertNotIn("\ufffd", selected.get("name", ""))
+
     def test_crash_without_bye_recovers_and_notifies_once(self):
         rig = self.rig(recover={"removed": ["OD-test"]}).start_server().start_shell()
         rig.streaming()
@@ -541,6 +553,7 @@ class ControllerTests(unittest.TestCase):
     def test_restart_in_grace_then_after_grace(self):
         rig = self.rig(grace=2.5).start_server().start_shell()
         rig.streaming()
+        await_value(lambda: rig.marker.exists(), "marker written on attach")
         recorded = json.loads(rig.marker.read_text())
         rig.stop_shell()
         rig.start_shell().streaming()
@@ -559,6 +572,7 @@ class ControllerTests(unittest.TestCase):
     def test_hot_reload_releases_socket_without_sending_stop(self):
         rig = self.rig().start_server().start_shell()
         rig.streaming()
+        await_value(lambda: rig.marker.exists(), "marker written before reload")
         recorded = json.loads(rig.marker.read_text())
         rig.harness("reload")
         await_value(lambda: len(rig.events("accept")) == 2, "reattach after service reload")

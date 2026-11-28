@@ -1,6 +1,6 @@
 # Design
 
-Sidecarchy has no palette, type, or component vocabulary of its own. It renders inside the Omarchy Quattro shell and binds to Omarchy's live theme singletons (`import qs.Commons` → `Color`, `Style`) and UI kit (`import qs.Ui`). This document records that contract so prototypes and QML stay faithful. Sources: Omarchy `148945000fa5bea240864fde9ab551df49f16da6`, `shell/Commons/Color.qml`, `shell/Commons/Style.qml`, `shell/Ui/*`; inventory in `.scratch/sidecarchy/research/03-omarchy-ui-components.md`.
+Sidecarchy has no palette, type, or component vocabulary of its own. It renders inside the Omarchy Quattro shell and binds to Omarchy's live theme singletons (`import qs.Commons` → `Color`, `Style`) and UI kit (`import qs.Ui`). This document records that contract so prototypes and QML stay faithful. Sources: Omarchy `148945000fa5bea240864fde9ab551df49f16da6`, `shell/Commons/Color.qml`, `shell/Commons/Style.qml`, `shell/Ui/*`, and [docs/SIDECARCHY-RESEARCH.md](docs/SIDECARCHY-RESEARCH.md).
 
 ## Visual theme
 

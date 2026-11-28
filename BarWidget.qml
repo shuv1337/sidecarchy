@@ -83,9 +83,12 @@ Ui.Panel {
     activeColor: root.view.tone === "urgent"
       ? ((root.bar && root.bar.urgent) ? root.bar.urgent : Commons.Color.urgent)
       : Commons.Color.accent
-    tooltipText: TextSafety.plainText(root.buildTooltip(), 200)
+    tooltipText: TextSafety.hostText(root.buildTooltip(), 200)
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.LeftButton) root.toggle()
+      else if (mouseButton === Qt.RightButton && root.service) {
+        if (root.service.toggleSession() === "no-selection") root.open()
+      }
     }
 
     Rectangle {

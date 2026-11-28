@@ -70,12 +70,57 @@ def backend(args):
             event("scan-blocked", None)
             if not wait_for_gate(STAGING / "scan-release", 7):
                 return 1
-        return emit(dict(schema=1, receivers=settings.get("receivers", []), errors=dict(wifi=None, usb=None)))
+        doc = dict(schema=1, receivers=settings.get("receivers", []), errors=dict(wifi=None, usb=None))
+        if settings.get("split_list_ascii"):
+            raw = (json.dumps(doc, ensure_ascii=True) + "\n").encode("ascii")
+            token = b"\\u00e9" if b"\\u00e9" in raw else b"\\u2019"
+            cut = raw.index(token) + 3
+            sys.stdout.buffer.write(raw[:cut])
+            sys.stdout.buffer.flush()
+            time.sleep(0.05)
+            sys.stdout.buffer.write(raw[cut:])
+            sys.stdout.buffer.flush()
+            return 0
+        return emit(doc)
     if args == ["--recover", "--json"]:
         if settings.get("recover_exit", 0):
             return settings["recover_exit"]
         return emit(dict(schema=1, **(dict(removed=[], forgotten=[], skipped=[]) | settings.get("recover", {}))))
+    if args[:1] == ["marker"]:
+        return marker(args[1:])
     raise SystemExit(f"unexpected backend arguments: {args}")
+
+
+def marker(args):
+    action = args[0] if args else ""
+    base = os.environ.get("XDG_RUNTIME_DIR", "")
+    for arg in args[1:]:
+        if arg.startswith("--runtime-dir="):
+            base = arg.split("=", 1)[1]
+    if not base:
+        return 1
+    marker_dir = Path(base) / "sidecarchy"
+    marker_file = marker_dir / "controller.json"
+    if action == "read":
+        if marker_file.is_symlink() or not marker_file.exists():
+            return 0
+        print(marker_file.read_text().strip())
+        return 0
+    if action == "write":
+        raw = sys.stdin.readline().strip()
+        doc = json.loads(raw)
+        if not isinstance(doc, dict):
+            return 1
+        marker_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = marker_dir / f"controller.json.tmp.{os.getpid()}"
+        tmp.write_text(json.dumps(doc) + "\n")
+        os.chmod(tmp, 0o600)
+        tmp.replace(marker_file)
+        return 0
+    if action == "clear":
+        marker_file.unlink(missing_ok=True)
+        return 0
+    raise SystemExit(f"unexpected marker arguments: {args}")
 
 
 def systemctl(args):
@@ -207,9 +252,9 @@ def serve_peer(peer, settings):
         if settings.get("split_utf8") and (STAGING / "send-split-utf8").exists():
             (STAGING / "send-split-utf8").unlink()
             updated = session | {"receiver": session["receiver"] | {"name": "Café — Kyle’s iPad"}}
-            raw = (json.dumps(updated, ensure_ascii=False) + "\n").encode("utf-8")
-            cut1 = raw.index("é".encode("utf-8")) + 1
-            cut2 = raw.index("’".encode("utf-8")) + 2
+            raw = (json.dumps(updated, ensure_ascii=True) + "\n").encode("ascii")
+            cut1 = raw.index(b"\\u00e9") + 3
+            cut2 = raw.index(b"\\u2019") + 4
             peer.sendall(raw[:cut1])
             time.sleep(0.05)
             peer.sendall(raw[cut1:cut2])

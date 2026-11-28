@@ -67,7 +67,7 @@ Ui.CursorSurface {
 
   Ui.PanelToolTip {
     visible: rowMouse.containsMouse && root.tooltipDetail !== ""
-    text: TextSafety.plainText(root.tooltipDetail, 200)
+    text: TextSafety.hostText(root.tooltipDetail, 200)
     fontFamily: root.fontFamily
   }
 

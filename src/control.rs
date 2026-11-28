@@ -4,15 +4,21 @@
 //! [`Status`] always exists so the session code reports unconditionally; the
 //! socket server is started only for `--control-socket`.
 
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::os::fd::AsRawFd;
+use std::io::{BufRead as _, Read as _, Write as _};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, open, openat, renameat};
+use nix::sys::stat::{Mode, SFlag, fchmod, fstat, mkdirat};
+use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -22,6 +28,32 @@ use tokio::sync::{broadcast, watch};
 pub const PROTO: u32 = 1;
 pub const DEFAULT_LEASE_GRACE_S: u64 = 30;
 const DIR_NAME: &str = "sidecarchy";
+const MARKER_NAME: &str = "controller.json";
+const MAX_MARKER_BYTES: usize = 2048;
+static MARKER_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Serialize a JSON document using printable ASCII only (`\uXXXX` for U+0080+).
+///
+/// Escaping non-ASCII codepoints prevents multi-byte UTF-8 sequences from ever
+/// spanning two chunk reads in QML's byte-splitting socket framer.
+pub fn to_ascii_json_string(value: &Value) -> String {
+    let raw = value.to_string();
+    if raw.is_ascii() {
+        return raw;
+    }
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut buf = [0u16; 2];
+    for ch in raw.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            for unit in ch.encode_utf16(&mut buf) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    out
+}
 
 /// `$XDG_RUNTIME_DIR/sidecarchy`, created `0700`.
 pub fn runtime_dir() -> Result<PathBuf> {
@@ -81,6 +113,7 @@ impl SessionLock {
             .truncate(false)
             .write(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
         // SAFETY: flock on a valid, owned descriptor.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -278,7 +311,7 @@ impl Status {
         if let Some(reason) = doc.reason {
             value["reason"] = json!(reason);
         }
-        value.to_string().into()
+        to_ascii_json_string(&value).into()
     }
 
     /// The current `state` document as one NDJSON line (no newline).
@@ -359,14 +392,13 @@ impl Status {
 
     fn stats_line(&self) -> Arc<str> {
         let stats = self.inner.stats.lock().expect("stats mutex").clone();
-        json!({
+        to_ascii_json_string(&json!({
             "type": "stats",
             "fps": stats.fps,
             "encode_ms": Value::Null,
             "queue_bytes": stats.queue_bytes,
             "phone": stats.phone,
-        })
-        .to_string()
+        }))
         .into()
     }
 
@@ -418,7 +450,10 @@ impl Status {
                 "reason": reason,
                 "last_error": doc.last_error,
             });
-            (self.render(&doc), Arc::<str>::from(bye.to_string()))
+            (
+                self.render(&doc),
+                Arc::<str>::from(to_ascii_json_string(&bye)),
+            )
         };
         let _ = self.inner.lines.send(Line::Text(state));
         let _ = self.inner.lines.send(Line::Last(bye));
@@ -522,7 +557,7 @@ async fn serve_connection(
 ) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read).lines();
-    write_line(&mut write, &hello_doc().to_string()).await?;
+    write_line(&mut write, &to_ascii_json_string(&hello_doc())).await?;
     write_line(&mut write, &status.state_line()).await?;
     loop {
         tokio::select! {
@@ -653,6 +688,253 @@ pub async fn ctl(action: CtlAction, path: &Path) -> Result<u8> {
         Err(_) => {
             eprintln!("timed out waiting for the session");
             Ok(1)
+        }
+    }
+}
+
+// --------------------------------------------------------------------------
+// Safe controller marker storage (`opendisplay-hypr marker`)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerAction {
+    Read,
+    Write,
+    Clear,
+}
+
+fn resolve_runtime_base(base_override: Option<&Path>) -> Result<PathBuf> {
+    match base_override {
+        Some(path) => Ok(path.to_path_buf()),
+        None => dirs::runtime_dir().context("XDG_RUNTIME_DIR is not set"),
+    }
+}
+
+fn verify_owner_dir(fd: &OwnedFd, path: &Path) -> Result<()> {
+    let st = fstat(fd).with_context(|| format!("fstat {}", path.display()))?;
+    let kind = SFlag::from_bits_truncate(st.st_mode);
+    anyhow::ensure!(
+        kind.contains(SFlag::S_IFDIR),
+        "{} is not a directory",
+        path.display()
+    );
+    let current_uid = unsafe { libc::getuid() };
+    anyhow::ensure!(
+        st.st_uid == current_uid,
+        "{} is not owned by the current user",
+        path.display()
+    );
+    Ok(())
+}
+
+fn open_marker_dir_existing(base: &Path) -> Result<Option<OwnedFd>> {
+    let base_fd = match open(
+        base,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("opening {}", base.display())),
+    };
+    let dir_fd = match openat(
+        &base_fd,
+        DIR_NAME,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("opening {}/{DIR_NAME}", base.display()));
+        }
+    };
+    let full = base.join(DIR_NAME);
+    verify_owner_dir(&dir_fd, &full)?;
+    Ok(Some(dir_fd))
+}
+
+fn ensure_marker_dir(base: &Path) -> Result<OwnedFd> {
+    let base_fd = open(
+        base,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening runtime dir {}", base.display()))?;
+    match mkdirat(&base_fd, DIR_NAME, Mode::from_bits_truncate(0o700)) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("creating {}/{DIR_NAME}", base.display()));
+        }
+    }
+    let dir_fd = openat(
+        &base_fd,
+        DIR_NAME,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening {}/{DIR_NAME}", base.display()))?;
+    let full = base.join(DIR_NAME);
+    verify_owner_dir(&dir_fd, &full)?;
+    fchmod(&dir_fd, Mode::from_bits_truncate(0o700))
+        .with_context(|| format!("chmod 0700 {}", full.display()))?;
+    Ok(dir_fd)
+}
+
+struct TempUnlinkGuard<'a> {
+    dir_fd: &'a OwnedFd,
+    name: &'a str,
+    armed: bool,
+}
+
+impl Drop for TempUnlinkGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = unlinkat(self.dir_fd, self.name, UnlinkatFlags::NoRemoveDir);
+        }
+    }
+}
+
+pub fn marker_read(base: &Path) -> Result<Option<String>> {
+    let Some(dir_fd) = open_marker_dir_existing(base)? else {
+        return Ok(None);
+    };
+    let file_fd = match openat(
+        &dir_fd,
+        MARKER_NAME,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("opening {}/{DIR_NAME}/{MARKER_NAME}", base.display()));
+        }
+    };
+    let st = fstat(&file_fd).context("fstat controller marker")?;
+    let kind = SFlag::from_bits_truncate(st.st_mode);
+    anyhow::ensure!(
+        kind.contains(SFlag::S_IFREG),
+        "controller marker is not a regular file"
+    );
+    anyhow::ensure!(
+        st.st_size >= 0 && st.st_size <= MAX_MARKER_BYTES as i64,
+        "controller marker exceeds {MAX_MARKER_BYTES} bytes"
+    );
+    let mut buf = Vec::with_capacity(st.st_size as usize);
+    File::from(file_fd)
+        .take(MAX_MARKER_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .context("reading controller marker")?;
+    anyhow::ensure!(
+        buf.len() <= MAX_MARKER_BYTES,
+        "controller marker exceeds {MAX_MARKER_BYTES} bytes"
+    );
+    let val: Value = serde_json::from_slice(&buf).context("controller marker is not valid JSON")?;
+    anyhow::ensure!(val.is_object(), "controller marker must be a JSON object");
+    Ok(Some(to_ascii_json_string(&val)))
+}
+
+pub fn marker_write(base: &Path, input: &str) -> Result<()> {
+    let trimmed = input.trim_end_matches(['\r', '\n']);
+    anyhow::ensure!(!trimmed.is_empty(), "controller marker input is empty");
+    anyhow::ensure!(
+        trimmed.len() <= MAX_MARKER_BYTES,
+        "controller marker exceeds {MAX_MARKER_BYTES} bytes"
+    );
+    let val: Value =
+        serde_json::from_str(trimmed).context("controller marker input is not valid JSON")?;
+    anyhow::ensure!(val.is_object(), "controller marker must be a JSON object");
+    let mut serialized = to_ascii_json_string(&val);
+    serialized.push('\n');
+    anyhow::ensure!(
+        serialized.len() <= MAX_MARKER_BYTES,
+        "controller marker exceeds {MAX_MARKER_BYTES} bytes"
+    );
+
+    let dir_fd = ensure_marker_dir(base)?;
+    if let Err(Errno::ELOOP) = openat(
+        &dir_fd,
+        MARKER_NAME,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        bail!("controller marker is a symlink");
+    }
+    let tmp_name = format!(
+        "{MARKER_NAME}.tmp.{}.{}",
+        std::process::id(),
+        MARKER_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_fd = openat(
+        &dir_fd,
+        tmp_name.as_str(),
+        OFlag::O_WRONLY
+            | OFlag::O_CREAT
+            | OFlag::O_EXCL
+            | OFlag::O_NOFOLLOW
+            | OFlag::O_NONBLOCK
+            | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .with_context(|| format!("creating temp marker {tmp_name}"))?;
+    let mut guard = TempUnlinkGuard {
+        dir_fd: &dir_fd,
+        name: &tmp_name,
+        armed: true,
+    };
+    fchmod(&tmp_fd, Mode::from_bits_truncate(0o600)).context("chmod 0600 temp marker")?;
+    {
+        let mut file = File::from(tmp_fd);
+        file.write_all(serialized.as_bytes())
+            .context("writing temp marker")?;
+        file.flush().context("flushing temp marker")?;
+    }
+    renameat(&dir_fd, tmp_name.as_str(), &dir_fd, MARKER_NAME)
+        .context("renaming temp marker into place")?;
+    guard.armed = false;
+    Ok(())
+}
+
+pub fn marker_clear(base: &Path) -> Result<()> {
+    let Some(dir_fd) = open_marker_dir_existing(base)? else {
+        return Ok(());
+    };
+    match unlinkat(&dir_fd, MARKER_NAME, UnlinkatFlags::NoRemoveDir) {
+        Ok(()) | Err(Errno::ENOENT) => Ok(()),
+        Err(err) => Err(err).context("removing controller marker"),
+    }
+}
+
+/// CLI entrypoint for `opendisplay-hypr marker {read,write,clear}`.
+pub fn marker(action: MarkerAction, base_override: Option<&Path>) -> Result<u8> {
+    let base = resolve_runtime_base(base_override)?;
+    match action {
+        MarkerAction::Read => {
+            if let Some(line) = marker_read(&base)? {
+                println!("{line}");
+            }
+            Ok(0)
+        }
+        MarkerAction::Write => {
+            let mut raw = String::new();
+            let mut stdin =
+                std::io::BufReader::new(std::io::stdin().lock()).take(MAX_MARKER_BYTES as u64 + 1);
+            let n = stdin
+                .read_line(&mut raw)
+                .context("reading marker JSON from stdin")?;
+            if n == 0 {
+                bail!("controller marker stdin was empty");
+            }
+            if raw.len() > MAX_MARKER_BYTES {
+                bail!("controller marker input exceeds {MAX_MARKER_BYTES} bytes");
+            }
+            marker_write(&base, &raw)?;
+            Ok(0)
+        }
+        MarkerAction::Clear => {
+            marker_clear(&base)?;
+            Ok(0)
         }
     }
 }
@@ -800,5 +1082,74 @@ mod tests {
         status.request_stop(StopCause::Command);
         status.request_stop(StopCause::Signal);
         assert_eq!(status.stop_requested().await, StopCause::Command);
+    }
+
+    #[test]
+    fn to_ascii_json_string_escapes_utf8_including_surrogates_and_round_trips() {
+        let original = "Café — Kyle’s iPad 界 😀";
+        let encoded = to_ascii_json_string(&json!({ "name": original, "ascii": "plain" }));
+        assert!(encoded.is_ascii(), "expected pure ASCII: {encoded}");
+        let parsed: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed["name"].as_str(), Some(original));
+        assert_eq!(parsed["ascii"].as_str(), Some("plain"));
+    }
+
+    #[test]
+    fn marker_round_trip_clear_and_safety_checks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        assert_eq!(marker_read(base).unwrap(), None);
+        marker_clear(base).unwrap();
+
+        marker_write(base, r#"{"pid":42,"expectedId":"Café-iPad"}"#).unwrap();
+        let read_back = marker_read(base).unwrap().expect("marker exists");
+        assert!(read_back.is_ascii());
+        let parsed: Value = serde_json::from_str(&read_back).unwrap();
+        assert_eq!(parsed["pid"], 42);
+        assert_eq!(parsed["expectedId"], "Café-iPad");
+
+        let marker_file = base.join("sidecarchy/controller.json");
+        assert_eq!(
+            fs::metadata(&marker_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(base.join("sidecarchy"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        marker_clear(base).unwrap();
+        assert_eq!(marker_read(base).unwrap(), None);
+
+        // Symlinked controller.json must fail closed on read/write/clear.
+        let decoy = base.join("decoy");
+        fs::write(&decoy, "owned").unwrap();
+        symlink(&decoy, &marker_file).unwrap();
+        assert!(marker_read(base).is_err());
+        assert!(marker_write(base, r#"{"pid":1}"#).is_err());
+        fs::remove_file(&marker_file).unwrap();
+
+        // Symlinked sidecarchy dir must fail closed too.
+        fs::remove_dir(base.join("sidecarchy")).unwrap();
+        let decoy_dir = base.join("decoy-dir");
+        fs::create_dir(&decoy_dir).unwrap();
+        symlink(&decoy_dir, base.join("sidecarchy")).unwrap();
+        assert!(marker_read(base).is_err());
+        assert!(marker_write(base, r#"{"pid":1}"#).is_err());
+        assert!(marker_clear(base).is_err());
+
+        // Oversized and non-object JSON rejected.
+        let fresh = tempfile::tempdir().unwrap();
+        let huge = format!(r#"{{"pad":"{}"}}"#, "a".repeat(3000));
+        assert!(marker_write(fresh.path(), &huge).is_err());
+        assert!(marker_write(fresh.path(), "[1, 2, 3]").is_err());
+        assert!(marker_write(fresh.path(), "not-json").is_err());
     }
 }

@@ -18,7 +18,11 @@ pub struct RawFrame {
 
 pub fn capture_to_bgra(frame: &crate::capture::RawFrame, mut bgra: Vec<u8>) -> RawFrame {
     let stride = frame.width as usize * 4;
-    bgra.resize(stride * frame.height as usize, 0);
+    let frame_bytes = stride * frame.height as usize;
+    // Leave 64 initialized trailing bytes (AV_INPUT_BUFFER_PADDING_SIZE) so
+    // libswscale's SIMD loaders never read past the end of the final band.
+    bgra.resize(frame_bytes + 64, 0);
+    bgra[frame_bytes..].fill(0);
     for y in 0..frame.height as usize {
         let source = frame.row(y as u32);
         let target = &mut bgra[y * stride..(y + 1) * stride];

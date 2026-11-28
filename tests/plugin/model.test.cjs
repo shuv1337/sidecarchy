@@ -28,6 +28,8 @@ test('plain display text drops controls and bidi marks, folds newlines, and caps
   assert.equal(text.plainText('abc', 0), '')
   assert.equal(text.plainText('abc😀', 4), 'abc')
   assert.equal(text.utf8Length('aï界😀'), Buffer.byteLength('aï界😀'))
+  assert.equal(text.hostText('<b>Café & Kyle</b> <img src="x">', 40), 'bCafé & Kyle/b img src="x"')
+  assert.equal(text.hostText('a<b\ud83d\ude00', 4), 'ab')
 })
 
 test('markup neutralization prevents raw tags and ampersands within the final cap', () => {
@@ -86,6 +88,19 @@ test('chunk framing bounds a partial line in UTF-8 and resumes only after the ov
   feed('ats","fps":19}\nignored\n')
   assert.deepEqual(lines.map(parseLine), [{ type: 'stats', fps: 19, encode_ms: null, queue_bytes: null, phone: null }, null])
   assert.deepEqual(frame, { text: '', bytes: 0, skipping: false })
+
+  // Pure ASCII \uXXXX escape sequences split across chunk reads reassemble cleanly.
+  const escFrame = { text: '', bytes: 0, skipping: false }
+  const escLines = []
+  const rawEsc = JSON.stringify({
+    type: 'state',
+    state: 'streaming',
+    receiver: { transport: 'wifi', name: 'Caf\\u00e9 \\u2014 Kyle\\u2019s iPad' }
+  }).replace(/\\\\u/g, '\\u') + '\n'
+  const cut = rawEsc.indexOf('\\u00e9') + 3
+  frameChunk(escFrame, rawEsc.slice(0, cut), (l) => { escLines.push(l) })
+  frameChunk(escFrame, rawEsc.slice(cut), (l) => { escLines.push(l) })
+  assert.equal(parseLine(escLines[0]).receiver.name, 'Café — Kyle’s iPad')
 })
 
 test('unit exit evidence distinguishes clean exit, crash and collected or unconfirmed unit', () => {

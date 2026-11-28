@@ -176,3 +176,32 @@ test('formatArgs substitutes placeholders in a single pass without expanding unt
   assert.equal(textSafety.formatArgs('Sidecarchy · %1 · %2', ['Streaming', '%1 <b>x</b>']),
     'Sidecarchy · Streaming · %1 <b>x</b>')
 })
+
+test('plugin QML avoids StdioCollector, runtime FileView, and tracked .scratch files', () => {
+  const pluginQml = [
+    path.join(ROOT, 'Service.qml'),
+    path.join(ROOT, 'BarWidget.qml'),
+    ...listFiles(path.join(ROOT, 'lib'), (p) => p.endsWith('.qml')),
+    ...listFiles(path.join(ROOT, 'ui'), (p) => p.endsWith('.qml'))
+  ]
+  for (const file of pluginQml) {
+    const code = stripCommentsAndStrings(fs.readFileSync(file, 'utf8'))
+    assert.doesNotMatch(code, /\bStdioCollector\b/,
+      `${path.relative(ROOT, file)} must not use StdioCollector`)
+    const raw = fs.readFileSync(file, 'utf8')
+    const blocks = extractBlocks(code, /\bFileView\s*\{/g)
+    for (const block of blocks) {
+      assert.match(raw, /Qt\.resolvedUrl\(\s*"i18n\//,
+        `${path.relative(ROOT, file)} FileView must only load bundled i18n JSON`)
+      assert.doesNotMatch(block, /\b(setText|atomicWrites)\b/,
+        `${path.relative(ROOT, file)} FileView must not perform runtime writes`)
+    }
+  }
+  assert.equal(fs.existsSync(path.join(ROOT, '.scratch')), false,
+    '.scratch directory must not exist in repository')
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'))
+  assert.equal(manifest.license, 'GPL-3.0-only')
+  const preview = path.join(ROOT, 'preview.png')
+  assert.equal(fs.existsSync(preview), true, 'root preview.png must exist')
+  assert.ok(fs.statSync(preview).size < 512 * 1024, 'preview.png must stay under 512 KiB')
+})

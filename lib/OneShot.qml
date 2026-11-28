@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell.Io
+import "TextSafety.js" as TextSafety
 
 Item {
   id: root
@@ -13,7 +14,7 @@ Item {
   property bool timedOut: false
   property bool overflow: false
 
-  function run(argv, timeoutMs, maxBytes, callback) {
+  function run(argv, timeoutMs, maxBytes, callback, stdinText) {
     if (busy) return false
     busy = true
     runId++
@@ -21,7 +22,13 @@ Item {
     timedOut = false
     overflow = false
     done = callback
-    child = processType.createObject(root, { invocation: runId })
+    const payload = typeof stdinText === "string" ? stdinText : ""
+    const wantsStdin = payload.length > 0
+    child = processType.createObject(root, {
+      invocation: runId,
+      stdinPayload: payload,
+      stdinEnabled: wantsStdin
+    })
     deadline.interval = timeoutMs
     deadline.restart()
     child.exec(argv)
@@ -35,7 +42,7 @@ Item {
   function interrupt() {
     deadline.stop()
     escalation.restart()
-    if (child.running) child.running = false // SIGTERM, not an immediate kill
+    if (child && child.running) child.running = false // SIGTERM, not an immediate kill
   }
 
   function finish(id, failed) {
@@ -45,7 +52,7 @@ Item {
     escalation.stop()
     var old = child
     var result = { failedToStart: failed, timedOut: timedOut, overflow: overflow,
-      exitCode: old.exitedNormally ? old.exitCode : -1, stdout: overflow ? "" : old.text }
+      exitCode: old.exitedNormally ? old.exitCode : -1, stdout: overflow ? "" : old.chunks }
     var callback = done
     child = null
     done = null
@@ -54,9 +61,17 @@ Item {
     callback(result)
   }
 
-  function maybeFinish(proc) {
-    if (current(proc.invocation) && proc.didExit && proc.streamFinished)
-      finish(proc.invocation, false)
+  Component.onDestruction: {
+    deadline.stop()
+    missing.stop()
+    escalation.stop()
+    done = null
+    busy = false
+    if (child) {
+      if (child.running) child.signal(9)
+      child.destroy()
+      child = null
+    }
   }
 
   Timer {
@@ -70,7 +85,7 @@ Item {
     id: escalation
     interval: 250
     onTriggered: {
-      root.child.signal(9)
+      if (root.child) root.child.signal(9)
       root.finish(root.runId, false)
     }
   }
@@ -78,7 +93,7 @@ Item {
     id: missing
     interval: 250
     onTriggered: {
-      if (!root.child.didExit && !root.child.didStart)
+      if (root.child && !root.child.didExit && !root.child.didStart)
         root.finish(root.runId, true)
     }
   }
@@ -94,30 +109,37 @@ Item {
     property bool didStart: false
     property bool didExit: false
     property bool exitedNormally: false
-    property bool streamFinished: false
     property int exitCode: -1
-    readonly property string text: output.text
+    property int byteCount: 0
+    property string chunks: ""
+    property string stdinPayload: ""
 
-    stdout: StdioCollector {
-      id: output
-      waitForEnd: false
-      onDataChanged: {
-        if (root.current(proc.invocation) && !root.overflow && output.data.byteLength > root.byteCap) {
+    stdout: SplitParser {
+      splitMarker: ""
+      onRead: function(data) {
+        if (!root.current(proc.invocation) || root.overflow) return
+        proc.byteCount += TextSafety.utf8Length(data)
+        if (proc.byteCount > root.byteCap) {
           const invocation = proc.invocation
+          proc.chunks = ""
           root.overflow = true
           root.interrupt()
           Qt.callLater(function() {
             // Stop buffering further output even if the child ignores SIGTERM.
-            if (root.current(invocation)) root.child.stdout = null
+            if (root.current(invocation) && root.child) root.child.stdout = null
           })
+          return
         }
-      }
-      onStreamFinished: {
-        proc.streamFinished = true
-        root.maybeFinish(proc)
+        proc.chunks += data
       }
     }
-    onStarted: didStart = true
+    onStarted: {
+      didStart = true
+      if (stdinEnabled && stdinPayload.length > 0) {
+        write(stdinPayload)
+        stdinEnabled = false
+      }
+    }
     onRunningChanged: {
       // FailedToStart in Quickshell does not emit exited.
       if (root.current(invocation) && !running && !didExit && !didStart)
@@ -125,10 +147,13 @@ Item {
     }
     onExited: function(exitCode, exitStatus) {
       if (!root.current(invocation)) return
+      const id = proc.invocation
       proc.exitCode = exitCode
       proc.exitedNormally = exitStatus === 0
       proc.didExit = true
-      root.maybeFinish(proc)
+      Qt.callLater(function() {
+        root.finish(id, false)
+      })
     }
   }
 }

@@ -175,6 +175,13 @@ Verified on `batch/sidecarchy-1` (`dev.shuv.sidecarchy`, Slice 1 controller + Sl
 - **Manifest and layout validation** (`omarchy plugin validate`): exited 0 on both the working tree and a clean `git archive` export of `HEAD`.
 - **Bar widget slot visual render** (`omarchy agent look plugin`): renders the bar widget slot only (not the open popup panel); rendered cleanly at `32x30` in the Omarchy bar strip with zero QML warnings or errors, visually inspected (`󰍹` dim idle glyph centered in the right-aligned bar slot).
 
+## Pre-publish hardening and upgrades (`batch/sidecarchy-2`, 2026-11-28)
+
+Verified on `batch/sidecarchy-2` (`shuvdev`, x86_64):
+
+- **Clean-archive Rust suite** (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` with `TMPDIR=/tmp`): 197 unit tests passed (7 live compositor/capture tests ignored) + 13 `tests/controlled.rs` tests passed (including ASCII-escaped control JSON across `hello`/`state`/`stats`/`bye` and `opendisplay-hypr marker {read,write,clear}` symlink/oversize/round-trip checks; plus `BandedScaler` 1-band vs 4-band byte-identical NV12 check and `Hyprctl` fake-socket `cursor_pos`/`move_cursor`/`layer_counts` checks).
+- **Plugin static, model, UI, Seam-3, `qmllint`, and marketplace packaging checks**: re-verified after replacing `StdioCollector` in `lib/OneShot.qml`, removing runtime `FileView` and `rm -f` in `Service.qml` in favor of `opendisplay-hypr marker`, restoring pre-newline bounded `SplitParser { splitMarker: "" }` + `Model.frameChunk`, adding `TextSafety.hostText` on host-owned sinks, adding bar right-click toggle and `manifest.json` license, removing `.scratch/`, and generating root `preview.png`.
+
 ### Pending live acceptance (`shuvmbp`, Hyprland 0.57.2 + physical iPad)
 
 The following live hardware and compositor matrix rows are **not** inferred from automated checks and remain pending Kyle's live run on `shuvmbp`:

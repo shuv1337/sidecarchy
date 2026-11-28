@@ -38,7 +38,10 @@ ShellRoot {
       source: "file://" + Quickshell.shellDir + "/../../../Service.qml"
       onLoaded: {
         Qt.callLater(function() {
-          if (harness.service) harness.service.shell = facade
+          if (harness.service) {
+            harness.service.systemBinDir = ""
+            harness.service.shell = facade
+          }
         })
       }
     }

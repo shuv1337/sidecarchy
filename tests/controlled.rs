@@ -195,6 +195,7 @@ fn capabilities_json_is_the_hello_object() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
+    assert!(std::str::from_utf8(&output.stdout).unwrap().is_ascii());
     let doc = stdout_json(output);
     assert_eq!(doc["type"], "hello");
     assert_eq!(doc["proto"], 1);
@@ -214,6 +215,7 @@ fn list_json_is_one_schema_tagged_document() {
         .unwrap();
     // A failed transport is reported in `errors`, not the exit code.
     assert_eq!(output.status.code(), Some(0));
+    assert!(std::str::from_utf8(&output.stdout).unwrap().is_ascii());
     let doc = stdout_json(output);
     assert_eq!(doc["schema"], 1);
     assert!(doc["receivers"].is_array());

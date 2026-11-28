@@ -127,7 +127,7 @@ async fn run(config: Config) -> Result<u8> {
         return control::marker(action, runtime_dir.as_deref());
     }
     if config.capabilities {
-        println!("{}", control::hello_doc());
+        println!("{}", control::to_ascii_json_string(&control::hello_doc()));
         return Ok(0);
     }
     if config.list {
@@ -468,7 +468,9 @@ async fn list_receivers_json(
     }
     println!(
         "{}",
-        json!({ "schema": 1, "receivers": receivers, "errors": errors })
+        control::to_ascii_json_string(
+            &json!({ "schema": 1, "receivers": receivers, "errors": errors })
+        )
     );
     Ok(())
 }
@@ -485,12 +487,12 @@ async fn recover(json: bool) -> Result<()> {
     if json {
         println!(
             "{}",
-            json!({
+            control::to_ascii_json_string(&json!({
                 "schema": 1,
                 "removed": names(&plan.remove),
                 "forgotten": names(&plan.forget),
                 "skipped": names(&plan.skipped),
-            })
+            }))
         );
     } else if plan.is_empty() {
         println!("nothing to recover");

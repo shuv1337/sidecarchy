@@ -16,6 +16,7 @@ use crate::wire::annexb::AnnexBNormalizer;
 const MIN_BANDED_HEIGHT: u32 = 256;
 const MIN_ROWS_PER_BAND: usize = 128;
 const MAX_SCALER_BANDS: usize = 8;
+const INPUT_PADDING_BYTES: usize = 64;
 
 struct ScalerBand {
     ctx: NonNull<ffmpeg::ffi::SwsContext>,
@@ -51,6 +52,7 @@ struct BandedScaler {
     src_height: u32,
     dst_width: u32,
     dst_height: u32,
+    padded_bgra: Vec<u8>,
 }
 
 impl BandedScaler {
@@ -121,6 +123,7 @@ impl BandedScaler {
                 src_height: src_h,
                 dst_width: dst_w,
                 dst_height: dst_h,
+                padded_bgra: Vec::new(),
             });
         }
 
@@ -161,6 +164,7 @@ impl BandedScaler {
             src_height: src_h,
             dst_width: dst_w,
             dst_height: dst_h,
+            padded_bgra: Vec::new(),
         })
     }
 
@@ -188,15 +192,24 @@ impl BandedScaler {
         let uv_base = unsafe { (*dst.as_mut_ptr()).data[1] };
         anyhow::ensure!(!y_base.is_null() && !uv_base.is_null(), "null NV12 plane");
 
+        let src_slice = if bgra.len() >= required + INPUT_PADDING_BYTES {
+            &bgra[..required + INPUT_PADDING_BYTES]
+        } else {
+            self.padded_bgra.resize(required + INPUT_PADDING_BYTES, 0);
+            self.padded_bgra[..required].copy_from_slice(&bgra[..required]);
+            self.padded_bgra[required..].fill(0);
+            &self.padded_bgra
+        };
+
         let src_c_stride = c_int::try_from(src_stride).context("BGRA stride overflow")?;
         let y_c_stride = c_int::try_from(dst_y_stride).context("NV12 Y stride overflow")?;
         let uv_c_stride = c_int::try_from(dst_uv_stride).context("NV12 UV stride overflow")?;
-        let src_ptr = SendConstPtr(bgra.as_ptr());
+        let src_ptr = SendConstPtr(src_slice.as_ptr());
         let y_ptr = SendMutPtr(y_base);
         let uv_ptr = SendMutPtr(uv_base);
 
         if self.bands.len() == 1 {
-            scale_band(
+            return scale_band(
                 &mut self.bands[0],
                 src_ptr,
                 src_stride,
@@ -208,27 +221,40 @@ impl BandedScaler {
                 dst_uv_stride,
                 uv_c_stride,
             );
-            return Ok(());
         }
 
-        std::thread::scope(|scope| {
-            for band in &mut self.bands {
-                scope.spawn(move || {
-                    scale_band(
-                        band,
-                        src_ptr,
-                        src_stride,
-                        src_c_stride,
-                        y_ptr,
-                        dst_y_stride,
-                        y_c_stride,
-                        uv_ptr,
-                        dst_uv_stride,
-                        uv_c_stride,
-                    );
-                });
-            }
+        let results: Vec<Result<()>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .bands
+                .iter_mut()
+                .map(|band| {
+                    scope.spawn(move || {
+                        scale_band(
+                            band,
+                            src_ptr,
+                            src_stride,
+                            src_c_stride,
+                            y_ptr,
+                            dst_y_stride,
+                            y_c_stride,
+                            uv_ptr,
+                            dst_uv_stride,
+                            uv_c_stride,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow!("swscale band worker panicked")))
+                })
+                .collect()
         });
+        for result in results {
+            result?;
+        }
         Ok(())
     }
 }
@@ -245,7 +271,7 @@ fn scale_band(
     uv_ptr: SendMutPtr,
     dst_uv_stride: usize,
     uv_c_stride: c_int,
-) {
+) -> Result<()> {
     let y0 = band.y_start;
     let src_band = unsafe { src_ptr.0.add(y0 * src_stride) };
     let y_band = unsafe { y_ptr.0.add(y0 * dst_y_stride) };
@@ -254,7 +280,7 @@ fn scale_band(
     let src_strides = [src_c_stride, 0, 0, 0];
     let dst_slices = [y_band, uv_band, ptr::null_mut(), ptr::null_mut()];
     let mut dst_strides = [y_c_stride, uv_c_stride, 0, 0];
-    unsafe {
+    let scaled_rows = unsafe {
         ffmpeg::ffi::sws_scale(
             band.ctx.as_ptr(),
             src_slices.as_ptr() as _,
@@ -263,8 +289,14 @@ fn scale_band(
             band.height as c_int,
             dst_slices.as_ptr(),
             dst_strides.as_mut_ptr() as _,
-        );
-    }
+        )
+    };
+    anyhow::ensure!(
+        scaled_rows == band.height as c_int,
+        "sws_scale converted {scaled_rows} rows, expected {}",
+        band.height
+    );
+    Ok(())
 }
 
 pub struct FfmpegEncoder {
@@ -543,6 +575,15 @@ mod tests {
         let mut yuv_banded = frame::Video::new(Pixel::NV12, w, h);
         single.convert(&bgra, stride, &mut yuv_single).unwrap();
         banded.convert(&bgra, stride, &mut yuv_banded).unwrap();
+
+        let mut padded_bgra = bgra.clone();
+        padded_bgra.resize(bgra.len() + INPUT_PADDING_BYTES, 0);
+        let mut yuv_padded = frame::Video::new(Pixel::NV12, w, h);
+        banded
+            .convert(&padded_bgra, stride, &mut yuv_padded)
+            .unwrap();
+        assert_eq!(yuv_banded.data(0), yuv_padded.data(0));
+        assert_eq!(yuv_banded.data(1), yuv_padded.data(1));
 
         let y_s0 = yuv_single.stride(0);
         let y_s1 = yuv_banded.stride(0);

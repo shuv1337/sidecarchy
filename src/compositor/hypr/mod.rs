@@ -128,19 +128,23 @@ impl HyprCompositor {
     }
 
     async fn await_layers(&self, output: &str) {
-        let deadline = tokio::time::Instant::now() + LAYER_SETTLE_TIMEOUT;
-        while tokio::time::Instant::now() < deadline {
-            match self.ctl.layer_counts().await {
-                Ok(counts) if counts.get(output).copied().unwrap_or(0) > 0 => return,
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::debug!(output = %output, error = %err, "stopping layer settle on error");
-                    return;
+        let settled = tokio::time::timeout(LAYER_SETTLE_TIMEOUT, async {
+            loop {
+                match self.ctl.layer_counts().await {
+                    Ok(counts) if counts.get(output).copied().unwrap_or(0) > 0 => return true,
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(output = %output, error = %err, "stopping layer settle on error");
+                        return false;
+                    }
                 }
+                tokio::time::sleep(SETTLE_POLL).await;
             }
-            tokio::time::sleep(SETTLE_POLL).await;
+        })
+        .await;
+        if settled.is_err() {
+            tracing::debug!(output = %output, "layer settle timed out; continuing");
         }
-        tracing::debug!(output = %output, "layer settle timed out; continuing");
     }
 
     async fn restore_cursor(&self, saved: Option<CursorPos>) {

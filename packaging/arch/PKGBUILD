@@ -13,7 +13,7 @@ optdepends=('nvidia-utils: NVENC hardware encoding'
 makedepends=('cargo' 'git' 'clang' 'pkgconf')
 provides=('opendisplay-hypr')
 conflicts=('opendisplay-hypr')
-source=("opendisplay-hypr::git+${url}.git")
+source=("opendisplay-hypr::git+${url}.git#tag=v0.1.0")
 sha256sums=('SKIP')
 
 pkgver() {

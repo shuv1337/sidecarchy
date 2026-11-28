@@ -228,11 +228,11 @@ Item {
   }
 
   function readStartupMarker(command, next) {
-    markerLoaded = true
     if (markerReader.busy) {
       next()
       return
     }
+    markerLoaded = true
     markerReader.run([command, "marker", "read", "--runtime-dir=" + runtimeDir], 2000, 4096, function(result) {
       if (disposing) return
       if (result.exitCode === 0 && !result.timedOut && !result.overflow) {

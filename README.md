@@ -17,7 +17,7 @@ shows at least 55 fps with compositor headroom.
 ## Prerequisites
 
 ```sh
-sudo pacman -S --needed hyprland ffmpeg nvidia-utils usbmuxd systemd wayland-utils avahi
+sudo pacman -S --needed hyprland ffmpeg nvidia-utils usbmuxd libimobiledevice systemd wayland-utils avahi
 ```
 
 Core runtime dependencies are `hyprland`, `ffmpeg`, `usbmuxd`, and `systemd`

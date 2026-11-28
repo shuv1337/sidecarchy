@@ -134,7 +134,8 @@ ColumnLayout {
   readonly property string headerLabel: {
     var name = selection && selection.name ? TextSafety.plainText(selection.name, 120) : ""
     if (!name && selection && selection.key) name = TextSafety.plainText(selection.key, 120)
-    return name ? TextSafety.formatArgs(t("settings.for_receiver"), [name]) : t("settings.title")
+    var label = name ? TextSafety.formatArgs(t("settings.for_receiver"), [name]) : t("settings.title")
+    return TextSafety.hostText(label, 120)
   }
 
   spacing: Style.space(6)

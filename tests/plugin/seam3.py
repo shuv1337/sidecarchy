@@ -541,6 +541,7 @@ class ControllerTests(unittest.TestCase):
     def test_restart_in_grace_then_after_grace(self):
         rig = self.rig(grace=2.5).start_server().start_shell()
         rig.streaming()
+        await_value(lambda: rig.marker.exists(), "marker written on attach")
         recorded = json.loads(rig.marker.read_text())
         rig.stop_shell()
         rig.start_shell().streaming()
@@ -559,6 +560,7 @@ class ControllerTests(unittest.TestCase):
     def test_hot_reload_releases_socket_without_sending_stop(self):
         rig = self.rig().start_server().start_shell()
         rig.streaming()
+        await_value(lambda: rig.marker.exists(), "marker written before reload")
         recorded = json.loads(rig.marker.read_text())
         rig.harness("reload")
         await_value(lambda: len(rig.events("accept")) == 2, "reattach after service reload")

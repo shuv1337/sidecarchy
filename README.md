@@ -17,8 +17,13 @@ shows at least 55 fps with compositor headroom.
 ## Prerequisites
 
 ```sh
-sudo pacman -S --needed hyprland ffmpeg nvidia-utils usbmuxd wayland-utils avahi
+sudo pacman -S --needed hyprland ffmpeg nvidia-utils usbmuxd systemd wayland-utils avahi
 ```
+
+Core runtime dependencies are `hyprland`, `ffmpeg`, `usbmuxd`, and `systemd`
+(`systemd-run --user` / `systemctl --user`); `nvidia-utils` enables NVENC
+hardware encoding, `libimobiledevice` provides `idevicepair`, `avahi` provides
+mDNS discovery fallback, and `wayland-utils` provides `wayland-info`.
 
 Arch's `usbmuxd.service` is static and is started by udev when an Apple device
 is attached; do not try to enable it.
@@ -31,6 +36,17 @@ the app port:
 ```sh
 idevicepair pair
 ```
+
+### Network & Security Model
+
+- **Wi-Fi (`TCP:9000`) is cleartext:** OpenDisplay protocol v3 does not encrypt
+  video frames or touch/control events on the network. Use Wi-Fi only on trusted
+  private LANs, and prefer **USB-C (`--transport usb` / `usbmuxd`)** on shared
+  or untrusted networks.
+- **No root helpers & owner-only local IPC:** Neither the bar plugin nor
+  `opendisplay-hypr` elevates privileges (`sudo`/`pkexec`). Control and marker
+  files reside in `$XDG_RUNTIME_DIR/sidecarchy` (`0700` dir, `0600` files,
+  `O_NOFOLLOW` / `flock` / peer-PID verified).
 
 ## Use
 
@@ -94,10 +110,10 @@ protocol `1..=1`); live backend + iPad pairing is pending (see
 
 ### Install
 
-1. Build and install the native backend package:
+1. Build and install the native backend package from a pinned tag or verified checkout:
 
 ```sh
-git clone https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi
+git clone --branch v0.1.0 --depth 1 https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi
 ```
 
 2. Add, enable, and place the Omarchy plugin on the bar:
@@ -107,6 +123,9 @@ omarchy plugin add https://github.com/shuv1337/sidecarchy
 omarchy plugin enable dev.shuv.sidecarchy
 omarchy bar put dev.shuv.sidecarchy --section right
 ```
+
+Left-click the bar icon to open the Sidecarchy panel; **right-click** it to
+quick-toggle streaming with the active selection.
 
 ### Removal
 

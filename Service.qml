@@ -11,10 +11,10 @@ Item {
 
   property var shell: null
   property string language: "en"
+  property string systemBinDir: "/usr/bin"
   property string runtimeDirOverride: ""
   readonly property string runtimeDir: runtimeDirOverride || Quickshell.env("XDG_RUNTIME_DIR") || ""
   readonly property string socketPath: runtimeDir ? runtimeDir + "/sidecarchy/control.sock" : ""
-  readonly property string markerPath: runtimeDir ? runtimeDir + "/sidecarchy/controller.json" : ""
   readonly property string unitName: Model.UNIT_NAME
 
   property string phase: "probing"
@@ -32,8 +32,8 @@ Item {
   property string expectedId: ""
   property double sessionStartedMs: 0
   readonly property var view: Model.deriveView(snapshot())
-  readonly property string installCommand: "git clone https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi"
-  readonly property string upgradeCommand: "cd sidecarchy && git pull && cd packaging/arch && makepkg -Csi"
+  readonly property string installCommand: "git clone --branch v0.1.0 --depth 1 https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi"
+  readonly property string upgradeCommand: "cd sidecarchy && git fetch --tags && git checkout v0.1.0 && cd packaging/arch && makepkg -Csi"
 
   // The controller is the sole writer; widgets can adopt, but do not persist.
   property bool initialized: false
@@ -61,7 +61,17 @@ Item {
   property bool stoppingViaUnit: false
   property bool confirmingStop: false
   property bool hasControllerMarker: false
+  property bool markerLoaded: false
+  property bool pendingMarkerClear: false
   property var startupMarker: null
+
+  function sysBin(name) {
+    return systemBinDir ? systemBinDir + "/" + name : name
+  }
+
+  function toggleSession() {
+    return sessionExists() ? requestDisconnect() : requestConnect()
+  }
 
   function snapshot() {
     return { phase: phase, session: session, stats: stats, scan: scan, scanning: scanning,
@@ -87,17 +97,6 @@ Item {
     initialized = true
     var entry = entryFromShell()
     if (entry) adoptSettings(entry)
-    if (markerPath) {
-      try {
-        const raw = markerFile.text()
-        hasControllerMarker = raw.length > 0
-        if (raw.length <= 2048) {
-          const stored = JSON.parse(raw)
-          if (stored && stored.schema === 1 && typeof stored.startedMs === "number"
-              && stored.startedMs > 0 && stored.startedMs <= Date.now()) startupMarker = stored
-        }
-      } catch (e) { /* no usable marker */ }
-    }
     probe(true)
   }
   onShellChanged: initialize()
@@ -203,21 +202,52 @@ Item {
         return
       }
       phase = "checking"
-      checkUnit(function(status) {
-        if (status === "active") {
-          managedBackend = command
-          startAttach()
-          maybePanelScan()
-        } else if (status === "inactive") {
-          autoRecover("startup", previousEnd)
-        } else unitUnavailable()
-      })
+      var continueCheck = function() {
+        if (token !== lifecycle || disposing) return
+        checkUnit(function(status) {
+          if (status === "active") {
+            managedBackend = command
+            startAttach()
+            maybePanelScan()
+          } else if (status === "inactive") {
+            autoRecover("startup", previousEnd)
+          } else unitUnavailable()
+        })
+      }
+      if (!markerLoaded && runtimeDir && TextSafety.validateBackendPath(runtimeDir)) {
+        readStartupMarker(command, continueCheck)
+      } else {
+        continueCheck()
+      }
     }
     if (command !== Model.DEFAULT_BACKEND && !TextSafety.validateBackendPath(command)) {
       handle({ exitCode: -1 })
       notice = condition("invalid_backend_path", "urgent", ["recheck", "openLogs"])
     } else caps.run([command, "--capabilities", "--json"], 5000, Model.MAX_LINE_BYTES, handle)
     return true
+  }
+
+  function readStartupMarker(command, next) {
+    markerLoaded = true
+    if (markerReader.busy) {
+      next()
+      return
+    }
+    markerReader.run([command, "marker", "read", "--runtime-dir=" + runtimeDir], 2000, 4096, function(result) {
+      if (disposing) return
+      if (result.exitCode === 0 && !result.timedOut && !result.overflow) {
+        const raw = result.stdout.trim()
+        hasControllerMarker = raw.length > 0
+        if (raw.length > 0 && raw.length <= 2048) {
+          try {
+            const stored = JSON.parse(raw)
+            if (stored && stored.schema === 1 && typeof stored.startedMs === "number"
+                && stored.startedMs > 0 && stored.startedMs <= Date.now()) startupMarker = stored
+          } catch (e) { /* no usable marker */ }
+        }
+      }
+      next()
+    })
   }
 
   function checkUnit(callback) {
@@ -230,7 +260,7 @@ Item {
     var request = pendingUnitCheck
     pendingUnitCheck = null
     if (request.token !== lifecycle) return
-    unit.run(["systemctl", "--user", "is-active", unitName], 2000, 4096, function(result) {
+    unit.run([sysBin("systemctl"), "--user", "is-active", unitName], 2000, 4096, function(result) {
       try {
         if (request.token !== lifecycle) return
         const text = result.stdout.trim()
@@ -354,6 +384,7 @@ Item {
       notice = condition("launch_failed", "urgent", ["recheck", "openLogs"])
       return
     }
+    argv[0] = sysBin(argv[0])
     launchedRow = row
     expectedId = row.install_id || ""
     phase = "launching"
@@ -395,7 +426,7 @@ Item {
     var generation = socketGeneration
     // Match the control peer to the managed unit, not just the socket path.
     // A terminal launch can take the backend lock during our fresh scan.
-    unitIdentity.run(["systemctl", "--user", "show", "--property=MainPID", "--value", unitName], 2000, 4096, function(result) {
+    unitIdentity.run([sysBin("systemctl"), "--user", "show", "--property=MainPID", "--value", unitName], 2000, 4096, function(result) {
       if (!isGeneration(generation) || phase !== "attaching") return
       var pid = result.stdout.trim()
       if (result.exitCode !== 0 || !/^[1-9][0-9]{0,8}$/.test(pid)) {
@@ -481,10 +512,9 @@ Item {
         sessionPid = doc.pid
       }
       startupMarker = null
-      if (markerPath) {
-        markerFile.setText(JSON.stringify({ schema: 1, pid: sessionPid, startedMs: sessionStartedMs, expectedId: expectedId }))
-        hasControllerMarker = true
-      }
+      writeControllerMarker(managedBackend || backendCommand, {
+        schema: 1, pid: sessionPid, startedMs: sessionStartedMs, expectedId: expectedId
+      })
       hadHello = true
       terminalState = null
       failures = 0
@@ -596,7 +626,7 @@ Item {
     if (phase !== "stopping" || stoppingViaUnit) return
     stoppingViaUnit = true
     var token = lifecycle
-    stopper.run(["systemctl", "--user", "stop", unitName], 15000, 4096, function() {
+    stopper.run([sysBin("systemctl"), "--user", "stop", unitName], 15000, 4096, function() {
       if (lifecycle !== token || phase !== "stopping") return
       checkStopped()
     })
@@ -621,7 +651,7 @@ Item {
     // systemctl stop's exit code only tells us whether its job completed.
     // The transient unit may already have been collected when we ask again.
     var token = lifecycle
-    stopEvidence.run(["systemctl", "--user", "show", "--property=Result", "--property=ExecMainCode",
+    stopEvidence.run([sysBin("systemctl"), "--user", "show", "--property=Result", "--property=ExecMainCode",
       "--property=ExecMainStatus", unitName], 2000, 4096, function(result) {
       if (token !== lifecycle || phase !== "stopping") return
       var evidence = Model.classifyStopEvidence(result)
@@ -732,12 +762,29 @@ Item {
     confirmingStop = false
   }
 
+  function writeControllerMarker(command, doc) {
+    if (!runtimeDir || !TextSafety.validateBackendPath(runtimeDir)) return
+    if (command !== Model.DEFAULT_BACKEND && !TextSafety.validateBackendPath(command)) return
+    pendingMarkerClear = false
+    hasControllerMarker = true
+    markerWriter.run([command, "marker", "write", "--runtime-dir=" + runtimeDir], 2000, 4096, function(result) {
+      if (result.exitCode !== 0 || result.timedOut || result.overflow)
+        console.warn("Sidecarchy could not store its controller marker")
+    }, JSON.stringify(doc) + "\n")
+  }
+
   function clearControllerMarker() {
     startupMarker = null
-    if (!hasControllerMarker || !markerPath) return
-    // FileView can atomically write, but exposes no unlink operation.
-    markerRemoval.run(["rm", "-f", "--", markerPath], 2000, 4096, function(result) {
-      if (result.exitCode !== 0) console.warn("Sidecarchy could not remove its controller marker")
+    if (!hasControllerMarker || !runtimeDir || !TextSafety.validateBackendPath(runtimeDir)) return
+    if (markerWriter.busy) {
+      pendingMarkerClear = true
+      return
+    }
+    var command = managedBackend || backendCommand
+    if (command !== Model.DEFAULT_BACKEND && !TextSafety.validateBackendPath(command)) return
+    markerClearer.run([command, "marker", "clear", "--runtime-dir=" + runtimeDir], 2000, 4096, function(result) {
+      if (result.exitCode !== 0 || result.timedOut || result.overflow)
+        console.warn("Sidecarchy could not remove its controller marker")
       else hasControllerMarker = false
     })
   }
@@ -780,19 +827,19 @@ Item {
 
   function notifyEnded(ended) {
     var name = ended.name || translate("receiver.generic")
-    var title = TextSafety.plainText(translate(ended.titleKey, [name]), 200)
+    var title = TextSafety.hostText(translate(ended.titleKey, [name]), 200)
     var body = TextSafety.neutralizeMarkup(translate(ended.bodyKey, [name]), 200)
-    Quickshell.execDetached(["notify-send", "--app-name=Sidecarchy", "--urgency=" +
+    Quickshell.execDetached([sysBin("notify-send"), "--app-name=Sidecarchy", "--urgency=" +
       (ended.tone === "urgent" ? "critical" : "normal"), "--", title, body])
   }
 
   function openLogs() {
-    Quickshell.execDetached(["xdg-terminal-exec", "journalctl", "--user", "-u", unitName, "-f"])
+    Quickshell.execDetached([sysBin("xdg-terminal-exec"), "journalctl", "--user", "-u", unitName, "-f"])
   }
 
   function copyCommand(cmd) {
     if (cmd === installCommand || cmd === upgradeCommand)
-      Quickshell.execDetached(["wl-copy", "--", cmd])
+      Quickshell.execDetached([sysBin("wl-copy"), "--", cmd])
   }
 
   Lib.OneShot { id: caps }
@@ -803,16 +850,18 @@ Item {
   Lib.OneShot { id: launcher }
   Lib.OneShot { id: stopper }
   Lib.OneShot { id: stopEvidence }
-  Lib.OneShot { id: markerRemoval }
-
-  FileView {
-    id: markerFile
-    path: root.markerPath
-    printErrors: false
-    blockLoading: true
-    blockWrites: true
-    atomicWrites: true
+  Lib.OneShot { id: markerReader }
+  Lib.OneShot {
+    id: markerWriter
+    onBusyChanged: {
+      if (!busy && root.pendingMarkerClear) {
+        root.pendingMarkerClear = false
+        root.clearControllerMarker()
+      }
+    }
   }
+  Lib.OneShot { id: markerClearer }
+
   FileView {
     id: englishFile
     path: Qt.resolvedUrl("i18n/en.json")
@@ -838,14 +887,19 @@ Item {
       Socket {
         id: peer
         property int generation: 0
+        property var frame: ({ text: "", bytes: 0, skipping: false })
         path: root.socketPath
-        // Quickshell 0.3.2's SplitParser splits on raw LF bytes before UTF-8
-        // decoding; splitMarker: "" decodes each read independently and
-        // corrupts multi-byte UTF-8 split across socket reads. Model.parseLine
-        // enforces the 64 KiB UTF-8 cap on every complete line from the
-        // same-UID 0600 control socket.
+        // The backend emits pure printable ASCII JSON (\uXXXX for non-ASCII),
+        // so splitMarker: "" never splits multi-byte UTF-8 while bounding each
+        // line before newline via Model.frameChunk.
         parser: SplitParser {
-          onRead: function(line) { root.socketLine(peer.generation, line) }
+          splitMarker: ""
+          onRead: function(chunk) {
+            Model.frameChunk(peer.frame, chunk, function(line) {
+              root.socketLine(peer.generation, line)
+              return root.isGeneration(peer.generation)
+            })
+          }
         }
         onError: {
           // Before the first connect, connected may never change. After
@@ -905,9 +959,7 @@ Item {
 
   IpcHandler {
     target: "dev.shuv.sidecarchy"
-    function toggle(): string {
-      return root.sessionExists() ? root.requestDisconnect() : root.requestConnect()
-    }
+    function toggle(): string { return root.toggleSession() }
     function connect(): string { return root.requestConnect() }
     function disconnect(): string { return root.requestDisconnect() }
     function status(): string { return Model.buildStatusJson(root.snapshot()) }

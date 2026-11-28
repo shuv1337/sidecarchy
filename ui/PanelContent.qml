@@ -96,7 +96,9 @@ Ui.PanelKeyCatcher {
     return TextSafety.formatArgs(tn("receiver.scan_age", scanAgeSeconds), [Commons.I18n.formatNumber(scanAgeSeconds)])
   }
 
-  readonly property string heroSubtitle: {
+  readonly property string heroSubtitle: TextSafety.hostText(rawHeroSubtitle, 200)
+
+  readonly property string rawHeroSubtitle: {
     var rxName = session && session.receiver && session.receiver.name
       ? TextSafety.plainText(session.receiver.name, 120)
       : (selection && selection.name ? TextSafety.plainText(selection.name, 120) : t("receiver.generic"))

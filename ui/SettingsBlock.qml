@@ -80,7 +80,9 @@ ColumnLayout {
   readonly property var fpsOptions: [
     { value: "15", label: Commons.I18n.formatNumber(15) },
     { value: "24", label: Commons.I18n.formatNumber(24) },
-    { value: "30", label: Commons.I18n.formatNumber(30) }
+    { value: "30", label: Commons.I18n.formatNumber(30) },
+    { value: "45", label: Commons.I18n.formatNumber(45) },
+    { value: "60", label: Commons.I18n.formatNumber(60) }
   ]
 
   readonly property var bitrateOptions: [

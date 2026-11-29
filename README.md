@@ -11,8 +11,10 @@ encodes H.264, and forwards touch input through a Wayland virtual pointer.
 Physical iPad testing was done on Arch Linux with Hyprland 0.56.2, FFmpeg 9,
 and an NVIDIA RTX 5080. See the [validation record](docs/VALIDATION.md) for
 Hyprland 0.57.2 and ARM64 test status. The default frame
-rate is conservatively capped at 30 fps until the capture and conversion bench
-shows at least 55 fps with compositor headroom.
+rate stays at a conservative 30 fps until the capture and conversion bench
+shows at least 55 fps with compositor headroom. 45 and 60 fps are opt-in in the
+plugin settings for machines with encoder headroom; they smooth the embedded
+cursor noticeably.
 
 ## Prerequisites
 

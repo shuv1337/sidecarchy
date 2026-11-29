@@ -206,6 +206,8 @@ test('launch is fixed systemd argv; Wi-Fi/USB identity, flags, auto options and 
   }), [...systemd, '/opt/backend', `--control-socket=${sockPath}`, '--transport=usb',
     '--usb-udid=00001234-A1B2C3', '--expect-id=ipad-1', '--position=above', '--scale=2',
     '--encoder=x264', '--fps=24', '--bitrate=8000000', '--hidden-cursor'])
+  assert.ok(launch(wifi(), { receiverSettings: { fps: '60' } }).includes('--fps=60'))
+  assert.equal(launch(wifi(), { receiverSettings: { fps: 120 } }), null)
   assert.ok(!launch(usb('valid-UDID', null)).some((arg) => arg.startsWith('--expect-id=')))
   assert.ok(!launch(wifi('addr:192.0.2.4:9000')).some((arg) => arg.startsWith('--expect-id=')))
   for (const more of [{ backend: 'other' }, { backend: '/tmp/%n' }, { sockPath: '/tmp/$HI' },

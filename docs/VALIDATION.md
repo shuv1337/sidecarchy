@@ -4,8 +4,8 @@ Original hardware target: Arch Linux, Hyprland 0.56.2, FFmpeg 9.
 
 ## Hyprland 0.57.2 follow-up
 
-- On an Apple M3 Pro laptop (Arch Linux ARM, FFmpeg 9.1), the sender built natively and
-  captured a 2732×2048 PNG using `ext-image-copy-capture-v1`. The temporary
+- On an ARM64 laptop (Arch Linux ARM, FFmpeg 9.1), an earlier revision built
+  natively and captured a 2732×2048 PNG using `ext-image-copy-capture-v1`. The temporary
   output was removed with no change to existing monitor geometry or workspace
   mappings.
 - An intermediate compatibility build passed 203 automated tests and the
@@ -19,7 +19,8 @@ Original hardware target: Arch Linux, Hyprland 0.56.2, FFmpeg 9.
 
 ## Automated
 
-Run before packaging:
+Run before packaging. `TMPDIR=/tmp` keeps the Unix socket paths used by
+`tests/controlled.rs` within the platform limit.
 
 ```sh
 cargo fmt --check
@@ -143,9 +144,8 @@ cargo build --release --locked
   therefore not identical. The isolated output/parked ledgers are empty and
   the USB-to-install-ID association was recorded. Association recording alone
   does not establish automatic transport deduplication acceptance.
-- Evidence is in the same temporary directory: `workspace-{red,green,live}.log`,
-  `workspace-validation.log`, `*-workspace-fix-{before,after}.json`, and
-  `usb-sender.log`.
+- Local regression and validation logs, workspace snapshots, and the USB sender
+  log were not published.
 
 These checks require the iPad/OpenDisplay receiver or prolonged visual
 observation and must not be inferred from unit tests:
@@ -170,7 +170,7 @@ Verified on `batch/sidecarchy-1` (`dev.shuv.sidecarchy`, Slice 1 controller + Sl
 - **Unit and static safety checks** (`node --test tests/plugin/*.test.cjs`): 23/23 passed on `batch/sidecarchy-1` (16 `model.test.cjs` + 7 `static.test.cjs`, updated to 24/24 including 8 static checks on `batch/sidecarchy-2`, covering chunked UTF-8 line framing, unit exit-evidence classification, markup neutralization, single-pass placeholder formatting, option/systemd injection rejection, prototype-key safety, view derivation matrix, `Text.PlainText` enforcement, zero `IpcHandler`/`ShellIpc` in UI, zero `?.`/`??`, zero hardcoded hex colors, zero symlinks, and manifest/catalog schema).
 - **Offscreen Quickshell UI behavioral suite** (`tests/plugin/run_ui.sh` driving `tests/plugin/tst_ui.qml` against real `/usr/share/omarchy/shell/{Commons,Ui}`): 4/4 test groups passed with zero QML runtime errors (`ProgressLine` stops animating when `opened: false`, `SettingsBlock` Position `Dropdown` re-syncs across receiver switches after imperative writes and closes on panel close, `PanelContent` clears cursor when a focused stop vanishes while preserving stop identity across insertions and excluding disabled header / ambiguous rows, and `PanelContent` scrolls `Flickable` to keep the keyboard cursor in view). Note: standalone `/usr/lib/qt6/bin/qmltestrunner` cannot load Omarchy's `qs.Commons` because `quickshell-coreplugin` is statically linked into `/usr/bin/quickshell`, so `run_ui.sh` runs `tst_ui.qml` inside offscreen `quickshell`.
 - **Seam-3 headless Quickshell controller suite** (`tests/plugin/run.sh`): 24/24 passed under `QT_QPA_PLATFORM=offscreen` (all spawned processes reaped), including socket reconnect-by-recreate wedge regression, silent-hello unresponsive escalation, `connecting` state-reply watchdog without false unresponsive, queued `checkUnit` across overlapping transitions, skipped-stop-recovery two-session non-poisoning, fallback stop exit-evidence verification, teardown `bye{error}` marker retention + manual recovery, split multi-byte UTF-8 across socket reads alongside oversized >64 KiB line rejection, crash auto-recover + single notification, markup-neutralized `notify-send` body, hot-reload lease preservation, deterministic scan coalescing, and single-target IPC verification.
-- **Clean-archive Rust suite** (run locally because GitHub Actions billing limits prevented hosted runners from starting): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, 193/193 unit tests, and 11/11 `tests/controlled.rs` integration tests (with `TMPDIR=/tmp`) all passed; zero Rust files modified in this PR.
+- **Clean-archive Rust suite** (run locally because GitHub Actions billing limits prevented hosted runners from starting): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, 193/193 unit tests, and 11/11 `tests/controlled.rs` integration tests (with `TMPDIR=/tmp`) all passed; `batch/sidecarchy-1` did not modify Rust files.
 - **Qt 6 `qmllint`**: exited 0 across `Service.qml`, `BarWidget.qml`, `lib/OneShot.qml`, `ui/*.qml`, `tests/plugin/harness/shell.qml`, and `tests/plugin/tst_ui.qml` (zero syntax, shadowing, attached-property, or block-scope warnings).
 - **Manifest and layout validation** (`omarchy plugin validate`): exited 0 on both the working tree and a clean `git archive` export of `HEAD`.
 - **Bar widget slot visual render** (`omarchy agent look plugin`): renders the bar widget slot only (not the open popup panel); rendered cleanly at `32x30` in the Omarchy bar strip with zero QML warnings or errors, visually inspected (`󰍹` dim idle glyph centered in the right-aligned bar slot).
@@ -181,7 +181,7 @@ Verified on `batch/sidecarchy-2` (x86_64 Arch Linux workstation with NVIDIA grap
 
 - **Clean-archive Rust suite** (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` with `TMPDIR=/tmp`): 198 unit tests passed (7 live compositor/capture tests ignored) + 13 `tests/controlled.rs` tests passed (including ASCII-escaped control/CLI JSON and `opendisplay-hypr marker {read,write,clear}` symlink/oversize/round-trip checks; `BandedScaler` trailing padding, 1-band vs 4-band byte-identical NV12, and vertical downscale/upscale checks; and `Hyprctl` fake-socket `cursor_pos`/`move_cursor`/`layer_counts` checks).
 - **Plugin static, model, UI, Seam-3, `qmllint`, and marketplace packaging checks**: 24/24 Node model/static checks, 4/4 offscreen `run_ui.sh` behavioral checks, 25/25 Seam-3 headless Quickshell IPC tests, Qt 6 `qmllint` exit 0, `omarchy plugin validate` on both working tree and clean `git archive` export, and `omarchy agent look plugin` passed after replacing `StdioCollector` in `lib/OneShot.qml`, removing runtime `FileView` and `rm -f` in `Service.qml` in favor of `opendisplay-hypr marker`, restoring pre-newline bounded `SplitParser { splitMarker: "" }` + `Model.frameChunk`, adding `TextSafety.hostText` on host-owned sinks, adding bar right-click toggle and `manifest.json` license, pinning `PKGBUILD` `#tag=v0.1.0`, removing `.scratch/`, and generating root `preview.png`.
-- **Release checklist note**: push annotated tag `v0.1.0` on the merged `master` commit before publishing to the marketplace so `packaging/arch/PKGBUILD` (`#tag=v0.1.0`), `README.md`, and `Service.qml` resolve against an immutable release tag.
+- **Historical v0.1.0 release checklist:** push annotated tag `v0.1.0` on the merged `master` commit so that version's `PKGBUILD`, README, and `Service.qml` resolve against an immutable release tag.
 
 ### Pending live acceptance
 
@@ -191,3 +191,19 @@ laptop with Hyprland 0.57.2 and a physical iPad:
 - Live Hyprland 0.57.2 `omarchy-shell` panel interaction (mouse + full keyboard navigation, `Dropdown`, `ButtonGroup`, `ToggleSwitch`, RTL mirroring, `prefers-reduced-motion`).
 - Live physical iPad Wi-Fi and USB sessions via the panel (discovery, explicit selection, Connect, streaming telemetry, iPad lock/wake workspace restoration, retrying, Disconnect readback confirmation, crash recovery, and shell restart within/beyond the 30 s lease).
 - Fresh `makepkg -Csi` from `https://github.com/shuv1337/sidecarchy` followed by `omarchy plugin add` / `enable` / `bar put` / `remove`.
+
+## v0.1.1 release prep
+
+- Clean-archive checks for PR #4: formatting, strict locked Clippy,
+  198 Rust library tests (7 live tests ignored), 13 controlled integration tests,
+  and a locked release build with zero Rust warnings.
+- Node model/static checks passed 25/25, offscreen UI groups 4/4, and headless
+  controller tests 25/25 with no leftover processes. Qt 6 `qmllint` exited
+  successfully for all 13 QML files. Omarchy manifest validation and
+  `makepkg --printsrcinfo` passed.
+- The 2× preview reproduced byte-for-byte from the clean archive despite an
+  inherited screen scale and non-English language setting. The 380-wide
+  streaming panel and long-name notice were visually checked. The bar widget
+  was rendered in an isolated Wayland compositor.
+- Push annotated `v0.1.1` on the merge commit to make the pinned source and
+  install commands available.

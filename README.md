@@ -3,7 +3,7 @@
 Sidecarchy is an Omarchy plugin (`dev.shuv.sidecarchy`) and native Hyprland
 sender (`opendisplay-hypr`) for using an iPad as an extended display.
 
-![Sidecarchy panel streaming to an iPad Pro over Wi-Fi](preview.png)
+<img src="preview.png" alt="Sidecarchy panel streaming to an iPad Pro over Wi-Fi" width="380">
 
 `opendisplay-hypr` turns an iPad running the unmodified OpenDisplay iOS app
 into an extended Hyprland display. It talks OpenDisplay protocol v3 directly,
@@ -11,8 +11,8 @@ creates a Hyprland headless output, captures it over Wayland without a portal,
 encodes H.264, and forwards touch input through a Wayland virtual pointer.
 
 Physical iPad streaming passed over Wi-Fi and USB on Arch Linux with
-Hyprland 0.56.2, FFmpeg 9, and an NVIDIA RTX 5080. Native build and capture
-were also verified on ARM64 with Hyprland 0.57.2. See the
+Hyprland 0.56.2, FFmpeg 9, and an NVIDIA RTX 5080. An earlier revision
+also built and captured on ARM64 with Hyprland 0.57.2. See the
 [validation record](docs/VALIDATION.md) for test coverage. The default frame
 rate stays at a conservative 30 fps until the capture and conversion bench
 shows at least 55 fps with compositor headroom. 45 and 60 fps are opt-in in the
@@ -48,10 +48,11 @@ idevicepair pair
   video frames or touch/control events on the network. Use Wi-Fi only on trusted
   private LANs, and prefer **USB-C (`--transport usb` / `usbmuxd`)** on shared
   or untrusted networks.
-- **No root helpers & owner-only local IPC:** Neither the bar plugin nor
-  `opendisplay-hypr` elevates privileges. Control and marker
-  files reside in `$XDG_RUNTIME_DIR/sidecarchy` (`0700` dir, `0600` files,
-  `O_NOFOLLOW` / `flock` / peer-PID verified).
+- **No privilege elevation; owner-only local IPC:** The plugin and backend run
+  as the session user. The `0700` directory at `$XDG_RUNTIME_DIR/sidecarchy`
+  and `0600` control socket restrict socket access to the owner. The controller
+  also checks that the PID reported in the backend's `hello` matches the
+  systemd user unit's `MainPID`.
 
 ## Use
 
@@ -105,6 +106,9 @@ TMPDIR=/tmp cargo test
 cd packaging/arch && makepkg -Csi
 ```
 
+`TMPDIR=/tmp` keeps the Unix socket paths in `tests/controlled.rs` short
+enough for the platform limit.
+
 The `opendisplay-hypr` package fetches the corresponding Sidecarchy release
 tag and needs access to the repository. It replaces `opendisplay-hypr-git`.
 
@@ -121,6 +125,9 @@ pending in the [validation record](docs/VALIDATION.md#pending-live-acceptance).
 ```sh
 git clone --branch v0.1.1 --depth 1 https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi
 ```
+
+   If `opendisplay-hypr-git` is installed, type `y` at pacman's prompt to
+   remove it; pressing Enter accepts the default (`N`) and aborts installation.
 
 2. Add, enable, and place the Omarchy plugin on the bar:
 
@@ -147,6 +154,8 @@ and virtual output cleanly. To remove the backend package as well:
 ```sh
 sudo pacman -Rns opendisplay-hypr
 ```
+
+On older installs, use `sudo pacman -Rns opendisplay-hypr-git` instead.
 
 ### Development backend override
 
@@ -184,7 +193,8 @@ o.bind("SUPER + ALT + D", "Sidecarchy", "omarchy-shell shell toggle dev.shuv.sid
 See the [backend control protocol](docs/CONTROL-PROTOCOL.md) for wire details.
 
 Regenerate the screenshot with `tests/plugin/render_preview.sh` on a machine
-with Quickshell, Omarchy, and JetBrainsMono Nerd Font installed. The fixture
-uses Omarchy's bundled Tokyo Night palette.
+with Quickshell, Omarchy, and ImageMagick. Install JetBrainsMono Nerd Font
+system-wide because the renderer uses a temporary `HOME`. The fixture uses
+Omarchy's bundled Tokyo Night palette.
 
 Licensed under GPL-3.0-only.

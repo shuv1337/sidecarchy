@@ -11,7 +11,6 @@ optdepends=('nvidia-utils: NVENC hardware encoding'
             'avahi: mDNS discovery fallback'
             'wayland-utils: Wayland protocol diagnostics')
 makedepends=('cargo' 'git' 'clang' 'pkgconf')
-provides=('opendisplay-hypr-git')
 conflicts=('opendisplay-hypr-git')
 replaces=('opendisplay-hypr-git')
 source=("opendisplay-hypr::git+${url}.git#tag=v${pkgver}")

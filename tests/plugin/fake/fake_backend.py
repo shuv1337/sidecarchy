@@ -251,7 +251,7 @@ def serve_peer(peer, settings):
                          + encode(dict(type="stats", fps=29)))
         if settings.get("split_utf8") and (STAGING / "send-split-utf8").exists():
             (STAGING / "send-split-utf8").unlink()
-            updated = session | {"receiver": session["receiver"] | {"name": "Café — Kyle’s iPad"}}
+            updated = session | {"receiver": session["receiver"] | {"name": "Café — Studio’s iPad"}}
             raw = (json.dumps(updated, ensure_ascii=True) + "\n").encode("ascii")
             cut1 = raw.index(b"\\u00e9") + 3
             cut2 = raw.index(b"\\u2019") + 4

@@ -4,7 +4,7 @@ Original hardware target: Arch Linux, Hyprland 0.56.2, FFmpeg 9.
 
 ## Hyprland 0.57.2 follow-up
 
-- On `shuvmbp` (Arch Linux ARM, FFmpeg 9.1), the sender built natively and
+- On an Apple M3 Pro laptop (Arch Linux ARM, FFmpeg 9.1), the sender built natively and
   captured a 2732×2048 PNG using `ext-image-copy-capture-v1`. The temporary
   output was removed with no change to existing monitor geometry or workspace
   mappings.
@@ -12,9 +12,9 @@ Original hardware target: Arch Linux, Hyprland 0.56.2, FFmpeg 9.
   live numbered-workspace move check. The final follow-up handles renamed
   numbered workspaces and distinguishes the built-in DRM panel from headless
   outputs using Hyprland's backend metadata. It passed 204 automated tests
-  locally; SSH dropped before that revision could be verified on `shuvmbp`.
-- No real iPad session was run on 0.57.2. Next: build on `shuvmbp`, rerun the
-  live checks, then verify Wi-Fi video, rotation, touch, lock/wake with a
+  locally; SSH dropped before that revision could be verified on the ARM64 laptop.
+- No real iPad session was recorded in this 0.57.2 follow-up. Next: build on
+  the ARM64 laptop, rerun the live checks, then verify Wi-Fi video, rotation, touch, lock/wake with a
   window on the iPad workspace, and clean disconnect.
 
 ## Automated
@@ -24,7 +24,7 @@ Run before packaging:
 ```sh
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-targets
+TMPDIR=/tmp cargo test --all-targets
 cargo build --release --locked
 ```
 
@@ -69,7 +69,7 @@ cargo build --release --locked
 ### Physical iPad continuation — 2026-09-08, 02:26 PDT
 
 - Wi-Fi mDNS discovered the physical iPad on port 9000 with protocol v3.
-  A direct Wi-Fi connection created `OD-f77a0ed0` at 2732×2048, scale 2,
+  A direct Wi-Fi connection created a managed output at 2732×2048, scale 2,
   to the right of the existing monitors, and selected NVENC at 18 Mbps.
 - The first real capture session exposed a panic in `od-encoder`: the Tokio
   timeout was constructed on a plain thread before entering `Runtime::block_on`.
@@ -102,8 +102,8 @@ cargo build --release --locked
 - USB was initially blocked before app-port testing: `lsusb` showed no Apple device,
   usbmuxd was inactive, and `/var/run/usbmuxd` was absent despite the reported
   cable connection. No pairing, installation, or service changes were made.
-- Local evidence: `/tmp/opencode/hypr-ipad-ses_f7fac2105ffe/` (discovery,
-  sender logs, red regression, validation output, monitor/workspace snapshots).
+- Local evidence included discovery and sender logs, failing
+  regression output, validation output, and monitor/workspace snapshots.
 
 ### Workspace dispatch fix and USB — 2026-09-08, 02:40 PDT
 
@@ -169,7 +169,7 @@ Verified on `batch/sidecarchy-1` (`dev.shuv.sidecarchy`, Slice 1 controller + Sl
 
 - **Unit and static safety checks** (`node --test tests/plugin/*.test.cjs`): 23/23 passed on `batch/sidecarchy-1` (16 `model.test.cjs` + 7 `static.test.cjs`, updated to 24/24 including 8 static checks on `batch/sidecarchy-2`, covering chunked UTF-8 line framing, unit exit-evidence classification, markup neutralization, single-pass placeholder formatting, option/systemd injection rejection, prototype-key safety, view derivation matrix, `Text.PlainText` enforcement, zero `IpcHandler`/`ShellIpc` in UI, zero `?.`/`??`, zero hardcoded hex colors, zero symlinks, and manifest/catalog schema).
 - **Offscreen Quickshell UI behavioral suite** (`tests/plugin/run_ui.sh` driving `tests/plugin/tst_ui.qml` against real `/usr/share/omarchy/shell/{Commons,Ui}`): 4/4 test groups passed with zero QML runtime errors (`ProgressLine` stops animating when `opened: false`, `SettingsBlock` Position `Dropdown` re-syncs across receiver switches after imperative writes and closes on panel close, `PanelContent` clears cursor when a focused stop vanishes while preserving stop identity across insertions and excluding disabled header / ambiguous rows, and `PanelContent` scrolls `Flickable` to keep the keyboard cursor in view). Note: standalone `/usr/lib/qt6/bin/qmltestrunner` cannot load Omarchy's `qs.Commons` because `quickshell-coreplugin` is statically linked into `/usr/bin/quickshell`, so `run_ui.sh` runs `tst_ui.qml` inside offscreen `quickshell`.
-- **Seam-3 headless Quickshell controller suite** (`tests/plugin/run.sh`): 24/24 passed under `QT_QPA_PLATFORM=offscreen` (all spawned processes reaped), including socket reconnect-by-recreate wedge regression, silent-hello unresponsive escalation, `connecting` state-reply watchdog without false unresponsive, queued `checkUnit` across overlapping transitions, skipped-stop-recovery two-session non-poisoning, fallback stop exit-evidence verification, teardown `bye{error}` marker retention + manual recovery, split multi-byte UTF-8 across socket reads (`Café — Kyle’s iPad`) alongside oversized >64 KiB line rejection, crash auto-recover + single notification, markup-neutralized `notify-send` body, hot-reload lease preservation, deterministic scan coalescing, and single-target IPC verification.
+- **Seam-3 headless Quickshell controller suite** (`tests/plugin/run.sh`): 24/24 passed under `QT_QPA_PLATFORM=offscreen` (all spawned processes reaped), including socket reconnect-by-recreate wedge regression, silent-hello unresponsive escalation, `connecting` state-reply watchdog without false unresponsive, queued `checkUnit` across overlapping transitions, skipped-stop-recovery two-session non-poisoning, fallback stop exit-evidence verification, teardown `bye{error}` marker retention + manual recovery, split multi-byte UTF-8 across socket reads alongside oversized >64 KiB line rejection, crash auto-recover + single notification, markup-neutralized `notify-send` body, hot-reload lease preservation, deterministic scan coalescing, and single-target IPC verification.
 - **Clean-archive Rust suite** (run locally because GitHub Actions billing limits prevented hosted runners from starting): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, 193/193 unit tests, and 11/11 `tests/controlled.rs` integration tests (with `TMPDIR=/tmp`) all passed; zero Rust files modified in this PR.
 - **Qt 6 `qmllint`**: exited 0 across `Service.qml`, `BarWidget.qml`, `lib/OneShot.qml`, `ui/*.qml`, `tests/plugin/harness/shell.qml`, and `tests/plugin/tst_ui.qml` (zero syntax, shadowing, attached-property, or block-scope warnings).
 - **Manifest and layout validation** (`omarchy plugin validate`): exited 0 on both the working tree and a clean `git archive` export of `HEAD`.
@@ -177,15 +177,16 @@ Verified on `batch/sidecarchy-1` (`dev.shuv.sidecarchy`, Slice 1 controller + Sl
 
 ## Pre-publish hardening and upgrades (`batch/sidecarchy-2`, 2026-11-28)
 
-Verified on `batch/sidecarchy-2` (`shuvdev`, x86_64):
+Verified on `batch/sidecarchy-2` (x86_64 Arch Linux workstation with NVIDIA graphics):
 
 - **Clean-archive Rust suite** (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` with `TMPDIR=/tmp`): 198 unit tests passed (7 live compositor/capture tests ignored) + 13 `tests/controlled.rs` tests passed (including ASCII-escaped control/CLI JSON and `opendisplay-hypr marker {read,write,clear}` symlink/oversize/round-trip checks; `BandedScaler` trailing padding, 1-band vs 4-band byte-identical NV12, and vertical downscale/upscale checks; and `Hyprctl` fake-socket `cursor_pos`/`move_cursor`/`layer_counts` checks).
 - **Plugin static, model, UI, Seam-3, `qmllint`, and marketplace packaging checks**: 24/24 Node model/static checks, 4/4 offscreen `run_ui.sh` behavioral checks, 25/25 Seam-3 headless Quickshell IPC tests, Qt 6 `qmllint` exit 0, `omarchy plugin validate` on both working tree and clean `git archive` export, and `omarchy agent look plugin` passed after replacing `StdioCollector` in `lib/OneShot.qml`, removing runtime `FileView` and `rm -f` in `Service.qml` in favor of `opendisplay-hypr marker`, restoring pre-newline bounded `SplitParser { splitMarker: "" }` + `Model.frameChunk`, adding `TextSafety.hostText` on host-owned sinks, adding bar right-click toggle and `manifest.json` license, pinning `PKGBUILD` `#tag=v0.1.0`, removing `.scratch/`, and generating root `preview.png`.
 - **Release checklist note**: push annotated tag `v0.1.0` on the merged `master` commit before publishing to the marketplace so `packaging/arch/PKGBUILD` (`#tag=v0.1.0`), `README.md`, and `Service.qml` resolve against an immutable release tag.
 
-### Pending live acceptance (`shuvmbp`, Hyprland 0.57.2 + physical iPad)
+### Pending live acceptance
 
-The following live hardware and compositor matrix rows are **not** inferred from automated checks and remain pending Kyle's live run on `shuvmbp`:
+The following live hardware and compositor checks remain pending on the ARM64
+laptop with Hyprland 0.57.2 and a physical iPad:
 
 - Live Hyprland 0.57.2 `omarchy-shell` panel interaction (mouse + full keyboard navigation, `Dropdown`, `ButtonGroup`, `ToggleSwitch`, RTL mirroring, `prefers-reduced-motion`).
 - Live physical iPad Wi-Fi and USB sessions via the panel (discovery, explicit selection, Connect, streaming telemetry, iPad lock/wake workspace restoration, retrying, Disconnect readback confirmation, crash recovery, and shell restart within/beyond the 30 s lease).

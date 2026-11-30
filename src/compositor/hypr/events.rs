@@ -192,10 +192,10 @@ mod tests {
             ))
         );
         assert_eq!(
-            parse_event_line("activewindow>>com.mitchellh.ghostty,shuvdev"),
+            parse_event_line("activewindow>>com.mitchellh.ghostty,Terminal"),
             Some(CompositorEvent::Other(
                 "activewindow".into(),
-                "com.mitchellh.ghostty,shuvdev".into()
+                "com.mitchellh.ghostty,Terminal".into()
             ))
         );
     }

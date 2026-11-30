@@ -781,8 +781,7 @@ mod tests {
                     assert_eq!(used, backend);
                     assert_eq!((frame.width, frame.height), (1280, 800));
                     assert_eq!(frame.data.len(), (frame.stride * frame.height) as usize);
-                    let path =
-                        std::path::PathBuf::from(format!("/tmp/opencode/od-{}.png", used.as_str()));
+                    let path = std::env::temp_dir().join(format!("od-{}.png", used.as_str()));
                     write_png(&frame, &path).expect("write the PNG");
                     eprintln!(
                         "{}: {}x{} stride {} {:?} -> {}",

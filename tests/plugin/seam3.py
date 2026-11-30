@@ -460,14 +460,14 @@ class ControllerTests(unittest.TestCase):
         rig.wait_status("attached", "streaming")
         rig.write("send-split-utf8", "")
         await_value(lambda: rig.events("split-utf8-sent"), "split UTF-8 chunks sent")
-        expected = "Café — Kyle’s iPad"
+        expected = "Café — Studio’s iPad"
         doc = await_value(lambda: (s if (s := rig.status()).get("receiver", {}).get("name") == expected else None),
                           "exact UTF-8 receiver name after split reads")
         self.assertEqual(doc["receiver"]["name"], expected)
         self.assertNotIn("\ufffd", doc["receiver"]["name"])
 
     def test_split_listing_json_preserves_non_ascii_receiver_name(self):
-        expected = "Café — Kyle’s iPad"
+        expected = "Café — Studio’s iPad"
         row = receiver() | {"name": expected}
         rig = self.rig(receivers=[row], split_list_ascii=True).start_shell()
         rig.wait_status("idle")

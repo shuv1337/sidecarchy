@@ -1,0 +1,1 @@
+var preferredWidth = 380

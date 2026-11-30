@@ -414,10 +414,13 @@ mod tests {
         let mut usb = Dictionary::new();
         usb.insert("ConnectionType".into(), Value::String("USB".into()));
         usb.insert("DeviceID".into(), Value::Integer(3i64.into()));
-        usb.insert("SerialNumber".into(), Value::String("00008020-001".into()));
+        usb.insert(
+            "SerialNumber".into(),
+            Value::String("test-usb-serial".into()),
+        );
         let dev = parse_device_properties(&usb).unwrap();
         assert_eq!(dev.device_id, 3);
-        assert_eq!(dev.udid, "00008020-001");
+        assert_eq!(dev.udid, "test-usb-serial");
 
         let mut net = usb.clone();
         net.insert("ConnectionType".into(), Value::String("Network".into()));

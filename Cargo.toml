@@ -1,10 +1,10 @@
 [package]
 name = "opendisplay-hypr"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "Native OpenDisplay sender for Hyprland"
-repository = "https://github.com/shuv/opendisplay-hypr"
+description = "Sidecarchy backend: native OpenDisplay sender for Hyprland"
+repository = "https://github.com/shuv1337/sidecarchy"
 
 [dependencies]
 anyhow = "1.0"
@@ -13,7 +13,6 @@ bytes = "1.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 dirs = "6.0"
 ffmpeg-next = "9.0"
-futures-util = "0.3"
 libc = "0.2"
 mdns-sd = "0.17"
 nix = { version = "0.30", features = ["fs", "signal", "socket"] }
@@ -24,7 +23,6 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.47", features = ["full"] }
-tokio-util = { version = "0.7", features = ["codec"] }
 toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

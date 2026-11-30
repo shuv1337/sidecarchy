@@ -18,6 +18,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all-targets
+        env:
+          TMPDIR: /tmp
 
   plugin:
     runs-on: ubuntu-24.04

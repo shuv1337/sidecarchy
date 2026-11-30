@@ -1086,7 +1086,7 @@ mod tests {
 
     #[test]
     fn to_ascii_json_string_escapes_utf8_including_surrogates_and_round_trips() {
-        let original = "Café — Kyle’s iPad 界 😀";
+        let original = "Café — Studio’s iPad 界 😀";
         let encoded = to_ascii_json_string(&json!({ "name": original, "ascii": "plain" }));
         assert!(encoded.is_ascii(), "expected pure ASCII: {encoded}");
         let parsed: Value = serde_json::from_str(&encoded).unwrap();

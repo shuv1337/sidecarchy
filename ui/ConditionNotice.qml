@@ -105,7 +105,7 @@ Ui.BorderSurface {
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
         font.bold: true
-        wrapMode: Text.WordWrap
+        wrapMode: Text.Wrap
       }
 
       PlainLabel {
@@ -115,7 +115,7 @@ Ui.BorderSurface {
         color: Qt.darker(root.foreground, 1.4)
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
-        wrapMode: Text.WordWrap
+        wrapMode: Text.Wrap
       }
 
       PlainLabel {
@@ -125,7 +125,7 @@ Ui.BorderSurface {
         color: root.urgent ? Commons.Color.urgent : Qt.darker(root.foreground, 1.4)
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
-        wrapMode: Text.WordWrap
+        wrapMode: Text.Wrap
       }
 
       PlainLabel {
@@ -135,7 +135,7 @@ Ui.BorderSurface {
         color: root.urgent ? Commons.Color.urgent : Qt.darker(root.foreground, 1.5)
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
-        wrapMode: Text.WrapAnywhere
+        wrapMode: Text.Wrap
       }
 
       Ui.BorderSurface {
@@ -158,7 +158,7 @@ Ui.BorderSurface {
           color: root.foreground
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
-          wrapMode: Text.WrapAnywhere
+          wrapMode: Text.Wrap
         }
       }
 

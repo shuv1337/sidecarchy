@@ -109,6 +109,22 @@ test('every Text block in BarWidget.qml and ui/*.qml explicitly sets textFormat:
   }
 })
 
+test('multiline labels with receiver or backend text use word wrap with long-token fallback', () => {
+  const bindings = {
+    'ui/ConditionNotice.qml': ['root.titleText', 'root.bodyText', 'root.versionLine', 'root.detailLine', 'root.commandText'],
+    'ui/PanelContent.qml': ['receiver.not_found_detail'],
+    'ui/SessionBlock.qml': ['root.receiverText', 'root.outputText', 'root.encoderText']
+  }
+  for (const [file, markers] of Object.entries(bindings)) {
+    const blocks = extractBlocks(fs.readFileSync(path.join(ROOT, file), 'utf8'), /\bPlainLabel\s*\{/g)
+    for (const marker of markers) {
+      const label = blocks.find(block => block.split(/\btext\s*:/)[1]?.includes(marker))
+      assert.ok(label, `${file} is missing the label for ${marker}`)
+      assert.match(label, /\bwrapMode\s*:\s*Text\.Wrap\b/, `${file} must wrap ${marker}`)
+    }
+  }
+})
+
 test('BarWidget.qml and ui/*.qml declare zero IpcHandler or ShellIpc elements and never double-handle Enter', () => {
   for (const file of uiQmlFiles()) {
     const code = stripCommentsAndStrings(fs.readFileSync(file, 'utf8'))

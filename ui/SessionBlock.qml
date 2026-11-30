@@ -67,7 +67,7 @@ ColumnLayout {
     if (rx.address) parts.push(TextSafety.plainText(rx.address, 120))
     if (view && view.verified) parts.push(t("session.verified"))
     else parts.push((view && view.identityGlyph ? view.identityGlyph + " " : "") + t("session.unverified"))
-    return parts.join(" · ")
+    return parts.join(" ·\u00a0")
   }
 
   readonly property string outputText: {
@@ -83,7 +83,7 @@ ColumnLayout {
       Commons.I18n.formatNumber(out.position.x),
       Commons.I18n.formatNumber(out.position.y)
     ])
-    return TextSafety.plainText(out.name, 120) + " · " + geom + " · " + pos
+    return [TextSafety.plainText(out.name, 120), geom, pos].join(" ·\u00a0")
   }
 
   readonly property string encoderText: {
@@ -94,15 +94,17 @@ ColumnLayout {
     if (enc && enc.backend) parts.push(TextSafety.plainText(enc.backend, 64))
     if (enc && enc.fps_target != null)
       parts.push(TextSafety.formatArgs(t("session.fps_target"), [Commons.I18n.formatNumber(enc.fps_target)]))
-    if (view && view.fps != null && view.fpsWordKey) {
-      const decimals = view.fpsWordKey === "session.fps_delivered" ? 1 : 0
-      parts.push(TextSafety.formatArgs(t(view.fpsWordKey), [Commons.I18n.formatNumber(view.fps, decimals)]))
-    }
     if (enc && enc.bitrate != null) {
       const mbps = enc.bitrate / 1000000
       parts.push(TextSafety.formatArgs(t("session.bitrate"), [Commons.I18n.formatNumber(mbps, mbps % 1 === 0 ? 0 : 1)]))
     }
-    return parts.length > 0 ? parts.join(" · ") : t("session.unknown")
+    const summary = parts.join(" ·\u00a0")
+    if (view && view.fps != null && view.fpsWordKey) {
+      const decimals = view.fpsWordKey === "session.fps_delivered" ? 1 : 0
+      const measured = TextSafety.formatArgs(t(view.fpsWordKey), [Commons.I18n.formatNumber(view.fps, decimals)])
+      return summary ? summary + "\n" + measured : measured
+    }
+    return summary || t("session.unknown")
   }
 
   readonly property string sinceText: startedMs > 0 ? formatDuration(elapsedSeconds) : t("session.unknown")
@@ -182,7 +184,7 @@ ColumnLayout {
       color: root.foreground
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
-      wrapMode: Text.WrapAnywhere
+      wrapMode: Text.Wrap
     }
 
     PlainLabel {
@@ -198,7 +200,7 @@ ColumnLayout {
       color: root.foreground
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
-      wrapMode: Text.WordWrap
+      wrapMode: Text.Wrap
     }
 
     PlainLabel {
@@ -214,7 +216,7 @@ ColumnLayout {
       color: root.foreground
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
-      wrapMode: Text.WordWrap
+      wrapMode: Text.Wrap
     }
 
     PlainLabel {

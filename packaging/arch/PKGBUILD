@@ -1,5 +1,5 @@
-pkgname=opendisplay-hypr-git
-pkgver=0.1.0.r0.g0000000
+pkgname=opendisplay-hypr
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='Sidecarchy backend: native OpenDisplay sender for Hyprland'
 arch=('x86_64' 'aarch64')
@@ -11,15 +11,10 @@ optdepends=('nvidia-utils: NVENC hardware encoding'
             'avahi: mDNS discovery fallback'
             'wayland-utils: Wayland protocol diagnostics')
 makedepends=('cargo' 'git' 'clang' 'pkgconf')
-provides=('opendisplay-hypr')
-conflicts=('opendisplay-hypr')
-source=("opendisplay-hypr::git+${url}.git#tag=v0.1.0")
+conflicts=('opendisplay-hypr-git')
+replaces=('opendisplay-hypr-git')
+source=("opendisplay-hypr::git+${url}.git#tag=v${pkgver}")
 sha256sums=('SKIP')
-
-pkgver() {
-  cd opendisplay-hypr
-  printf '0.1.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
-}
 
 build() {
   cd opendisplay-hypr
@@ -28,7 +23,7 @@ build() {
 
 check() {
   cd opendisplay-hypr
-  CARGO_TARGET_DIR=target cargo test --locked
+  TMPDIR=/tmp CARGO_TARGET_DIR=target cargo test --locked
 }
 
 package() {

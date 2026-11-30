@@ -4,6 +4,7 @@ import qs.Ui as Ui
 import qs.Commons
 import qs.Commons as Commons
 import "ui" as SidecarchyUi
+import "ui/PanelLayout.js" as PanelLayout
 import "lib/Model.js" as Model
 import "lib/TextSafety.js" as TextSafety
 
@@ -125,7 +126,7 @@ Ui.Panel {
         bar: root.bar
         open: root.opened
         focusTarget: panel.loadedContent
-        contentWidth: panel.fittedContentWidth(Style.space(380))
+        contentWidth: panel.fittedContentWidth(Style.space(PanelLayout.preferredWidth))
         contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
 
         content: SidecarchyUi.PanelContent {

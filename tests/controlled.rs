@@ -521,7 +521,7 @@ fn marker_cli_round_trip_and_security_validation() {
 
 #[test]
 fn control_socket_emits_pure_ascii_json_lines() {
-    let port = fake_receiver(Some("Café-—-Kyle’s-😀"));
+    let port = fake_receiver(Some("Café-—-Studio’s-😀"));
     let host = format!("127.0.0.1:{port}");
     let mut backend = Backend::spawn(&["--control-socket", "--host", &host]);
     let sock = backend.socket_path();

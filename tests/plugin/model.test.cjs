@@ -11,7 +11,7 @@ const wifi = (key = 'ipad-1', address = '192.0.2.4:9000') => ({
   transport: 'wifi', key, install_id: key.startsWith('addr:') ? null : key, name: 'My iPad',
   wifi: { address, addresses: ['192.0.2.4'], port: 9000 }, usb: null, protocol_version: 3, known: true
 })
-const usb = (udid = '00001234-A1B2C3', id = 'ipad-1') => ({
+const usb = (udid = 'test-usb-serial', id = 'ipad-1') => ({
   transport: 'usb', key: `udid:${udid}`, install_id: id, name: 'My iPad', wifi: null,
   usb: { udid, paired_name: true }, protocol_version: null, known: true
 })
@@ -28,7 +28,7 @@ test('plain display text drops controls and bidi marks, folds newlines, and caps
   assert.equal(text.plainText('abc', 0), '')
   assert.equal(text.plainText('abc😀', 4), 'abc')
   assert.equal(text.utf8Length('aï界😀'), Buffer.byteLength('aï界😀'))
-  assert.equal(text.hostText('<b>Café & Kyle</b> <img src="x">', 40), 'bCafé & Kyle/b img src="x"')
+  assert.equal(text.hostText('<b>Café & Studio</b> <img src="x">', 40), 'bCafé & Studio/b img src="x"')
   assert.equal(text.hostText('a<b\ud83d\ude00', 4), 'ab')
 })
 
@@ -95,12 +95,12 @@ test('chunk framing bounds a partial line in UTF-8 and resumes only after the ov
   const rawEsc = JSON.stringify({
     type: 'state',
     state: 'streaming',
-    receiver: { transport: 'wifi', name: 'Caf\\u00e9 \\u2014 Kyle\\u2019s iPad' }
+    receiver: { transport: 'wifi', name: 'Caf\\u00e9 \\u2014 Studio\\u2019s iPad' }
   }).replace(/\\\\u/g, '\\u') + '\n'
   const cut = rawEsc.indexOf('\\u00e9') + 3
   frameChunk(escFrame, rawEsc.slice(0, cut), (l) => { escLines.push(l) })
   frameChunk(escFrame, rawEsc.slice(cut), (l) => { escLines.push(l) })
-  assert.equal(parseLine(escLines[0]).receiver.name, 'Café — Kyle’s iPad')
+  assert.equal(parseLine(escLines[0]).receiver.name, 'Café — Studio’s iPad')
 })
 
 test('unit exit evidence distinguishes clean exit, crash and collected or unconfirmed unit', () => {
@@ -162,7 +162,7 @@ test('list is byte- and row-bounded, follows exact key forms, validates identiti
   const rows = parseList(list([wifi(), usb(), ipv6, wifi('bad key'), wifi('id', 'example.test:99999'),
     { ...wifi(), install_id: '--nope' }, { ...usb(), key: 'udid:wrong' }],
   { wifi: 'not\x00\nfound', usb: '<b>unavailable</b>' }))
-  assert.deepEqual(rows.receivers.map((r) => r.key), ['ipad-1', 'udid:00001234-A1B2C3', ipv6.key])
+  assert.deepEqual(rows.receivers.map((r) => r.key), ['ipad-1', 'udid:test-usb-serial', ipv6.key])
   assert.deepEqual(rows.errors, { wifi: 'not found', usb: '<b>unavailable</b>' })
   assert.equal(rows.receivers[1].usb.paired_name, true)
   assert.equal(rows.receivers[2].install_id, null)
@@ -204,7 +204,7 @@ test('launch is fixed systemd argv; Wi-Fi/USB identity, flags, auto options and 
     backend: '/opt/backend', receiverSettings: { position: 'above', scale: 2, encoder: 'x264',
       fps: 24, bitrate: 8000000, showCursor: false }
   }), [...systemd, '/opt/backend', `--control-socket=${sockPath}`, '--transport=usb',
-    '--usb-udid=00001234-A1B2C3', '--expect-id=ipad-1', '--position=above', '--scale=2',
+    '--usb-udid=test-usb-serial', '--expect-id=ipad-1', '--position=above', '--scale=2',
     '--encoder=x264', '--fps=24', '--bitrate=8000000', '--hidden-cursor'])
   assert.ok(launch(wifi(), { receiverSettings: { fps: '60' } }).includes('--fps=60'))
   assert.equal(launch(wifi(), { receiverSettings: { fps: 120 } }), null)

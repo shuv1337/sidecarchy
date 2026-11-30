@@ -141,7 +141,7 @@ Ui.PanelKeyCatcher {
     if (phase === "ended" && notice)
       return TextSafety.formatArgs(t(notice.titleKey), [rxName])
     if (notice && notice.reason === "not_found")
-      return TextSafety.formatArgs(t("hero.not_found"), [rxName])
+      return t("hero.not_found")
     if (scanning) return t("hero.scanning")
     if (selection && selection.name)
       return TextSafety.formatArgs(t("hero.selected"), [TextSafety.plainText(selection.name, 120)])
@@ -688,7 +688,7 @@ Ui.PanelKeyCatcher {
             color: Qt.darker(root.foreground, 1.5)
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
+            wrapMode: Text.Wrap
           }
         }
       }

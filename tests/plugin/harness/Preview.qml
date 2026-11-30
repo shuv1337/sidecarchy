@@ -4,12 +4,13 @@ import Quickshell
 import qs.Commons as Commons
 import qs.Ui as Ui
 import "../../../ui" as SidecarchyUi
+import "../../../ui/PanelLayout.js" as PanelLayout
 import "../../../lib/Model.js" as Model
 
 Ui.BorderSurface {
   id: card
 
-  implicitWidth: Commons.Style.space(388)
+  implicitWidth: Commons.Style.space(PanelLayout.preferredWidth)
   implicitHeight: panel.implicitHeight + contentTopInset + contentBottomInset
   color: Commons.Color.popups.background
   borderSpec: Commons.Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Commons.Style.space(2))
@@ -45,7 +46,7 @@ Ui.BorderSurface {
       encoder: { backend: "nvenc", fps_target: 30, bitrate: 18000000 }
     })
     readonly property var stats: ({ fps: 30, phone: { fps: 29.8 } })
-    readonly property double sessionStartedMs: Date.now() - 204000
+    property double sessionStartedMs: 0
     readonly property var view: Model.deriveView({
       phase: phase, expectedId: expectedId, selection: selection, session: session, stats: stats, scan: scan
     })
@@ -70,8 +71,10 @@ Ui.BorderSurface {
     running: true
     onTriggered: {
       if (translations.t("state.streaming") !== "Streaming" || !Commons.Color.colorsFile.text()) return
+      fixture.sessionStartedMs = Date.now() - 204100
       if (card.grabToImage(function(result) {
-        if (result.saveToFile(Quickshell.env("SIDECARCHY_PREVIEW_OUTPUT"))) console.log("PREVIEW_SAVED")
+        if (result.saveToFile(Quickshell.env("SIDECARCHY_PREVIEW_OUTPUT")))
+          console.log("PREVIEW_SAVED " + Math.round(card.width) + " " + Math.round(card.height))
         Qt.quit()
       })) stop()
     }

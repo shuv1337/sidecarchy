@@ -16,10 +16,13 @@ Ui.BorderSurface {
   padding: Commons.Style.spacing.popupPadding
   radius: Commons.Style.cornerRadius
 
-  Component.onCompleted: Commons.Style.fontFamily = "JetBrainsMono Nerd Font"
+  Component.onCompleted: {
+    Commons.Style.fontFamily = "JetBrainsMono Nerd Font"
+    Commons.Style.reduceMotion = true
+  }
 
   Commons.Translations {
-    id: strings
+    id: translations
     directory: Qt.resolvedUrl("../../../i18n")
   }
 
@@ -58,7 +61,7 @@ Ui.BorderSurface {
     opened: true
     service: fixture
     view: fixture.view
-    strings: strings
+    strings: translations
   }
 
   Timer {
@@ -66,7 +69,7 @@ Ui.BorderSurface {
     repeat: true
     running: true
     onTriggered: {
-      if (strings.t("state.streaming") !== "Streaming" || !Commons.Color.colorsFile.text()) return
+      if (translations.t("state.streaming") !== "Streaming" || !Commons.Color.colorsFile.text()) return
       if (card.grabToImage(function(result) {
         if (result.saveToFile(Quickshell.env("SIDECARCHY_PREVIEW_OUTPUT"))) console.log("PREVIEW_SAVED")
         Qt.quit()

@@ -277,25 +277,25 @@ mod tests {
     #[test]
     fn parses_avahi_resolved_line_with_txt() {
         let stdout = concat!(
-            "+;wlan0;IPv4;Philip\\032iPad;_opensidecar._tcp;local\n",
-            "=;wlan0;IPv4;Philip\\032iPad;_opensidecar._tcp;local;iPad.local;192.168.1.20;9000;\"id=abc-123\" \"pv=3\"\n",
-            "=;wlan0;IPv6;Philip\\032iPad;_opensidecar._tcp;local;iPad.local;fe80::1;9000;\"id=abc-123\" \"pv=3\"\n",
+            "+;wlan0;IPv4;Studio\\032iPad;_opensidecar._tcp;local\n",
+            "=;wlan0;IPv4;Studio\\032iPad;_opensidecar._tcp;local;iPad.local;192.0.2.20;9000;\"id=abc-123\" \"pv=3\"\n",
+            "=;wlan0;IPv6;Studio\\032iPad;_opensidecar._tcp;local;iPad.local;fe80::1;9000;\"id=abc-123\" \"pv=3\"\n",
         );
         let peers = parse_avahi_browse(stdout);
         assert_eq!(peers.len(), 1);
         let p = &peers[0];
-        assert_eq!(p.name, "Philip iPad");
+        assert_eq!(p.name, "Studio iPad");
         assert_eq!(p.port, 9000);
         assert_eq!(p.id.as_deref(), Some("abc-123"));
         assert_eq!(p.pv, Some(3));
-        assert!(p.addresses.contains(&"192.168.1.20".parse().unwrap()));
+        assert!(p.addresses.contains(&"192.0.2.20".parse().unwrap()));
         assert!(p.addresses.contains(&"fe80::1".parse().unwrap()));
         assert_eq!(p.protocol_version(), 3);
     }
 
     #[test]
     fn absent_txt_is_tolerated() {
-        let stdout = "=;eth0;IPv4;iPad;_opensidecar._tcp;local;iPad.local;10.0.0.5;9000;\n";
+        let stdout = "=;eth0;IPv4;iPad;_opensidecar._tcp;local;iPad.local;192.0.2.5;9000;\n";
         let peers = parse_avahi_browse(stdout);
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].id, None);
@@ -305,7 +305,7 @@ mod tests {
 
     #[test]
     fn ignores_unrelated_services() {
-        let stdout = "=;eth0;IPv4;printer;_ipp._tcp;local;p.local;10.0.0.9;631;\"foo=bar\"\n";
+        let stdout = "=;eth0;IPv4;printer;_ipp._tcp;local;p.local;192.0.2.9;631;\"foo=bar\"\n";
         assert!(parse_avahi_browse(stdout).is_empty());
     }
 }

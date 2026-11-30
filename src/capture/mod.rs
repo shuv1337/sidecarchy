@@ -748,10 +748,18 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a live Hyprland session; creates a real headless output"]
     async fn live_capture_both_backends() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+
         use crate::compositor::Compositor;
         use crate::compositor::hypr::HyprCompositor;
         use crate::compositor::hypr::layout::{LayoutPrefs, PanelSize, plan};
 
+        let captures = tempfile::Builder::new()
+            .prefix("od-capture-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(std::env::temp_dir())
+            .expect("create the private capture directory");
         let hypr = HyprCompositor::connect()
             .await
             .expect("connect to Hyprland");
@@ -781,7 +789,7 @@ mod tests {
                     assert_eq!(used, backend);
                     assert_eq!((frame.width, frame.height), (1280, 800));
                     assert_eq!(frame.data.len(), (frame.stride * frame.height) as usize);
-                    let path = std::env::temp_dir().join(format!("od-{}.png", used.as_str()));
+                    let path = captures.path().join(format!("od-{}.png", used.as_str()));
                     write_png(&frame, &path).expect("write the PNG");
                     eprintln!(
                         "{}: {}x{} stride {} {:?} -> {}",
@@ -800,6 +808,7 @@ mod tests {
         hypr.remove(&handle)
             .await
             .expect("remove the capture target");
+        eprintln!("Capture PNGs saved in {}", captures.keep().display());
     }
 
     /// The full-pipeline bench hook, with a converter that only touches the

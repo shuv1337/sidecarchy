@@ -182,7 +182,7 @@ ColumnLayout {
       color: root.foreground
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
-      wrapMode: Text.WrapAnywhere
+      wrapMode: Text.Wrap
     }
 
     PlainLabel {

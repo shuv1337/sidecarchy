@@ -135,7 +135,7 @@ Ui.BorderSurface {
         color: root.urgent ? Commons.Color.urgent : Qt.darker(root.foreground, 1.5)
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
-        wrapMode: Text.WrapAnywhere
+        wrapMode: Text.Wrap
       }
 
       Ui.BorderSurface {
@@ -158,7 +158,7 @@ Ui.BorderSurface {
           color: root.foreground
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
-          wrapMode: Text.WrapAnywhere
+          wrapMode: Text.Wrap
         }
       }
 

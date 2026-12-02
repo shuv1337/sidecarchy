@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -9,9 +8,7 @@ use opendisplay_hypr::compositor::Compositor;
 use opendisplay_hypr::compositor::hypr::HyprCompositor;
 use opendisplay_hypr::compositor::hypr::OutputGuard;
 use opendisplay_hypr::compositor::hypr::layout::{LayoutPrefs, PanelSize, plan};
-use opendisplay_hypr::config::{
-    Command, Config, CtlVerb, DevicePreferences, MarkerVerb, TransportKind,
-};
+use opendisplay_hypr::config::{Command, Config, CtlVerb, DevicePreferences, MarkerVerb};
 use opendisplay_hypr::control::{
     self, ControlServer, CtlAction, EndedReason, LockError, MarkerAction, PublicState,
     ReceiverInfo, SessionLock, Status, StopCause,
@@ -34,12 +31,6 @@ use tokio::signal::unix::{SignalKind, signal};
 trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 type BoxStream = Box<dyn AsyncStream>;
-
-#[derive(Debug, thiserror::Error)]
-enum DialAttemptError {
-    #[error("no OpenDisplay receiver discovered")]
-    NoReceiver,
-}
 
 /// Carries a documented exit code through an error chain.
 #[derive(Debug, thiserror::Error)]
@@ -268,20 +259,8 @@ fn spawn_signal_task(status: Status) {
 }
 
 fn receiver_info(config: &Config) -> ReceiverInfo {
-    let transport = match (&config.host, config.transport) {
-        (Some(_), _) | (None, TransportKind::Wifi) => "wifi",
-        (None, TransportKind::Usb) => "usb",
-        (None, TransportKind::Auto) => "auto",
-    };
     ReceiverInfo {
-        transport: transport.to_owned(),
-        address: config.host.as_ref().map(|host| {
-            if host.parse::<SocketAddr>().is_ok() || host.matches(':').count() == 1 {
-                host.clone()
-            } else {
-                format!("{host}:{}", config.port)
-            }
-        }),
+        transport: "usb".to_owned(),
         udid: config.usb_udid.clone(),
         ..ReceiverInfo::default()
     }
@@ -366,30 +345,9 @@ impl<H: SessionHandler> SessionHandler for Observed<H> {
 }
 
 async fn list_receivers(json: bool) -> Result<()> {
-    let (wifi, usb) = tokio::join!(
-        transport::browse_with_fallback(Duration::from_secs(3)),
-        transport::list_devices()
-    );
+    let usb = transport::list_devices().await;
     if json {
-        return list_receivers_json(wifi, usb).await;
-    }
-    match wifi {
-        Ok(peers) => {
-            for peer in peers {
-                println!(
-                    "wifi\t{}\t{}\tpv={}\tid={}",
-                    peer.name,
-                    peer.socket_addrs()
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    peer.protocol_version(),
-                    peer.id.as_deref().unwrap_or("-")
-                );
-            }
-        }
-        Err(error) => tracing::warn!(%error, "Wi-Fi discovery unavailable"),
+        return list_receivers_json(usb).await;
     }
     match usb {
         Ok(devices) => {
@@ -405,7 +363,6 @@ async fn list_receivers(json: bool) -> Result<()> {
 /// `{schema, receivers, errors}`. A failed transport is reported in
 /// `errors`, never as a non-zero exit.
 async fn list_receivers_json(
-    wifi: Result<Vec<transport::Peer>, transport::MdnsError>,
     usb: Result<Vec<transport::UsbmuxDevice>, transport::UsbmuxError>,
 ) -> Result<()> {
     let state = StateStore::open_default().ok();
@@ -418,29 +375,6 @@ async fn list_receivers_json(
     };
     let mut receivers = Vec::new();
     let mut errors = json!({ "wifi": null, "usb": null });
-    match wifi {
-        Ok(peers) => {
-            for peer in peers {
-                let addresses: Vec<String> =
-                    peer.addresses.iter().map(ToString::to_string).collect();
-                let Some(address) = peer.socket_addrs().first().map(ToString::to_string) else {
-                    continue;
-                };
-                let key = peer.id.clone().unwrap_or_else(|| format!("addr:{address}"));
-                receivers.push(json!({
-                    "transport": "wifi",
-                    "key": key,
-                    "name": peer.name,
-                    "install_id": peer.id,
-                    "protocol_version": peer.protocol_version(),
-                    "wifi": { "addresses": addresses, "port": peer.port, "address": address },
-                    "usb": null,
-                    "known": peer.id.as_deref().is_some_and(&known),
-                }));
-            }
-        }
-        Err(error) => errors["wifi"] = json!(error.to_string()),
-    }
     match usb {
         Ok(devices) => {
             for device in devices {
@@ -614,20 +548,10 @@ where
                 tracing::info!(%error, "receiver unavailable; retrying");
                 let refused = error.chain().any(|cause| {
                     cause
-                        .downcast_ref::<transport::DialError>()
-                        .is_some_and(transport::DialError::is_refused)
-                        || cause
-                            .downcast_ref::<transport::UsbmuxError>()
-                            .is_some_and(transport::UsbmuxError::is_refused)
+                        .downcast_ref::<transport::UsbmuxError>()
+                        .is_some_and(transport::UsbmuxError::is_refused)
                 });
-                let withdrawn = error
-                    .chain()
-                    .any(|cause| cause.downcast_ref::<DialAttemptError>().is_some());
-                let ended = if withdrawn {
-                    session.note_mdns_withdrawn(Instant::now())
-                } else {
-                    session.note_dial_failure(refused, Instant::now())
-                };
+                let ended = session.note_dial_failure(refused, Instant::now());
                 if let Some(reason) = ended {
                     return Ok(Outcome::Ended {
                         reason,
@@ -688,48 +612,19 @@ where
 }
 
 async fn dial_once(config: &Config) -> Result<(BoxStream, Option<UsbIdentity>)> {
-    if let Some(host) = &config.host {
-        return Ok((Box::new(dial_host_value(host, config.port).await?), None));
-    }
-    if matches!(config.transport, TransportKind::Auto | TransportKind::Usb) {
-        match transport::usbmux_dial(config.usb_udid.as_deref(), APP_PORT).await {
-            Ok((device, stream)) => {
-                let name = transport::device_name(device.device_id).await.ok();
-                let identity = UsbIdentity {
-                    udid: device.udid,
-                    name,
-                };
-                return Ok((Box::new(stream), Some(identity)));
+    let (device, stream) = transport::usbmux_dial(config.usb_udid.as_deref(), APP_PORT)
+        .await
+        .inspect_err(|error| {
+            if let Some(hint) = error.pairing_hint() {
+                tracing::info!("{hint}");
             }
-            Err(error) if matches!(config.transport, TransportKind::Usb) => {
-                if let Some(hint) = error.pairing_hint() {
-                    tracing::info!("{hint}");
-                }
-                return Err(error.into());
-            }
-            Err(error) => tracing::debug!(%error, "USB receiver unavailable; trying Wi-Fi"),
-        }
-    }
-
-    let peers = transport::browse_with_fallback(Duration::from_secs(3)).await?;
-    let address = peers
-        .iter()
-        .flat_map(|peer| peer.socket_addrs())
-        .next()
-        .ok_or(DialAttemptError::NoReceiver)?;
-    let stream = transport::dial(address).await?;
-    Ok((Box::new(stream), None))
-}
-
-async fn dial_host_value(host: &str, default_port: u16) -> Result<tokio::net::TcpStream> {
-    if let Ok(address) = host.parse::<SocketAddr>() {
-        return Ok(transport::dial(address).await?);
-    }
-    if host.matches(':').count() == 1
-        && let Some((name, port)) = host.rsplit_once(':')
-        && let Ok(port) = port.parse::<u16>()
-    {
-        return Ok(transport::dial_host(name, port, transport::DIAL_TIMEOUT).await?);
-    }
-    Ok(transport::dial_host(host, default_port, transport::DIAL_TIMEOUT).await?)
+        })?;
+    let name = transport::device_name(device.device_id).await.ok();
+    Ok((
+        Box::new(stream),
+        Some(UsbIdentity {
+            udid: device.udid,
+            name,
+        }),
+    ))
 }

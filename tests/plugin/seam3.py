@@ -18,10 +18,9 @@ HARNESS = "sidecarchy.harness"
 CLEAN_EXIT = "Result=success\nExecMainCode=1\nExecMainStatus=0\n"
 
 
-def receiver(key="test-install", address="192.0.2.22:9000"):
-    host, port = address.rsplit(":", 1)
-    return dict(transport="wifi", key=key, name="Test iPad", install_id=key, protocol_version=3,
-                wifi=dict(addresses=[host], address=address, port=int(port)), usb=None, known=True)
+def receiver(udid="test-usb"):
+    return dict(transport="usb", key=f"udid:{udid}", name="Test iPad", install_id="test-install",
+                protocol_version=None, wifi=None, usb=dict(udid=udid, paired_name=True), known=True)
 
 
 def await_value(probe, description, seconds=6):
@@ -36,7 +35,7 @@ def await_value(probe, description, seconds=6):
 
 
 class Rig:
-    def __init__(self, testcase, *, missing=False, no_selection=False, **settings):
+    def __init__(self, testcase, *, missing=False, no_selection=False, entry=None, **settings):
         self.temp = tempfile.TemporaryDirectory(prefix="sc", dir="/tmp")
         self.path = Path(self.temp.name)
         testcase.addCleanup(self.close)
@@ -59,6 +58,8 @@ class Rig:
             self.env["SIDECARCHY_TEST_BACKEND"] = str(self.path / "not-installed")
         if no_selection:
             self.env["SIDECARCHY_TEST_NO_SELECTION"] = "1"
+        if entry is not None:
+            self.env["SIDECARCHY_TEST_ENTRY"] = json.dumps(entry)
 
     @property
     def marker(self):
@@ -92,7 +93,7 @@ class Rig:
                                                "--property=ExecMainStatus", "sidecarchy-session"])
 
     def calls(self, verb):
-        return self.events("backend").count([verb, "--json"])
+        return sum(1 for args in self.events("backend") if args[:2] == [verb, "--json"])
 
     def spawn(self, *argv):
         with self.log.open("ab") as log:
@@ -218,7 +219,93 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(block, sig)
         self.assertCountEqual([line.strip() for line in block[1].splitlines()],
                               ["function connect(): string", "function disconnect(): string",
-                               "function toggle(): string", "function status(): string", "function rescan(): void"], sig)
+                                "function toggle(): string", "function status(): string", "function rescan(): void"], sig)
+
+    def test_wifi_capable_executable_never_scans_or_checks_the_unit(self):
+        rig = self.rig(caps_features=["wifi", "usb"]).start_shell()
+        doc = rig.wait_status("incompatible", reason="incompatible")
+        self.assertIn("v0.1.2", doc["notice"]["command"])
+        rig.ipc("rescan")
+        rig.harness("panelOpened")
+        await_value(lambda: rig.calls("--capabilities") == 2, "panel re-probe")
+        rig.wait_status("incompatible", reason="incompatible")
+        self.assertEqual(rig.ipc("connect"), "incompatible")
+        self.assertEqual(rig.calls("--list"), 0)
+        self.assertEqual(rig.unit_checks(), 0)
+        self.assertEqual(rig.events("systemd-run"), [])
+
+    def test_usb_only_executable_rejects_legacy_live_unit_without_holding_lease(self):
+        rig = self.rig(live_features=["wifi", "usb"], grace=2.5).start_server().start_shell()
+        doc = rig.wait_status("incompatible", reason="legacy_session")
+        self.assertEqual(doc["backend"]["hello"]["features"], ["usb"])
+        self.assertEqual(doc["notice"]["titleKey"], "notice.legacy_session.title")
+        self.assertIsNone(doc["receiver"])
+        await_value(lambda: rig.events("peer-closed"), "legacy peer released")
+        self.assertFalse(rig.marker.exists())
+        self.assertEqual(rig.ipc("connect"), "incompatible")
+        rig.ipc("rescan")
+        rig.harness("recheck")
+        await_value(lambda: rig.unit_checks() == 2, "unit recheck")
+        rig.wait_status("incompatible", reason="legacy_session")
+        await_value(lambda: rig.events("lease-expired-offline"), "legacy unit lease expiry")
+        self.assertEqual(len(rig.events("accept")), 1)
+        self.assertEqual(rig.calls("--list"), 0)
+        self.assertEqual(rig.events("socket"), [])
+        self.assertEqual(rig.events("systemd-run"), [])
+        self.assertEqual(rig.system_stops(), [])
+        rig.harness("recheck")
+        rig.wait_status("idle")
+        self.assertEqual(rig.ipc("connect"), "ok")
+        launched = await_value(lambda: rig.events("systemd-run"), "USB launch after expiry")
+        self.assertIn("--transport=usb", launched[0])
+
+    def test_released_legacy_unit_clears_only_its_own_marker(self):
+        selection = dict(transport="wifi", key="test-install", name="Test iPad")
+        for own in (True, False):
+            with self.subTest(marker_from_rejected_unit=own):
+                rig = self.rig(entry=dict(selection=selection, receiverSettings=[]),
+                               live_features=["wifi", "usb"], grace=2.5).start_server()
+                rig.marker.parent.mkdir(mode=0o700, exist_ok=True)
+                pid = rig.server.pid if own else 4190001
+                rig.marker.write_text(json.dumps(dict(schema=1, pid=pid, startedMs=int(time.time() * 1000) - 5000,
+                                                      expectedId="test-install")))
+                rig.start_shell()
+                rig.wait_status("incompatible", reason="legacy_session")
+                await_value(lambda: rig.events("lease-expired-offline"), "legacy unit lease expiry")
+                rig.harness("recheck")
+                if own:
+                    doc = rig.wait_status("idle", reason="not_found")
+                    self.assertEqual(doc["notice"]["titleKey"], "notice.wifi_disabled.title")
+                    await_value(lambda: not rig.marker.exists(), "legacy marker removed")
+                else:
+                    # An earlier USB session's marker still reports that it ended while the shell was away.
+                    rig.wait_status("ended", reason="shell_was_away")
+                self.assertEqual(len(rig.events("accept")), 1)
+                self.assertEqual(rig.events("systemd-run"), [])
+
+    def test_malformed_live_hello_features_are_rejected_once(self):
+        rig = self.rig(live_features="usb").start_server().start_shell()
+        rig.wait_status("incompatible", reason="legacy_session")
+        await_value(lambda: rig.events("peer-closed"), "malformed peer released")
+        time.sleep(1.5)
+        self.assertEqual(len(rig.events("accept")), 1)
+        self.assertEqual(rig.status()["phase"], "incompatible")
+
+    def test_executable_downgraded_after_probe_cannot_scan_or_launch(self):
+        rig = self.rig().start_shell()
+        rig.wait_status("idle")
+        rig.ipc("rescan")
+        await_value(lambda: rig.calls("--list") == 1 and rig.status().get("scan", {}).get("count") == 1, "USB scan")
+        rig.update(caps_features=["wifi", "usb"])
+        rig.ipc("rescan")
+        rig.wait_status("idle", reason="scan_failed")
+        self.assertEqual(rig.ipc("connect"), "ok")
+        await_value(lambda: rig.calls("--list") == 3, "connect scan attempt")
+        rig.wait_status("idle")
+        self.assertEqual(rig.calls("--capabilities"), 1)
+        self.assertTrue(all(args == ["--list", "--json", "--usb-only"]
+                            for args in rig.events("backend") if args[:1] == ["--list"]))
+        self.assertEqual(rig.events("systemd-run"), [])
 
     def test_initial_failed_connect_and_peer_close_then_failed_reconnect(self):
         rig = self.rig()
@@ -298,15 +385,15 @@ class ControllerTests(unittest.TestCase):
                     self.assertEqual(rig.ipc("disconnect"), "external")
                 self.assertEqual(rig.system_stops(), [])
 
-    def test_connect_launch_argv_dhcp_settings_and_graceful_disconnect(self):
-        rig = self.rig(receivers=[receiver(address="192.0.2.51:9001")]).start_shell()
+    def test_connect_launch_argv_usb_settings_and_graceful_disconnect(self):
+        rig = self.rig(receivers=[receiver()]).start_shell()
         rig.wait_status("idle")
         self.assertEqual(rig.ipc("toggle"), "ok")
         launched = await_value(lambda: rig.events("systemd-run"), "systemd-run")[0]
         self.assertEqual(launched, [
             "--user", "--unit=sidecarchy-session", "--collect", "-p", "BindsTo=graphical-session.target",
             "-p", "After=graphical-session.target", "-p", "TimeoutStopSec=10", "--", "opendisplay-hypr",
-            f"--control-socket={rig.path}/sidecarchy/control.sock", "--transport=wifi", "--host=192.0.2.51:9001",
+            f"--control-socket={rig.path}/sidecarchy/control.sock", "--usb-only", "--transport=usb", "--usb-udid=test-usb",
             "--expect-id=test-install", "--position=left", "--scale=2", "--encoder=x264", "--fps=24",
             "--bitrate=12000000", "--hidden-cursor",
         ])
@@ -335,15 +422,15 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(rig.events("notify-send"), [])
 
     def test_selection_not_found_never_substitutes_and_allows_explicit_reselection(self):
-        rig = self.rig(receivers=[receiver(key="a-different-ipad")]).start_shell()
+        rig = self.rig(receivers=[receiver(udid="a-different-ipad")]).start_shell()
         rig.wait_status("idle")
         self.assertEqual(rig.ipc("connect"), "ok")
         status = rig.wait_status("idle", reason="not_found")
         self.assertEqual(status["scan"]["count"], 1)
-        self.assertEqual(status["selection"]["key"], "test-install")
+        self.assertEqual(status["selection"]["key"], "udid:test-usb")
         self.assertEqual(rig.events("systemd-run"), [])
         self.assertEqual(rig.harness("selectReceiver", "0"), "true")
-        self.assertEqual(rig.status()["selection"]["key"], "a-different-ipad")
+        self.assertEqual(rig.status()["selection"]["key"], "udid:a-different-ipad")
         self.assertEqual(len(json.loads(rig.harness("writes"))), 1)
 
     def test_no_selection_and_never_connects_on_load(self):
@@ -353,6 +440,41 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(rig.ipc("disconnect"), "not-running")
         self.assertEqual(rig.events("systemd-run"), [])
         self.assertEqual(rig.calls("--list"), 0)
+
+    def test_saved_wifi_selection_requires_explicit_usb_choice_and_preserves_settings(self):
+        selection = dict(transport="wifi", key="test-install", name="Test iPad")
+        wifi = selection | dict(install_id="test-install", wifi=dict(address="192.0.2.10:9000", port=9000))
+        prefs = dict(position="left", scale=2, encoder="x264", fps=24, bitrate=12000000, showCursor=False)
+        for existing in (False, True):
+            with self.subTest(existing_usb_settings=existing):
+                saved = [selection | prefs]
+                if existing:
+                    saved.append(dict(transport="usb", key="udid:test-usb", position="above", fps=15))
+                rig = self.rig(entry=dict(selection=selection, receiverSettings=saved),
+                               receivers=[wifi, receiver()], wifi_error="legacy Wi-Fi error").start_shell()
+                startup = rig.wait_status("idle", reason="not_found")
+                self.assertEqual(startup["notice"]["titleKey"], "notice.wifi_disabled.title")
+                self.assertFalse(json.loads(rig.harness("view"))["toggleEnabled"])
+                self.assertEqual(rig.ipc("connect"), "ok")
+                scanned = rig.wait_status("idle", reason="not_found")
+                self.assertEqual(scanned["scan"]["count"], 1)
+                self.assertIsNone(scanned["scan"]["errors"]["wifi"])
+                self.assertEqual(scanned["notice"]["bodyKey"], "notice.wifi_disabled.body")
+                self.assertEqual(scanned["selection"], selection)
+                self.assertEqual(rig.events("systemd-run"), [])
+                self.assertEqual(rig.harness("writes"), "[]")
+                self.assertEqual(rig.harness("selectReceiver", "0"), "true")
+                self.assertIsNone(rig.status()["notice"])
+                writes = json.loads(rig.harness("writes"))
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(writes[0]["selection"]["key"], "udid:test-usb")
+                self.assertEqual(rig.ipc("connect"), "ok")
+                args = await_value(lambda: rig.events("systemd-run"), "USB launch with saved settings")[0]
+                expected = ["--transport=usb", "--usb-udid=test-usb", "--expect-id=test-install"]
+                expected += (["--position=above", "--encoder=auto", "--fps=15"] if existing else
+                             ["--position=left", "--scale=2", "--encoder=x264", "--fps=24",
+                              "--bitrate=12000000", "--hidden-cursor"])
+                self.assertEqual(args[args.index("--transport=usb"):], expected)
 
     def test_disconnect_unit_inactive_with_confirmed_clean_exit_does_not_escalate(self):
         rig = self.rig(no_stop_bye=True).start_server().start_shell()
@@ -602,12 +724,12 @@ class ControllerTests(unittest.TestCase):
         rig.update(scan_gate=True)
         rig.ipc("rescan")
         await_value(lambda: len(rig.events("scan-blocked")) == 2, "ordinary scan held")
-        rig.update(scan_gate=False, receivers=[receiver(address="192.0.2.77:9000")])
+        rig.update(scan_gate=False, receivers=[receiver() | {"install_id": "fresh-install"}])
         self.assertEqual(rig.ipc("connect"), "ok")
         await_value(lambda: rig.calls("--recover") == 3, "connect preflight reached recovery")
         rig.write("scan-release", "")
         args = await_value(lambda: rig.events("systemd-run"), "launch after fresh scan")[0]
-        self.assertIn("--host=192.0.2.77:9000", args)
+        self.assertIn("--expect-id=fresh-install", args)
         self.assertEqual(rig.calls("--list"), 4)
 
 

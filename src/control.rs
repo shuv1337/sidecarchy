@@ -78,7 +78,7 @@ pub fn hello_doc() -> Value {
         "proto": PROTO,
         "backend_version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
-        "features": ["wifi", "usb"],
+        "features": ["usb"],
     })
 }
 
@@ -1003,7 +1003,7 @@ mod tests {
         let hello = next(&mut lines).await;
         assert_eq!(hello["type"], "hello");
         assert_eq!(hello["proto"], 1);
-        assert_eq!(hello["features"], json!(["wifi", "usb"]));
+        assert_eq!(hello["features"], json!(["usb"]));
         let state = next(&mut lines).await;
         assert_eq!(state["type"], "state");
         assert_eq!(state["state"], "starting");

@@ -5,9 +5,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
 pub enum TransportKind {
+    #[value(alias = "auto")]
     #[default]
-    Auto,
-    Wifi,
     Usb,
 }
 
@@ -23,10 +22,6 @@ pub enum EncoderKind {
 #[derive(Debug, Clone, Parser)]
 #[command(version, about)]
 pub struct Config {
-    /// Receiver address, optionally with :port.
-    #[arg(long)]
-    pub host: Option<String>,
-
     #[arg(long, value_enum, default_value_t)]
     pub transport: TransportKind,
 
@@ -40,6 +35,11 @@ pub struct Config {
     /// List discoverable receivers and exit.
     #[arg(long)]
     pub list: bool,
+
+    /// Require a USB-only backend. This build is always USB-only; Wi-Fi-capable
+    /// releases (0.1.1 and earlier) reject the flag before doing any work.
+    #[arg(long)]
+    pub usb_only: bool,
 
     /// Create an output without starting a receiver session, for example 2732x2048@2.
     #[arg(long)]
@@ -67,9 +67,6 @@ pub struct Config {
     /// Alignment on the free axis: start, center, or end.
     #[arg(long, default_value = "start")]
     pub align: String,
-
-    #[arg(long, default_value_t = 9000)]
-    pub port: u16,
 
     /// H.264 bitrate in bits/s. Defaults to a resolution-based ladder.
     #[arg(long)]

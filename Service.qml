@@ -32,8 +32,8 @@ Item {
   property string expectedId: ""
   property double sessionStartedMs: 0
   readonly property var view: Model.deriveView(snapshot())
-  readonly property string installCommand: "git clone --branch v0.1.1 --depth 1 https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi"
-  readonly property string upgradeCommand: "cd sidecarchy && git fetch --tags && git checkout v0.1.1 && cd packaging/arch && makepkg -Csi"
+  readonly property string installCommand: "git clone --branch v0.1.2 --depth 1 https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi"
+  readonly property string upgradeCommand: "cd sidecarchy && git fetch --tags && git checkout v0.1.2 && cd packaging/arch && makepkg -Csi"
 
   // The controller is the sole writer; widgets can adopt, but do not persist.
   property bool initialized: false
@@ -44,6 +44,9 @@ Item {
   property var pendingUnitCheck: null
   property var launchedRow: null
   property string managedBackend: ""
+  property string probedBackend: ""
+  property bool rejectedUnit: false
+  property int rejectedPid: 0
   property bool hadHello: false
   property bool handshake: false
   property int sessionPid: 0
@@ -126,7 +129,14 @@ Item {
   function selectReceiver(row) {
     var selected = scan ? Model.resolveSelection(row, scan.receivers) : null
     if (!selected) return false
-    persist(Model.mergeInlineEntry(inlineEntry, { selection: Model.normalizeSelection(selected) }))
+    var next = Model.mergeInlineEntry(inlineEntry, { selection: Model.normalizeSelection(selected) })
+    if (selection && selection.transport === "wifi" && selected.transport === "usb"
+        && selected.install_id === selection.key
+        && !Model.savedReceiverSettings(settings, "usb", selected.key)) {
+      const saved = Model.savedReceiverSettings(settings, "wifi", selection.key)
+      if (saved) next = Model.upsertReceiverSettings(next, "usb", selected.key, saved)
+    }
+    persist(next)
     if (notice && notice.reason === "not_found") notice = null
     return true
   }
@@ -181,6 +191,21 @@ Item {
     scanOnProbe = false
   }
 
+  function reportRejectedUnit() {
+    phase = "incompatible"
+    notice = condition("legacy_session", "urgent", ["recheck", "openLogs"])
+    scanOnProbe = false
+  }
+
+  function unavailableSelection(wanted) {
+    var unavailable = condition("not_found", "dim", ["rescan"], wanted.name || translate("receiver.generic"))
+    if (wanted.transport !== "usb") {
+      unavailable.titleKey = "notice.wifi_disabled.title"
+      unavailable.bodyKey = "notice.wifi_disabled.body"
+    }
+    return unavailable
+  }
+
   function probe(initial) {
     if (caps.busy || (!initial && transitionBusy())) return false
     var live = sessionExists()
@@ -193,6 +218,7 @@ Item {
       if (token !== lifecycle) return
       var classification = Model.classifyCapabilities(result)
       backend = classification
+      probedBackend = command
       if (live) {
         maybePanelScan()
         return
@@ -206,10 +232,18 @@ Item {
         if (token !== lifecycle || disposing) return
         checkUnit(function(status) {
           if (status === "active") {
+            if (rejectedUnit) {
+              reportRejectedUnit()
+              return
+            }
             managedBackend = command
             startAttach()
             maybePanelScan()
           } else if (status === "inactive") {
+            // A released legacy unit left its own marker; it did not end while the shell was away.
+            if (rejectedUnit && startupMarker && startupMarker.pid === rejectedPid) clearControllerMarker()
+            rejectedUnit = false
+            rejectedPid = 0
             autoRecover("startup", previousEnd)
           } else unitUnavailable()
         })
@@ -290,7 +324,8 @@ Item {
   }
 
   function requestScan() {
-    if (!backend || backend.phase !== "ok" || phase === "external") return
+    if (caps.busy || !backend || backend.phase !== "ok" || phase === "external" || phase === "incompatible"
+        || probedBackend !== backendCommand) return
     if (listing.busy || scanning) {
       scanQueued = true
       return
@@ -300,11 +335,18 @@ Item {
 
   function startScan(forConnect) {
     var command = forConnect ? managedBackend : backendCommand
+    if (caps.busy || !backend || backend.phase !== "ok" || probedBackend !== command || phase === "incompatible") {
+      if (forConnect) resolveAndLaunch(null)
+      return
+    }
     if (command !== Model.DEFAULT_BACKEND && !TextSafety.validateBackendPath(command)) return
     scanning = true
-    listing.run([command, "--list", "--json"], 8000, Model.MAX_LIST_BYTES, function(result) {
+    listing.run([command, "--list", "--json", "--usb-only"], 8000, Model.MAX_LIST_BYTES, function(result) {
       var parsed = result.exitCode === 0 && !result.overflow && !result.timedOut ? Model.parseList(result.stdout) : null
       if (parsed) {
+        // The list schema still permits Wi-Fi rows; only USB is selectable.
+        parsed.receivers = parsed.receivers.filter(function(row) { return row.transport === "usb" })
+        parsed.errors.wifi = null
         parsed.atMs = Date.now()
         scan = parsed
         if (notice && (notice.reason === "scan_failed" || (notice.reason === "not_found"
@@ -321,7 +363,8 @@ Item {
       } else if (scanQueued) {
         scanQueued = false
         startScan(false)
-      } else if (!parsed && (phase === "idle" || phase === "ended")) {
+      } else if (!parsed && (phase === "idle" || phase === "ended")
+          && (!notice || notice.titleKey !== "notice.wifi_disabled.title")) {
         notice = condition("scan_failed", "dim", ["rescan", "openLogs"])
       }
     })
@@ -331,7 +374,7 @@ Item {
     if (["missing", "broken", "incompatible", "external", "unresponsive"].indexOf(phase) !== -1) return phase
     if (phase !== "idle" && phase !== "ended") return "busy"
     // An older explicit systemctl stop may still be returning after bye.
-    if (stopper.busy || stopEvidence.busy) return "busy"
+    if (caps.busy || stopper.busy || stopEvidence.busy) return "busy"
     if (backend && backend.phase !== "ok") {
       reportBackendProblem(backend.phase)
       return phase
@@ -341,6 +384,10 @@ Item {
       notice = condition("invalid_backend_path", "urgent", ["recheck", "openLogs"])
       phase = "broken"
       return "broken"
+    }
+    if (probedBackend !== backendCommand) {
+      probe(false)
+      return "busy"
     }
     if (!socketPath || !TextSafety.validateBackendPath(socketPath) || TextSafety.utf8Length(socketPath) > 107) {
       notice = condition("invalid_runtime", "urgent", ["openLogs"])
@@ -365,16 +412,16 @@ Item {
     if (phase !== "resolving") return
     var wanted = pendingSelection
     pendingSelection = null
-    var row = parsed ? Model.resolveSelection(wanted, parsed.receivers) : null
-    if (!row) {
-      phase = "idle"
-      notice = parsed ? condition("not_found", "dim", ["rescan"], wanted.name)
-        : condition("scan_failed", "dim", ["rescan", "openLogs"])
-      return
-    }
     // Selecting another row while discovery is running cannot launch the older selection.
     if (!selection || selection.transport !== wanted.transport || selection.key !== wanted.key) {
       phase = "idle"
+      return
+    }
+    var row = parsed ? Model.resolveSelection(wanted, parsed.receivers) : null
+    if (!row) {
+      phase = "idle"
+      notice = parsed || wanted.transport !== "usb" ? unavailableSelection(wanted)
+        : condition("scan_failed", "dim", ["rescan", "openLogs"])
       return
     }
     var argv = Model.buildLaunchArgv({ backend: managedBackend, sockPath: socketPath, row: row,
@@ -489,11 +536,16 @@ Item {
         return
       }
       if (!Model.compatible(doc)) {
+        // Stop reading this peer immediately; unload it outside readyRead.
+        const rejectedGeneration = ++socketGeneration
+        const rejectedPid = doc.pid
         Qt.callLater(function() {
-          if (!root.isGeneration(generation)) return
+          if (!root.isGeneration(rejectedGeneration)) return
           root.dropSocket()
-          root.backend = { phase: "incompatible", hello: doc }
-          root.reportBackendProblem("incompatible")
+          root.resetSession(false)
+          root.rejectedUnit = true
+          root.rejectedPid = rejectedPid
+          root.reportRejectedUnit()
         })
         return
       }
@@ -672,7 +724,7 @@ Item {
 
   function recover() {
     if (!initialized || recovery.busy || sessionExists() || transitionBusy()
-        || !backend || backend.phase !== "ok") return
+        || rejectedUnit || !backend || backend.phase !== "ok") return
     ++lifecycle
     phase = "checking"
     checkUnit(function(status) {
@@ -734,7 +786,8 @@ Item {
       } else {
         resetSession(true)
         phase = "idle"
-        notice = origin === "manual" ? condition("recovered", "dim", []) : null
+        notice = selection && selection.transport !== "usb" ? unavailableSelection(selection)
+          : origin === "manual" ? condition("recovered", "dim", []) : null
       }
       maybePanelScan()
     })

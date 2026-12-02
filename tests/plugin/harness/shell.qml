@@ -12,13 +12,15 @@ ShellRoot {
     property var writes: []
     property var entry: {
       const path = Quickshell.env("SIDECARCHY_TEST_BACKEND")
-      return { id: "dev.shuv.sidecarchy", unknownKey: { keep: "intact" }, backendPath: path || "",
+      const initial = { id: "dev.shuv.sidecarchy", unknownKey: { keep: "intact" }, backendPath: path || "",
         selection: Quickshell.env("SIDECARCHY_TEST_NO_SELECTION") ? null
-          : { transport: "wifi", key: "test-install", name: "Test iPad" },
+          : { transport: "usb", key: "udid:test-usb", name: "Test iPad" },
         receiverSettings: [
-          { transport: "wifi", key: "test-install", position: "left", scale: 2, encoder: "x264",
+          { transport: "usb", key: "udid:test-usb", position: "left", scale: 2, encoder: "x264",
             fps: 24, bitrate: 12000000, showCursor: false }
         ] }
+      const saved = Quickshell.env("SIDECARCHY_TEST_ENTRY")
+      return saved ? Object.assign(initial, JSON.parse(saved)) : initial
     }
     readonly property var barConfig: ({ layout: { right: [entry] } })
     function updateEntryInline(id, value) {
@@ -63,7 +65,7 @@ ShellRoot {
       return harness.service.selectReceiver(harness.service.scan.receivers[index])
     }
     function saveReceiverSettings(): void {
-      harness.service.saveReceiverSettings("wifi", "test-install", { position: "above", fps: 15 })
+      harness.service.saveReceiverSettings("usb", "udid:test-usb", { position: "above", fps: 15 })
     }
     function adoptCurrent(): void { harness.service.adoptSettings(facade.entry) }
   }

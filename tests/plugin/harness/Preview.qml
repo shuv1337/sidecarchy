@@ -31,13 +31,15 @@ Ui.BorderSurface {
     id: fixture
     readonly property string phase: "attached"
     readonly property string expectedId: "preview-ipad"
-    readonly property var selection: ({ transport: "wifi", key: expectedId, name: "iPad Pro" })
+    readonly property string udid: "00008103-PREVIEW00000001"
+    readonly property var selection: ({ transport: "usb", key: "udid:" + udid, name: "iPad Pro" })
     readonly property var receiver: ({
       transport: selection.transport, name: selection.name, install_id: expectedId,
-      address: "192.0.2.42:9000", protocol_version: 3
+      address: null, udid: udid, protocol_version: 3
     })
     readonly property var scan: ({
-      receivers: [Object.assign({ key: expectedId, known: true }, receiver)]
+      receivers: [Object.assign({ key: selection.key, known: true, wifi: null,
+        usb: { udid: udid, paired_name: true } }, receiver)]
     })
     readonly property var session: ({
       state: "streaming",

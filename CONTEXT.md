@@ -13,7 +13,7 @@ The `opendisplay-hypr` Rust process that creates the virtual output, captures, e
 _Avoid_: sender daemon, the CLI (when meaning the running process)
 
 **Receiver**:
-An iPad running the OpenDisplay app, reachable over Wi-Fi or USB, identified after `hello` by its install ID.
+An iPad running the OpenDisplay app, reachable over USB and identified after `hello` by its install ID.
 _Avoid_: device, iPad (when meaning the protocol peer), client
 
 **Controller**:
@@ -53,13 +53,13 @@ A Backend started by hand from the CLI rather than by the Controller. Detected a
 _Avoid_: rogue process, foreign session
 
 **Selection key**:
-The stable identity Sidecarchy stores for a chosen Receiver: its install ID over Wi-Fi, its UDID over USB, or — for receivers that advertise no install ID — a pinned address marked unverified.
-_Avoid_: device id (ambiguous with the transient usbmux handle), address (only the fallback)
+The stable identity Sidecarchy stores for a chosen Receiver: its USB UDID. Saved Wi-Fi selections from earlier versions require an explicit USB selection.
+_Avoid_: device id (ambiguous with the transient usbmux handle), address
 
 **Install ID**:
-The per-install UUID an OpenDisplay receiver advertises in mDNS TXT `id` and sends in `hello.id`. The only identity Sidecarchy verifies after connecting.
+The per-install UUID an OpenDisplay receiver sends in `hello.id`. The only identity Sidecarchy verifies after connecting.
 _Avoid_: device UUID, hello id
 
 **Transport**:
-The path to a receiver: Wi-Fi (plain TCP, mDNS-discovered) or USB (usbmuxd). A receiver may be reachable over both.
+The path to a receiver: USB through usbmuxd. Wi-Fi has been disabled since v0.1.2 until an [authenticated, encrypted transport exists](https://github.com/shuv1337/sidecarchy/issues/6).
 _Avoid_: connection type, mode

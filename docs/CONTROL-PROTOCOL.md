@@ -31,7 +31,7 @@ flushes every line, and `bye` before closing. Tracing goes to stderr only.
 
 | `type` | When | Fields |
 |---|---|---|
-| `hello` | First line on every connection | `proto` (1), `backend_version`, `pid`, `features` (transports only: `["wifi","usb"]`) |
+| `hello` | First line on every connection | `proto` (1), `backend_version`, `pid`, `features` (transports only: `["usb"]`) |
 | `state` | After `hello`, on every change, and in reply to `status` | see below |
 | `stats` | 1 Hz while a connection is open and the Session is `streaming`, `sleeping` or `retrying` | `fps`, `encode_ms`, `queue_bytes`, `phone` — each may be `null` |
 | `bye` | Last line before exit | `reason`, `last_error` |
@@ -39,12 +39,24 @@ flushes every line, and `bye` before closing. Tracing goes to stderr only.
 `stats.encode_ms` is reserved and currently always `null`. `stats.phone` is the
 receiver's most recent stats object, passed through.
 
+Sidecarchy requires protocol 1 and a `features` array that includes `"usb"` and
+does not include `"wifi"`. It ignores unrecognized feature names. The rule
+applies to both the executable's `--capabilities --json` output and the live
+`hello`. A failed executable probe blocks discovery and launch. Sidecarchy
+closes an incompatible live peer immediately and does not reconnect to it while
+the unit is active, letting its lease expire. Re-check after the unit exits.
+A live `hello` whose `features` is missing or not an array counts as an
+incompatible peer. Because the executable can change after the probe,
+Sidecarchy also passes `--usb-only` to every `--list` and launch: this backend
+accepts it, and Wi-Fi-capable releases (0.1.1 and earlier) reject it before
+doing any discovery or networking.
+
 ### `state`
 
 ```json
 {"type":"state","state":"streaming","since_ms":1790000000000,
- "receiver":{"transport":"wifi","name":"iPad","address":"192.0.2.10:9000",
-             "udid":null,"install_id":"…","protocol_version":3},
+ "receiver":{"transport":"usb","name":"iPad","address":null,
+             "udid":"00008101-0011223344556677","install_id":"…","protocol_version":3},
  "output":{"name":"OD-…","width":2732,"height":2048,"scale":2.0,
            "position":{"x":5120,"y":0}},
  "encoder":{"backend":"h264_nvenc","fps_target":30,"bitrate":18000000},
@@ -90,12 +102,12 @@ every Session (Controlled or plain), by `--recover`, and by the output tools
 Each prints exactly one JSON document on stdout.
 
 - `--capabilities --json` — the `hello` object, without starting a Session.
-- `--list --json` — `{"schema":1,"receivers":[…],"errors":{"wifi":…,"usb":…}}`.
+- `--list --json --usb-only` — `{"schema":1,"receivers":[…],"errors":{"wifi":…,"usb":…}}`.
   Exit 0 even when a transport failed; its error string is in `errors`.
   Row: `{transport, key, name, install_id|null, protocol_version|null,
   wifi{addresses, port, address}|null, usb{udid, paired_name}|null, known}`.
-  `key` is the install ID (Wi-Fi with a TXT id), `addr:<host:port>` (Wi-Fi
-  without), or `udid:<udid>` (USB). `usb.paired_name` is true when lockdown
+  Only USB rows are emitted; Wi-Fi fields are retained for schema compatibility.
+  `key` is `udid:<udid>`. `usb.paired_name` is true when lockdown
   returned a device name. `known` is true when the ledger or preferences have
   seen the install ID.
 - `--recover --json` — `{"schema":1,"removed":[…],"forgotten":[…],"skipped":[…]}`

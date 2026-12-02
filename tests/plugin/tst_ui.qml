@@ -33,7 +33,7 @@ Item {
     property bool scanning: false
     property var notice: null
     property var selection: null
-    property var backend: ({ phase: "ok", hello: { proto: 1, backend_version: "0.1.0", pid: 100, features: ["wifi", "usb"] } })
+    property var backend: ({ phase: "ok", hello: { proto: 1, backend_version: "0.1.2", pid: 100, features: ["usb"] } })
     property var settings: Model.normalizeSettings({})
     property string expectedId: ""
     property var terminalState: null
@@ -90,7 +90,7 @@ Item {
     expanded: true
     opened: true
     strings: fakeStrings
-    selection: ({ transport: "wifi", key: "ipad-a", name: "iPad A" })
+    selection: ({ transport: "usb", key: "udid:ipad-a", name: "iPad A" })
     receiverSettings: ({ position: "auto", scale: "auto", encoder: "auto", fps: 30, bitrate: "auto", showCursor: true })
     onSettingChanged: function(patch) {
       root.settingsPatchLog = root.settingsPatchLog.concat([patch])
@@ -108,15 +108,15 @@ Item {
     strings: fakeStrings
   }
 
-  function makeWifiRow(id, name, ambiguous) {
+  function makeUsbRow(id, name, ambiguous) {
     return {
-      transport: "wifi",
-      key: id,
+      transport: "usb",
+      key: "udid:" + id,
       name: name,
       install_id: id,
       protocol_version: 3,
-      wifi: { address: "192.0.2.10:9000", port: 9000, addresses: ["192.0.2.10"] },
-      usb: null,
+      wifi: null,
+      usb: { udid: id, paired_name: true },
       known: true,
       ambiguous: !!ambiguous
     }
@@ -182,7 +182,7 @@ Item {
       settingsPatchLog = []
       settingsBlock.opened = true
       settingsBlock.expanded = true
-      settingsBlock.selection = { transport: "wifi", key: "ipad-a", name: "iPad A" }
+      settingsBlock.selection = { transport: "usb", key: "udid:ipad-a", name: "iPad A" }
       settingsBlock.receiverSettings = { position: "auto", scale: "auto", encoder: "auto", fps: 30, bitrate: "auto", showCursor: true }
       assertEq("b2.init", settingsBlock.currentPositionValue, "auto")
 
@@ -192,13 +192,13 @@ Item {
       assertEq("b2.patchValue", settingsPatchLog[0].position, "left")
       settingsBlock.receiverSettings = { position: "left", scale: "auto", encoder: "auto", fps: 30, bitrate: "auto", showCursor: true }
 
-      settingsBlock.selection = { transport: "wifi", key: "ipad-b", name: "iPad B" }
+      settingsBlock.selection = { transport: "usb", key: "udid:ipad-b", name: "iPad B" }
       settingsBlock.receiverSettings = { position: "auto", scale: "auto", encoder: "auto", fps: 30, bitrate: "auto", showCursor: true }
       assertEq("b2.switchedB", settingsBlock.currentPositionValue, "auto")
 
       settingsBlock.selectPosition("right")
       assertEq("b2.selectedRight", settingsBlock.currentPositionValue, "right")
-      settingsBlock.selection = { transport: "wifi", key: "ipad-c", name: "iPad C" }
+      settingsBlock.selection = { transport: "usb", key: "udid:ipad-c", name: "iPad C" }
       settingsBlock.receiverSettings = { position: "auto", scale: "auto", encoder: "auto", fps: 30, bitrate: "auto", showCursor: true }
       assertEq("b2.switchedC", settingsBlock.currentPositionValue, "auto")
 
@@ -216,14 +216,14 @@ Item {
       const beforeFail = failures.length
       fakeService.stopUnresponsiveCalls = 0
       fakeService.notice = null
-      fakeService.selection = { transport: "wifi", key: "ipad-1", name: "iPad 1" }
+      fakeService.selection = { transport: "usb", key: "udid:ipad-1", name: "iPad 1" }
       fakeService.scan = {
         schema: 1,
         atMs: Date.now(),
         receivers: [
-          makeWifiRow("ipad-1", "iPad 1", false),
-          makeWifiRow("ipad-2", "iPad 2", false),
-          makeWifiRow("ipad-dup", "Dup iPad", true)
+          makeUsbRow("ipad-1", "iPad 1", false),
+          makeUsbRow("ipad-2", "iPad 2", false),
+          makeUsbRow("ipad-dup", "Dup iPad", true)
         ],
         errors: { wifi: null, usb: null }
       }
@@ -232,7 +232,7 @@ Item {
         type: "state",
         state: "streaming",
         since_ms: 1000,
-        receiver: { transport: "wifi", name: "iPad 1", address: "192.0.2.10:9000", udid: null, install_id: "ipad-1", protocol_version: 3 },
+        receiver: { transport: "usb", name: "iPad 1", address: null, udid: "ipad-1", install_id: "ipad-1", protocol_version: 3 },
         output: { name: "OD-1", width: 2732, height: 2048, scale: 2, position: { x: 2560, y: 0 } },
         encoder: { backend: "nvenc", fps_target: 30, bitrate: 18000000 },
         lease: { attached: true, grace_s: 30 },
@@ -271,9 +271,9 @@ Item {
       fakeService.phase = "idle"
       fakeService.notice = null
       assertEq("b3.ambiguousExcluded",
-        panel.cursorStops.some(function(s) { return s.id === "receiver:wifi:ipad-dup" }), false)
+        panel.cursorStops.some(function(s) { return s.id === "receiver:usb:udid:ipad-dup" }), false)
       panel.setCursorTo("receivers", 1, 0)
-      assertEq("b3.focusIpad2", panel.cursorStopId, "receiver:wifi:ipad-2")
+      assertEq("b3.focusIpad2", panel.cursorStopId, "receiver:usb:udid:ipad-2")
 
       fakeService.notice = {
         reason: "scan_failed",
@@ -288,24 +288,24 @@ Item {
         schema: 1,
         atMs: Date.now(),
         receivers: [
-          makeWifiRow("ipad-0", "iPad 0", false),
-          makeWifiRow("ipad-1", "iPad 1", false),
-          makeWifiRow("ipad-2", "iPad 2", false)
+          makeUsbRow("ipad-0", "iPad 0", false),
+          makeUsbRow("ipad-1", "iPad 1", false),
+          makeUsbRow("ipad-2", "iPad 2", false)
         ],
         errors: { wifi: null, usb: null }
       }
       assertEq("b3.preservedActive", panel.cursorActive, true)
-      assertEq("b3.preservedId", panel.cursorStopId, "receiver:wifi:ipad-2")
-      assertEq("b3.preservedStopId", panel.activeStop ? panel.activeStop.id : "", "receiver:wifi:ipad-2")
+      assertEq("b3.preservedId", panel.cursorStopId, "receiver:usb:udid:ipad-2")
+      assertEq("b3.preservedStopId", panel.activeStop ? panel.activeStop.id : "", "receiver:usb:udid:ipad-2")
       recordTest("b3_cursor_identity_and_disabled_guards", failures.length === beforeFail)
     } else if (stepIndex === 8) {
       // B4 step 1: populate 14 receivers in a 220px tall panel and step down
       const rows = []
-      for (let i = 0; i < 14; i++) rows.push(makeWifiRow("ipad-" + i, "iPad " + i, false))
+      for (let i = 0; i < 14; i++) rows.push(makeUsbRow("ipad-" + i, "iPad " + i, false))
       fakeService.phase = "idle"
       fakeService.session = null
       fakeService.notice = null
-      fakeService.selection = { transport: "wifi", key: "ipad-0", name: "iPad 0" }
+      fakeService.selection = { transport: "usb", key: "udid:ipad-0", name: "iPad 0" }
       fakeService.scan = { schema: 1, atMs: Date.now(), receivers: rows, errors: { wifi: null, usb: null } }
       panel.opened = false
       panel.opened = true

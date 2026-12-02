@@ -13,9 +13,10 @@ Original hardware target: Arch Linux, Hyprland 0.56.2, FFmpeg 9.
   numbered workspaces and distinguishes the built-in DRM panel from headless
   outputs using Hyprland's backend metadata. It passed 204 automated tests
   locally; SSH dropped before that revision could be verified on the ARM64 laptop.
-- No real iPad session was recorded in this 0.57.2 follow-up. Next: build on
-  the ARM64 laptop, rerun the live checks, then verify Wi-Fi video, rotation, touch, lock/wake with a
-  window on the iPad workspace, and clean disconnect.
+- No real iPad session was recorded in this 0.57.2 follow-up. The Wi-Fi video
+  check is superseded by USB-only acceptance in v0.1.2: verify USB video,
+  rotation, touch, lock/wake with a window on the iPad workspace, and clean
+  disconnect on the ARM64 laptop.
 
 ## Automated
 
@@ -189,7 +190,7 @@ The following live hardware and compositor checks remain pending on the ARM64
 laptop with Hyprland 0.57.2 and a physical iPad:
 
 - Live Hyprland 0.57.2 `omarchy-shell` panel interaction (mouse + full keyboard navigation, `Dropdown`, `ButtonGroup`, `ToggleSwitch`, RTL mirroring, `prefers-reduced-motion`).
-- Live physical iPad Wi-Fi and USB sessions via the panel (discovery, explicit selection, Connect, streaming telemetry, iPad lock/wake workspace restoration, retrying, Disconnect readback confirmation, crash recovery, and shell restart within/beyond the 30 s lease).
+- A physical iPad USB session on v0.1.2 via the panel (discovery, explicit selection, Connect, streaming telemetry, iPad lock/wake workspace restoration, retrying, Disconnect readback confirmation, crash recovery, and shell restart within/beyond the 30 s lease).
 - Fresh `makepkg -Csi` from `https://github.com/shuv1337/sidecarchy` followed by `omarchy plugin add` / `enable` / `bar put` / `remove`.
 
 ## v0.1.1 release prep
@@ -206,4 +207,49 @@ laptop with Hyprland 0.57.2 and a physical iPad:
   streaming panel and long-name notice were visually checked. The bar widget
   was rendered in an isolated Wayland compositor.
 - Push annotated `v0.1.1` on the merge commit to make the pinned source and
+  install commands available.
+
+## v0.1.2 release prep (USB only)
+
+Marketplace review of v0.1.1 flagged that Wi-Fi carries display frames and
+touch input in cleartext and that a failed USB connection could fall back to
+Wi-Fi. v0.1.2 removes Wi-Fi discovery, Wi-Fi sessions and that fallback;
+`--transport auto` now means USB.
+
+- PR #8 review round, from a clean `git archive HEAD` export: formatting,
+  strict locked Clippy, 199 Rust library tests passed (7 live tests ignored),
+  15 controlled integration tests passed, and the locked release build passed.
+  The fake `usbmuxd` advertises a USB and a network device. After a simulated
+  USB disconnect, it explicitly refuses each redial; the backend reports
+  `receiver_refused` after three USB refusals.
+- Node model/static checks passed 26/26, offscreen UI groups 4/4, and headless
+  controller tests 28/28 with all spawned processes reaped. The controller
+  rejected a Wi-Fi-capable executable before scanning, closed a legacy live
+  unit's socket and let its lease expire, and copied saved Wi-Fi settings only
+  after explicit selection of matching USB hardware without USB settings.
+- Qt 6 `qmllint` exited 0 on all 13 QML files with static warnings for dynamic
+  Omarchy properties. Omarchy manifest validation and `makepkg --printsrcinfo`
+  passed. The USB preview reproduced byte-for-byte.
+- Marketplace baseline v3 (`omacom/omarchy-plugin-marketplace` at `3366124`):
+  18 files scanned, `review-required`, zero findings, no automatic block.
+  Capabilities reported: privilege and package management in the README's
+  install/removal commands, user-service management, and remote source build
+  via `makepkg`.
+- Fix-check round: every `--list` and launch now passes `--usb-only`, which
+  0.1.1 rejects during argument parsing, so an executable replaced after the
+  capability probe cannot scan or launch. A live `hello` with missing or
+  malformed `features` is rejected once instead of retried. When a released
+  legacy unit exits, its leftover controller marker is cleared so the panel
+  shows the Wi-Fi-off notice rather than "shell was away". Clean export: fmt,
+  Clippy, 199 library + 15 controlled tests, release build, Node 26/26, UI 4/4,
+  headless controller 31/31 (reaped), Omarchy validation and `makepkg
+  --printsrcinfo` passed.
+- Known limit: the plugin remembers a rejected legacy unit only in memory. A
+  shell restart during the one-time 30 s upgrade window reconnects once and
+  restarts that grace period, so an already-running legacy Wi-Fi stream keeps
+  going to its receiver for another 30 s (repeated restarts less than 30 s
+  apart extend it further). No new Wi-Fi session can be launched. The marker
+  clear above applies only when the marker's PID is the rejected unit's.
+- Not yet run: a physical iPad session over USB on this revision.
+- Push annotated `v0.1.2` on the merge commit to make the pinned source and
   install commands available.

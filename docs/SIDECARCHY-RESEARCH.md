@@ -1,5 +1,7 @@
 # Sidecarchy: Omarchy plugin shipping research
 
+**Superseded: v0.1.2 is USB-only.**
+
 Research date: **2026-09-08, PDT (America/Los_Angeles)**. Research only: no plugin installation, enabling, shell reload, device session, build, publication, or system configuration changes were performed. Existing working-copy changes were preserved. This note is the only repository file added by this investigation.
 
 ## Conclusion

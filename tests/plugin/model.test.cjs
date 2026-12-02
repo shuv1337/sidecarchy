@@ -17,7 +17,7 @@ const usb = (udid = 'test-usb-serial', id = 'ipad-1') => ({
 })
 const selection = { transport: 'wifi', key: 'ipad-1', name: 'My iPad' }
 const list = (receivers, errors = { wifi: null, usb: null }) => JSON.stringify({ schema: 1, receivers, errors })
-const hello = (proto = 1) => ({ type: 'hello', proto, pid: 321, backend_version: '0.1.0', features: ['wifi', 'usb'] })
+const hello = (proto = 1) => ({ type: 'hello', proto, pid: 321, backend_version: '0.1.2', features: ['usb'] })
 const wire = (doc) => parseLine(JSON.stringify(doc))
 const line = (state, rest = {}) => wire({ type: 'state', state, ...rest })
 
@@ -116,10 +116,16 @@ test('unit exit evidence distinguishes clean exit, crash and collected or unconf
 })
 
 test('hello version and typed fields in state and stats are sanitized', () => {
-  assert.deepEqual(wire({ ...hello(), features: ['usb', 'fake', 'wifi', 'usb'], extra: true }), hello())
+  assert.deepEqual(wire({ ...hello(), features: ['usb', 'fake', 'wifi', 'usb'], extra: true }),
+    { ...hello(), features: ['wifi', 'usb'] })
   assert.equal(wire({ ...hello(), pid: 0 }), null)
   assert.equal(wire({ ...hello(), proto: '1' }), null)
-  assert.equal(wire({ ...hello(), features: {} }), null)
+  for (const features of [{}, 'usb', undefined]) {
+    const live = wire({ ...hello(), features })
+    assert.deepEqual(live, { ...hello(), features: [] }, JSON.stringify(features))
+    assert.equal(model.compatible(live), false)
+    assert.equal(classifyCapabilities({ exitCode: 0, stdout: JSON.stringify({ ...hello(), features }) }).phase, 'broken')
+  }
   const doc = line('retrying', {
     since_ms: -1, attempt: 3, next_retry_ms: 4000,
     receiver: { transport: 'usb', name: 'I\u202eP\x00ad', address: '--other', udid: 'udid-12', install_id: '%i', protocol_version: 3 },
@@ -151,6 +157,18 @@ test('capabilities classify failed start, timeout, malformed/overflow/nonzero, a
   assert.equal(classify(JSON.stringify(hello(0))), 'incompatible')
   assert.equal(classify(JSON.stringify(hello(2))), 'incompatible')
   assert.equal(classify(JSON.stringify(hello())), 'ok')
+})
+
+test('executable and live hello must advertise USB without Wi-Fi', () => {
+  for (const [features, allowed] of [
+    [['usb'], true], [['usb', 'future-feature'], true], [['wifi', 'usb'], false],
+    [['wifi'], false], [['future-feature'], false], [[], false]
+  ]) {
+    const doc = { ...hello(), features }
+    assert.equal(model.compatible(wire(doc)), allowed, JSON.stringify(features))
+    assert.equal(model.classifyCapabilities({ exitCode: 0, stdout: JSON.stringify(doc) }).phase,
+      allowed ? 'ok' : 'incompatible', JSON.stringify(features))
+  }
 })
 
 test('list is byte- and row-bounded, follows exact key forms, validates identities and sanitizes errors', () => {
@@ -193,31 +211,29 @@ test('recover trusts only exit 0 with a complete schema, or exit 10 for external
   })
 })
 
-test('launch is fixed systemd argv; Wi-Fi/USB identity, flags, auto options and settings match the CLI', () => {
+test('launch is fixed systemd argv; USB identity, flags, auto options and settings match the CLI', () => {
   const sockPath = '/run/user/1000/sidecarchy/control.sock'
   const systemd = ['systemd-run', '--user', '--unit=sidecarchy-session', '--collect',
     '-p', 'BindsTo=graphical-session.target', '-p', 'After=graphical-session.target', '-p', 'TimeoutStopSec=10', '--']
   const launch = (row, more = {}) => buildLaunchArgv({ backend: 'opendisplay-hypr', sockPath, row, ...more })
-  assert.deepEqual(launch(wifi()), [...systemd, 'opendisplay-hypr', `--control-socket=${sockPath}`, '--transport=wifi',
-    '--host=192.0.2.4:9000', '--expect-id=ipad-1', '--encoder=auto', '--fps=30'])
+  assert.equal(launch(wifi()), null)
   assert.deepEqual(launch(usb(), {
     backend: '/opt/backend', receiverSettings: { position: 'above', scale: 2, encoder: 'x264',
       fps: 24, bitrate: 8000000, showCursor: false }
-  }), [...systemd, '/opt/backend', `--control-socket=${sockPath}`, '--transport=usb',
+  }), [...systemd, '/opt/backend', `--control-socket=${sockPath}`, '--usb-only', '--transport=usb',
     '--usb-udid=test-usb-serial', '--expect-id=ipad-1', '--position=above', '--scale=2',
     '--encoder=x264', '--fps=24', '--bitrate=8000000', '--hidden-cursor'])
-  assert.ok(launch(wifi(), { receiverSettings: { fps: '60' } }).includes('--fps=60'))
-  assert.equal(launch(wifi(), { receiverSettings: { fps: 120 } }), null)
+  assert.ok(launch(usb(), { receiverSettings: { fps: '60' } }).includes('--fps=60'))
+  assert.equal(launch(usb(), { receiverSettings: { fps: 120 } }), null)
   assert.ok(!launch(usb('valid-UDID', null)).some((arg) => arg.startsWith('--expect-id=')))
-  assert.ok(!launch(wifi('addr:192.0.2.4:9000')).some((arg) => arg.startsWith('--expect-id=')))
   for (const more of [{ backend: 'other' }, { backend: '/tmp/%n' }, { sockPath: '/tmp/$HI' },
     { sockPath: '/' + 'x'.repeat(107) }, { receiverSettings: { fps: '24 --source=testpattern' } },
     { receiverSettings: { position: '%n' } }, { receiverSettings: { encoder: '--user' } }])
-    assert.equal(launch(wifi(), more), null)
+    assert.equal(launch(usb(), more), null)
   assert.equal(launch(wifi('id', 'evil.test:9000 --bad')), null)
   assert.equal(launch(wifi('id', '[fe80::1234%wlan0]:9000')), null)
   assert.equal(launch(usb('-leading-dash')), null)
-  assert.equal(launch({ ...wifi(), ambiguous: true }), null)
+  assert.equal(launch({ ...usb(), ambiguous: true }), null)
 })
 
 test('inline write retains unknown keys, constrains settings, and keeps active selection even when oldest', () => {

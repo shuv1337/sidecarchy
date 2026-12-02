@@ -7,8 +7,10 @@
 //! TCP `port` on the device. Listen uses a separate long-lived socket.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::Cursor;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use plist::{Dictionary, Value};
@@ -204,8 +206,25 @@ async fn read_message(stream: &mut UnixStream) -> Result<Dictionary, UsbmuxError
     decode_plist_body(&body)
 }
 
+// Honor a local usbmuxd socket override, never a TCP daemon address.
+fn local_socket_path() -> PathBuf {
+    std::env::var_os("USBMUXD_SOCKET_ADDRESS")
+        .as_deref()
+        .and_then(local_socket_override)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(SOCKET_PATH))
+}
+
+fn local_socket_override(address: &OsStr) -> Option<&Path> {
+    let bytes = address.as_bytes();
+    let path = Path::new(OsStr::from_bytes(
+        bytes.strip_prefix(b"UNIX:").unwrap_or(bytes),
+    ));
+    path.is_absolute().then_some(path)
+}
+
 pub async fn list_devices() -> Result<Vec<UsbmuxDevice>, UsbmuxError> {
-    list_devices_at(Path::new(SOCKET_PATH)).await
+    list_devices_at(&local_socket_path()).await
 }
 
 pub async fn list_devices_at(path: &Path) -> Result<Vec<UsbmuxDevice>, UsbmuxError> {
@@ -231,7 +250,7 @@ pub async fn list_devices_at(path: &Path) -> Result<Vec<UsbmuxDevice>, UsbmuxErr
 
 /// Connect to `port` on `device_id`. On success the socket is a raw byte pipe.
 pub async fn connect(device_id: u32, port: u16) -> Result<UnixStream, UsbmuxError> {
-    connect_at(Path::new(SOCKET_PATH), device_id, port).await
+    connect_at(&local_socket_path(), device_id, port).await
 }
 
 pub async fn connect_at(path: &Path, device_id: u32, port: u16) -> Result<UnixStream, UsbmuxError> {
@@ -376,6 +395,20 @@ fn handle_listen_message(msg: &Dictionary, devices: &mut BTreeMap<u32, UsbmuxDev
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_override_accepts_only_absolute_unix_paths() {
+        let path = Some(Path::new("/tmp/test-usbmuxd"));
+        for (address, expected) in [
+            ("/tmp/test-usbmuxd", path),
+            ("UNIX:/tmp/test-usbmuxd", path),
+            ("127.0.0.1:27015", None),
+            ("relative/usbmuxd", None),
+            ("UNIX:relative/usbmuxd", None),
+        ] {
+            assert_eq!(local_socket_override(OsStr::new(address)), expected);
+        }
+    }
 
     #[test]
     fn port_9000_is_big_endian_swapped() {

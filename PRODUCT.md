@@ -12,7 +12,7 @@ Primary task on any screen: connect the pre-selected iPad in one click. Secondar
 
 ## Product Purpose
 
-Sidecarchy is the Omarchy plugin (bar widget + panel + controller) that drives the native `opendisplay-hypr` Backend: it discovers OpenDisplay receivers over Wi-Fi and USB, lets the user select one explicitly, starts and stops a streaming Session, and reports the Session's true state. Success is a Session that starts in one click, survives a shell restart, and never leaves a stray virtual output behind — with a UI that never claims more than the Backend has confirmed.
+Sidecarchy is the Omarchy plugin (bar widget + panel + controller) that drives the native `opendisplay-hypr` Backend: it discovers OpenDisplay receivers over USB, lets the user select one explicitly, starts and stops a streaming Session, and reports the Session's true state. Success is a Session that starts in one click, survives a shell restart, and never leaves a stray virtual output behind — with a UI that never claims more than the Backend has confirmed.
 
 ## Brand Personality
 

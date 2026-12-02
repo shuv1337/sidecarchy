@@ -55,7 +55,7 @@
   "notice.incompatible.body": "This backend does not support the required USB-only control protocol. Update opendisplay-hypr to 0.1.2.",
   "notice.incompatible.versions": "opendisplay-hypr %1 speaks protocol %2. Sidecarchy needs protocol %3.",
   "notice.legacy_session.title": "An older Sidecarchy session is still running",
-  "notice.legacy_session.body": "A session started by an older Sidecarchy version that allowed Wi-Fi is still running. Sidecarchy released it, and it stops within 30 seconds. Then re-check and connect over USB.",
+  "notice.legacy_session.body": "A session started by an older Sidecarchy version that allowed Wi-Fi is still running. Sidecarchy released it, and it stops 30 seconds after its last connection closes. Then re-check and connect over USB.",
   "notice.unit_check_failed.title": "Could not check the session unit",
   "notice.unit_check_failed.body": "Sidecarchy could not query the systemd user manager. Check the logs before trying again.",
   "notice.external.title": "External session running",

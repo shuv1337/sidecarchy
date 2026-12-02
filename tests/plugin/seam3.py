@@ -259,22 +259,29 @@ class ControllerTests(unittest.TestCase):
         launched = await_value(lambda: rig.events("systemd-run"), "USB launch after expiry")
         self.assertIn("--transport=usb", launched[0])
 
-    def test_released_legacy_unit_with_old_marker_lands_on_wifi_disabled_notice(self):
+    def test_released_legacy_unit_clears_only_its_own_marker(self):
         selection = dict(transport="wifi", key="test-install", name="Test iPad")
-        rig = self.rig(entry=dict(selection=selection, receiverSettings=[]),
-                       live_features=["wifi", "usb"], grace=2.5).start_server()
-        rig.marker.parent.mkdir(mode=0o700, exist_ok=True)
-        rig.marker.write_text(json.dumps(dict(schema=1, pid=rig.server.pid,
-                                              startedMs=int(time.time() * 1000) - 5000, expectedId="test-install")))
-        rig.start_shell()
-        rig.wait_status("incompatible", reason="legacy_session")
-        await_value(lambda: rig.events("lease-expired-offline"), "legacy unit lease expiry")
-        rig.harness("recheck")
-        doc = rig.wait_status("idle", reason="not_found")
-        self.assertEqual(doc["notice"]["titleKey"], "notice.wifi_disabled.title")
-        await_value(lambda: not rig.marker.exists(), "legacy marker removed")
-        self.assertEqual(len(rig.events("accept")), 1)
-        self.assertEqual(rig.events("systemd-run"), [])
+        for own in (True, False):
+            with self.subTest(marker_from_rejected_unit=own):
+                rig = self.rig(entry=dict(selection=selection, receiverSettings=[]),
+                               live_features=["wifi", "usb"], grace=2.5).start_server()
+                rig.marker.parent.mkdir(mode=0o700, exist_ok=True)
+                pid = rig.server.pid if own else 4190001
+                rig.marker.write_text(json.dumps(dict(schema=1, pid=pid, startedMs=int(time.time() * 1000) - 5000,
+                                                      expectedId="test-install")))
+                rig.start_shell()
+                rig.wait_status("incompatible", reason="legacy_session")
+                await_value(lambda: rig.events("lease-expired-offline"), "legacy unit lease expiry")
+                rig.harness("recheck")
+                if own:
+                    doc = rig.wait_status("idle", reason="not_found")
+                    self.assertEqual(doc["notice"]["titleKey"], "notice.wifi_disabled.title")
+                    await_value(lambda: not rig.marker.exists(), "legacy marker removed")
+                else:
+                    # An earlier USB session's marker still reports that it ended while the shell was away.
+                    rig.wait_status("ended", reason="shell_was_away")
+                self.assertEqual(len(rig.events("accept")), 1)
+                self.assertEqual(rig.events("systemd-run"), [])
 
     def test_malformed_live_hello_features_are_rejected_once(self):
         rig = self.rig(live_features="usb").start_server().start_shell()

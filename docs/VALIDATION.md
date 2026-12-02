@@ -246,7 +246,10 @@ Wi-Fi. v0.1.2 removes Wi-Fi discovery, Wi-Fi sessions and that fallback;
   --printsrcinfo` passed.
 - Known limit: the plugin remembers a rejected legacy unit only in memory. A
   shell restart during the one-time 30 s upgrade window reconnects once and
-  restarts that grace period; no video reaches the plugin.
+  restarts that grace period, so an already-running legacy Wi-Fi stream keeps
+  going to its receiver for another 30 s (repeated restarts less than 30 s
+  apart extend it further). No new Wi-Fi session can be launched. The marker
+  clear above applies only when the marker's PID is the rejected unit's.
 - Not yet run: a physical iPad session over USB on this revision.
 - Push annotated `v0.1.2` on the merge commit to make the pinned source and
   install commands available.

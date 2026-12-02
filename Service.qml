@@ -46,6 +46,7 @@ Item {
   property string managedBackend: ""
   property string probedBackend: ""
   property bool rejectedUnit: false
+  property int rejectedPid: 0
   property bool hadHello: false
   property bool handshake: false
   property int sessionPid: 0
@@ -240,8 +241,9 @@ Item {
             maybePanelScan()
           } else if (status === "inactive") {
             // A released legacy unit left its own marker; it did not end while the shell was away.
-            if (rejectedUnit) clearControllerMarker()
+            if (rejectedUnit && startupMarker && startupMarker.pid === rejectedPid) clearControllerMarker()
             rejectedUnit = false
+            rejectedPid = 0
             autoRecover("startup", previousEnd)
           } else unitUnavailable()
         })
@@ -536,11 +538,13 @@ Item {
       if (!Model.compatible(doc)) {
         // Stop reading this peer immediately; unload it outside readyRead.
         const rejectedGeneration = ++socketGeneration
+        const rejectedPid = doc.pid
         Qt.callLater(function() {
           if (!root.isGeneration(rejectedGeneration)) return
           root.dropSocket()
           root.resetSession(false)
           root.rejectedUnit = true
+          root.rejectedPid = rejectedPid
           root.reportRejectedUnit()
         })
         return

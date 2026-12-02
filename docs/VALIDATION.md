@@ -207,3 +207,23 @@ laptop with Hyprland 0.57.2 and a physical iPad:
   was rendered in an isolated Wayland compositor.
 - Push annotated `v0.1.1` on the merge commit to make the pinned source and
   install commands available.
+
+## v0.1.2 release prep (USB only)
+
+Marketplace review of v0.1.1 flagged that Wi-Fi carries display frames and
+touch input in cleartext and that a failed USB connection could fall back to
+Wi-Fi. v0.1.2 removes Wi-Fi discovery, Wi-Fi sessions and that fallback;
+`--transport auto` now means USB.
+
+- Clean-archive checks for PR #8: formatting, strict locked Clippy, 198 Rust
+  library tests (7 live tests ignored), 15 controlled integration tests, and
+  a locked release build. The integration tests run the compiled backend
+  against an isolated fake `usbmuxd` that advertises one USB and one network
+  device, and confirm that discovery and sessions use only the USB device.
+- Node model/static checks passed 25/25, offscreen UI groups 4/4, and headless
+  controller tests 25/25 with no leftover processes. Omarchy manifest
+  validation and `makepkg --printsrcinfo` passed.
+- The preview fixture now shows a USB session.
+- Not yet run: a physical iPad session over USB on this revision.
+- Push annotated `v0.1.2` on the merge commit to make the pinned source and
+  install commands available.

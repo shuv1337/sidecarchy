@@ -357,7 +357,7 @@ fn list_json_is_one_schema_tagged_document() {
     let dir = tempfile::tempdir().unwrap();
     let _mux = FakeMux::start(dir.path().join("usb.sock"), None, 0);
     let output = Backend::command(dir.path())
-        .args(["--list", "--json"])
+        .args(["--list", "--json", "--usb-only"])
         .output()
         .unwrap();
     // A failed transport is reported in `errors`, not the exit code.

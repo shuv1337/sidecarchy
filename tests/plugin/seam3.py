@@ -93,7 +93,7 @@ class Rig:
                                                "--property=ExecMainStatus", "sidecarchy-session"])
 
     def calls(self, verb):
-        return self.events("backend").count([verb, "--json"])
+        return sum(1 for args in self.events("backend") if args[:2] == [verb, "--json"])
 
     def spawn(self, *argv):
         with self.log.open("ab") as log:
@@ -259,6 +259,47 @@ class ControllerTests(unittest.TestCase):
         launched = await_value(lambda: rig.events("systemd-run"), "USB launch after expiry")
         self.assertIn("--transport=usb", launched[0])
 
+    def test_released_legacy_unit_with_old_marker_lands_on_wifi_disabled_notice(self):
+        selection = dict(transport="wifi", key="test-install", name="Test iPad")
+        rig = self.rig(entry=dict(selection=selection, receiverSettings=[]),
+                       live_features=["wifi", "usb"], grace=2.5).start_server()
+        rig.marker.parent.mkdir(mode=0o700, exist_ok=True)
+        rig.marker.write_text(json.dumps(dict(schema=1, pid=rig.server.pid,
+                                              startedMs=int(time.time() * 1000) - 5000, expectedId="test-install")))
+        rig.start_shell()
+        rig.wait_status("incompatible", reason="legacy_session")
+        await_value(lambda: rig.events("lease-expired-offline"), "legacy unit lease expiry")
+        rig.harness("recheck")
+        doc = rig.wait_status("idle", reason="not_found")
+        self.assertEqual(doc["notice"]["titleKey"], "notice.wifi_disabled.title")
+        await_value(lambda: not rig.marker.exists(), "legacy marker removed")
+        self.assertEqual(len(rig.events("accept")), 1)
+        self.assertEqual(rig.events("systemd-run"), [])
+
+    def test_malformed_live_hello_features_are_rejected_once(self):
+        rig = self.rig(live_features="usb").start_server().start_shell()
+        rig.wait_status("incompatible", reason="legacy_session")
+        await_value(lambda: rig.events("peer-closed"), "malformed peer released")
+        time.sleep(1.5)
+        self.assertEqual(len(rig.events("accept")), 1)
+        self.assertEqual(rig.status()["phase"], "incompatible")
+
+    def test_executable_downgraded_after_probe_cannot_scan_or_launch(self):
+        rig = self.rig().start_shell()
+        rig.wait_status("idle")
+        rig.ipc("rescan")
+        await_value(lambda: rig.calls("--list") == 1 and rig.status().get("scan", {}).get("count") == 1, "USB scan")
+        rig.update(caps_features=["wifi", "usb"])
+        rig.ipc("rescan")
+        rig.wait_status("idle", reason="scan_failed")
+        self.assertEqual(rig.ipc("connect"), "ok")
+        await_value(lambda: rig.calls("--list") == 3, "connect scan attempt")
+        rig.wait_status("idle")
+        self.assertEqual(rig.calls("--capabilities"), 1)
+        self.assertTrue(all(args == ["--list", "--json", "--usb-only"]
+                            for args in rig.events("backend") if args[:1] == ["--list"]))
+        self.assertEqual(rig.events("systemd-run"), [])
+
     def test_initial_failed_connect_and_peer_close_then_failed_reconnect(self):
         rig = self.rig()
         rig.write("unit", "active")
@@ -345,7 +386,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(launched, [
             "--user", "--unit=sidecarchy-session", "--collect", "-p", "BindsTo=graphical-session.target",
             "-p", "After=graphical-session.target", "-p", "TimeoutStopSec=10", "--", "opendisplay-hypr",
-            f"--control-socket={rig.path}/sidecarchy/control.sock", "--transport=usb", "--usb-udid=test-usb",
+            f"--control-socket={rig.path}/sidecarchy/control.sock", "--usb-only", "--transport=usb", "--usb-udid=test-usb",
             "--expect-id=test-install", "--position=left", "--scale=2", "--encoder=x264", "--fps=24",
             "--bitrate=12000000", "--hidden-cursor",
         ])

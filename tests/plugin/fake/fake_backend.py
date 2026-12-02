@@ -67,7 +67,13 @@ def backend(args):
             print("x" * 150000, flush=True)
             time.sleep(60)
         return emit(hello(settings.get("proto", 1), settings.get("caps_features")))
-    if args == ["--list", "--json"]:
+    if args[:2] == ["--list", "--json"]:
+        if "wifi" in (settings.get("caps_features") or []):
+            # A Wi-Fi-capable (0.1.1) binary rejects --usb-only during argument parsing.
+            print("error: unexpected argument '--usb-only' found", file=sys.stderr)
+            return 2
+        if args != ["--list", "--json", "--usb-only"]:
+            raise SystemExit(f"unexpected backend arguments: {args}")
         if settings.get("scan_gate"):
             event("scan-blocked", None)
             if not wait_for_gate(STAGING / "scan-release", 7):

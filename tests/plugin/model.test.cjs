@@ -120,7 +120,12 @@ test('hello version and typed fields in state and stats are sanitized', () => {
     { ...hello(), features: ['wifi', 'usb'] })
   assert.equal(wire({ ...hello(), pid: 0 }), null)
   assert.equal(wire({ ...hello(), proto: '1' }), null)
-  assert.equal(wire({ ...hello(), features: {} }), null)
+  for (const features of [{}, 'usb', undefined]) {
+    const live = wire({ ...hello(), features })
+    assert.deepEqual(live, { ...hello(), features: [] }, JSON.stringify(features))
+    assert.equal(model.compatible(live), false)
+    assert.equal(classifyCapabilities({ exitCode: 0, stdout: JSON.stringify({ ...hello(), features }) }).phase, 'broken')
+  }
   const doc = line('retrying', {
     since_ms: -1, attempt: 3, next_retry_ms: 4000,
     receiver: { transport: 'usb', name: 'I\u202eP\x00ad', address: '--other', udid: 'udid-12', install_id: '%i', protocol_version: 3 },
@@ -215,7 +220,7 @@ test('launch is fixed systemd argv; USB identity, flags, auto options and settin
   assert.deepEqual(launch(usb(), {
     backend: '/opt/backend', receiverSettings: { position: 'above', scale: 2, encoder: 'x264',
       fps: 24, bitrate: 8000000, showCursor: false }
-  }), [...systemd, '/opt/backend', `--control-socket=${sockPath}`, '--transport=usb',
+  }), [...systemd, '/opt/backend', `--control-socket=${sockPath}`, '--usb-only', '--transport=usb',
     '--usb-udid=test-usb-serial', '--expect-id=ipad-1', '--position=above', '--scale=2',
     '--encoder=x264', '--fps=24', '--bitrate=8000000', '--hidden-cursor'])
   assert.ok(launch(usb(), { receiverSettings: { fps: '60' } }).includes('--fps=60'))

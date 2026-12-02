@@ -235,6 +235,18 @@ Wi-Fi. v0.1.2 removes Wi-Fi discovery, Wi-Fi sessions and that fallback;
   Capabilities reported: privilege and package management in the README's
   install/removal commands, user-service management, and remote source build
   via `makepkg`.
+- Fix-check round: every `--list` and launch now passes `--usb-only`, which
+  0.1.1 rejects during argument parsing, so an executable replaced after the
+  capability probe cannot scan or launch. A live `hello` with missing or
+  malformed `features` is rejected once instead of retried. When a released
+  legacy unit exits, its leftover controller marker is cleared so the panel
+  shows the Wi-Fi-off notice rather than "shell was away". Clean export: fmt,
+  Clippy, 199 library + 15 controlled tests, release build, Node 26/26, UI 4/4,
+  headless controller 31/31 (reaped), Omarchy validation and `makepkg
+  --printsrcinfo` passed.
+- Known limit: the plugin remembers a rejected legacy unit only in memory. A
+  shell restart during the one-time 30 s upgrade window reconnects once and
+  restarts that grace period; no video reaches the plugin.
 - Not yet run: a physical iPad session over USB on this revision.
 - Push annotated `v0.1.2` on the merge commit to make the pinned source and
   install commands available.

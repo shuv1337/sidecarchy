@@ -36,6 +36,11 @@ pub struct Config {
     #[arg(long)]
     pub list: bool,
 
+    /// Require a USB-only backend. This build is always USB-only; Wi-Fi-capable
+    /// releases (0.1.1 and earlier) reject the flag before doing any work.
+    #[arg(long)]
+    pub usb_only: bool,
+
     /// Create an output without starting a receiver session, for example 2732x2048@2.
     #[arg(long)]
     pub dry_output: Option<String>,

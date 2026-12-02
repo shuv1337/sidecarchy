@@ -45,6 +45,11 @@ applies to both the executable's `--capabilities --json` output and the live
 `hello`. A failed executable probe blocks discovery and launch. Sidecarchy
 closes an incompatible live peer immediately and does not reconnect to it while
 the unit is active, letting its lease expire. Re-check after the unit exits.
+A live `hello` whose `features` is missing or not an array counts as an
+incompatible peer. Because the executable can change after the probe,
+Sidecarchy also passes `--usb-only` to every `--list` and launch: this backend
+accepts it, and Wi-Fi-capable releases (0.1.1 and earlier) reject it before
+doing any discovery or networking.
 
 ### `state`
 
@@ -97,7 +102,7 @@ every Session (Controlled or plain), by `--recover`, and by the output tools
 Each prints exactly one JSON document on stdout.
 
 - `--capabilities --json` — the `hello` object, without starting a Session.
-- `--list --json` — `{"schema":1,"receivers":[…],"errors":{"wifi":…,"usb":…}}`.
+- `--list --json --usb-only` — `{"schema":1,"receivers":[…],"errors":{"wifi":…,"usb":…}}`.
   Exit 0 even when a transport failed; its error string is in `errors`.
   Row: `{transport, key, name, install_id|null, protocol_version|null,
   wifi{addresses, port, address}|null, usb{udid, paired_name}|null, known}`.

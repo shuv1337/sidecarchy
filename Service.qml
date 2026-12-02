@@ -192,7 +192,7 @@ Item {
 
   function reportRejectedUnit() {
     phase = "incompatible"
-    notice = condition("legacy_session", "urgent", ["recheck", "copyCommand", "openLogs"], null, upgradeCommand)
+    notice = condition("legacy_session", "urgent", ["recheck", "openLogs"])
     scanOnProbe = false
   }
 
@@ -239,6 +239,8 @@ Item {
             startAttach()
             maybePanelScan()
           } else if (status === "inactive") {
+            // A released legacy unit left its own marker; it did not end while the shell was away.
+            if (rejectedUnit) clearControllerMarker()
             rejectedUnit = false
             autoRecover("startup", previousEnd)
           } else unitUnavailable()
@@ -337,7 +339,7 @@ Item {
     }
     if (command !== Model.DEFAULT_BACKEND && !TextSafety.validateBackendPath(command)) return
     scanning = true
-    listing.run([command, "--list", "--json"], 8000, Model.MAX_LIST_BYTES, function(result) {
+    listing.run([command, "--list", "--json", "--usb-only"], 8000, Model.MAX_LIST_BYTES, function(result) {
       var parsed = result.exitCode === 0 && !result.overflow && !result.timedOut ? Model.parseList(result.stdout) : null
       if (parsed) {
         // The list schema still permits Wi-Fi rows; only USB is selectable.

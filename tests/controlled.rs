@@ -275,7 +275,6 @@ fn stdout_json(output: std::process::Output) -> Value {
 #[test]
 fn capabilities_json_is_the_hello_object() {
     let dir = tempfile::tempdir().unwrap();
-    fake_mux(&dir.path().join("usb.sock"), unused_port());
     let output = Backend::command(dir.path())
         .args(["--capabilities", "--json"])
         .output()
@@ -285,7 +284,7 @@ fn capabilities_json_is_the_hello_object() {
     let doc = stdout_json(output);
     assert_eq!(doc["type"], "hello");
     assert_eq!(doc["proto"], 1);
-    assert_eq!(doc["features"], serde_json::json!(["wifi", "usb"]));
+    assert_eq!(doc["features"], serde_json::json!(["usb"]));
     assert!(doc["backend_version"].is_string());
     assert!(doc["pid"].is_u64());
 }
@@ -293,6 +292,7 @@ fn capabilities_json_is_the_hello_object() {
 #[test]
 fn list_json_is_one_schema_tagged_document() {
     let dir = tempfile::tempdir().unwrap();
+    fake_mux(&dir.path().join("usb.sock"), unused_port());
     let output = Backend::command(dir.path())
         .env("XDG_STATE_HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path())

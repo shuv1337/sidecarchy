@@ -630,12 +630,13 @@ fn control_socket_emits_pure_ascii_json_lines() {
 #[test]
 fn network_arguments_do_not_open_a_plaintext_connection() {
     let dir = tempfile::tempdir().unwrap();
-    for args in [
-        &["--transport", "wifi"][..],
-        &["--host", "127.0.0.1:9000"][..],
+    for (args, code) in [
+        (&["--transport", "wifi"][..], 1),
+        (&["--host", "127.0.0.1"][..], 2),
+        (&["--transport", "usb", "--host", "127.0.0.1"][..], 1),
     ] {
         let output = Backend::command(dir.path()).args(args).output().unwrap();
-        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.status.code(), Some(code));
     }
 }
 

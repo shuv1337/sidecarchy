@@ -8,7 +8,9 @@ use opendisplay_hypr::compositor::Compositor;
 use opendisplay_hypr::compositor::hypr::HyprCompositor;
 use opendisplay_hypr::compositor::hypr::OutputGuard;
 use opendisplay_hypr::compositor::hypr::layout::{LayoutPrefs, PanelSize, plan};
-use opendisplay_hypr::config::{Command, Config, CtlVerb, DevicePreferences, MarkerVerb};
+use opendisplay_hypr::config::{
+    Command, Config, CtlVerb, DevicePreferences, MarkerVerb, TransportKind,
+};
 use opendisplay_hypr::control::{
     self, ControlServer, CtlAction, EndedReason, LockError, MarkerAction, PublicState,
     ReceiverInfo, SessionLock, Status, StopCause,
@@ -22,7 +24,7 @@ use opendisplay_hypr::session::{
 };
 use opendisplay_hypr::source::TestPatternHandler;
 use opendisplay_hypr::state::{ManagedOutput, StateStore};
-use opendisplay_hypr::transport::{self, APP_PORT};
+use opendisplay_hypr::transport::{self, APP_PORT, tls::WifiTls};
 use opendisplay_hypr::wire::Hello;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -137,7 +139,38 @@ async fn run(config: Config) -> Result<u8> {
     {
         bail!("the only synthetic source is testpattern");
     }
-    run_session(&config).await
+    let wifi = build_wifi(&config)?;
+    run_session(&config, wifi.as_ref()).await
+}
+
+fn build_wifi(config: &Config) -> Result<Option<WifiTls>> {
+    match config.transport {
+        TransportKind::Usb => {
+            anyhow::ensure!(
+                config.host.is_none(),
+                "network settings require explicit --transport wifi"
+            );
+            Ok(None)
+        }
+        TransportKind::Wifi => {
+            let (Some(host), Some(ca), Some(cert), Some(key)) = (
+                config.host.as_deref(),
+                config.wifi_ca.as_deref(),
+                config.wifi_client_cert.as_deref(),
+                config.wifi_client_key.as_deref(),
+            ) else {
+                bail!(
+                    "--transport wifi requires --host, --wifi-ca, --wifi-client-cert and --wifi-client-key"
+                );
+            };
+            anyhow::ensure!(
+                config.usb_udid.is_none(),
+                "USB device selection is not valid for Wi-Fi"
+            );
+            anyhow::ensure!(config.port != 0, "Wi-Fi port must not be zero");
+            WifiTls::load(host, config.port, ca, cert, key).map(Some)
+        }
+    }
 }
 
 /// How a session loop finished without an internal error.
@@ -150,7 +183,7 @@ enum Outcome {
     },
 }
 
-async fn run_session(config: &Config) -> Result<u8> {
+async fn run_session(config: &Config, wifi: Option<&WifiTls>) -> Result<u8> {
     // The lock comes first: before the stale-socket unlink, the sweep, and
     // any output.
     let lock = acquire_lock()?;
@@ -161,7 +194,7 @@ async fn run_session(config: &Config) -> Result<u8> {
     };
     spawn_signal_task(status.clone());
 
-    let outcome = session_body(config, &status).await;
+    let outcome = session_body(config, wifi, &status).await;
     let (reason, last_error, code) = match &outcome {
         Ok(Outcome::Stopped(StopCause::LeaseExpired)) => (EndedReason::LeaseExpired, None, 0),
         Ok(Outcome::Stopped(_)) => (EndedReason::Stopped, None, 0),
@@ -204,12 +237,12 @@ async fn run_session(config: &Config) -> Result<u8> {
     Ok(code)
 }
 
-async fn session_body(config: &Config, status: &Status) -> Result<Outcome> {
+async fn session_body(config: &Config, wifi: Option<&WifiTls>, status: &Status) -> Result<Outcome> {
     if config.source.as_deref() == Some("testpattern") {
         let bitrate = config.bitrate.unwrap_or(18_000_000);
         let handler = TestPatternHandler::new(config.encoder, config.fps, bitrate);
         let mut handler = Observed::new(handler, status.clone(), config);
-        let result = run_session_loop(config, &mut handler, status).await;
+        let result = run_session_loop(config, wifi, &mut handler, status).await;
         status.set_state(PublicState::Stopping);
         return result;
     }
@@ -223,7 +256,7 @@ async fn session_body(config: &Config, status: &Status) -> Result<Outcome> {
             .await
             .context(ExitHint(EXIT_CANNOT_START, "could not start the session"))?;
     let mut handler = Observed::new(handler, status.clone(), config);
-    let result = run_session_loop(config, &mut handler, status).await;
+    let result = run_session_loop(config, wifi, &mut handler, status).await;
     status.set_state(PublicState::Stopping);
     handler.on_writer(None);
     // Disconnect is only reported once the output is confirmed gone.
@@ -260,7 +293,18 @@ fn spawn_signal_task(status: Status) {
 
 fn receiver_info(config: &Config) -> ReceiverInfo {
     ReceiverInfo {
-        transport: "usb".to_owned(),
+        transport: match config.transport {
+            TransportKind::Wifi => "wifi",
+            TransportKind::Usb => "usb",
+        }
+        .to_owned(),
+        address: config.host.as_deref().map(|host| {
+            if host.contains(':') {
+                format!("[{host}]:{}", config.port)
+            } else {
+                format!("{host}:{}", config.port)
+            }
+        }),
         udid: config.usb_udid.clone(),
         ..ReceiverInfo::default()
     }
@@ -521,7 +565,12 @@ async fn run_output_tool(config: &Config) -> Result<()> {
     action.and(cleanup)
 }
 
-async fn run_session_loop<H>(config: &Config, handler: &mut H, status: &Status) -> Result<Outcome>
+async fn run_session_loop<H>(
+    config: &Config,
+    wifi: Option<&WifiTls>,
+    handler: &mut H,
+    status: &Status,
+) -> Result<Outcome>
 where
     H: SessionHandler,
 {
@@ -536,7 +585,7 @@ where
     status.set_state(PublicState::Connecting);
     loop {
         let dial = tokio::select! {
-            value = dial_once(config) => value,
+            value = dial_once(config, wifi) => value,
             cause = status.stop_requested() => {
                 session.cancel(Instant::now());
                 return Ok(Outcome::Stopped(cause));
@@ -550,6 +599,9 @@ where
                     cause
                         .downcast_ref::<transport::UsbmuxError>()
                         .is_some_and(transport::UsbmuxError::is_refused)
+                        || cause
+                            .downcast_ref::<transport::DialError>()
+                            .is_some_and(transport::DialError::is_refused)
                 });
                 let ended = session.note_dial_failure(refused, Instant::now());
                 if let Some(reason) = ended {
@@ -611,7 +663,14 @@ where
     }
 }
 
-async fn dial_once(config: &Config) -> Result<(BoxStream, Option<UsbIdentity>)> {
+async fn dial_once(
+    config: &Config,
+    wifi: Option<&WifiTls>,
+) -> Result<(BoxStream, Option<UsbIdentity>)> {
+    if matches!(config.transport, TransportKind::Wifi) {
+        let wifi = wifi.context("Wi-Fi TLS credentials must be configured")?;
+        return Ok((Box::new(wifi.dial().await?), None));
+    }
     let (device, stream) = transport::usbmux_dial(config.usb_udid.as_deref(), APP_PORT)
         .await
         .inspect_err(|error| {

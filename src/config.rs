@@ -8,6 +8,7 @@ pub enum TransportKind {
     #[value(alias = "auto")]
     #[default]
     Usb,
+    Wifi,
 }
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
@@ -24,6 +25,26 @@ pub enum EncoderKind {
 pub struct Config {
     #[arg(long, value_enum, default_value_t)]
     pub transport: TransportKind,
+
+    /// Explicit TLS receiver DNS name or IP address; must match its certificate.
+    #[arg(long, requires = "transport")]
+    pub host: Option<String>,
+
+    /// Receiver port for explicitly selected Wi-Fi.
+    #[arg(long, default_value_t = 9000)]
+    pub port: u16,
+
+    /// PEM containing the dedicated receiver CA certificate.
+    #[arg(long, requires = "host")]
+    pub wifi_ca: Option<PathBuf>,
+
+    /// PEM containing the sender certificate and optional chain.
+    #[arg(long, requires = "host")]
+    pub wifi_client_cert: Option<PathBuf>,
+
+    /// PEM containing the sender private key (must be owner-only).
+    #[arg(long, requires = "host")]
+    pub wifi_client_key: Option<PathBuf>,
 
     #[arg(long, value_enum, default_value_t)]
     pub encoder: EncoderKind,

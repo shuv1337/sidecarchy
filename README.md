@@ -109,7 +109,7 @@ tag and needs access to the repository. It replaces `opendisplay-hypr-git`.
 
 ## Omarchy plugin
 
-Plugin ID: `dev.shuv.sidecarchy` — targets `opendisplay-hypr` `0.1.1` (control
+Plugin ID: `dev.shuv.sidecarchy` — targets `opendisplay-hypr` `0.1.2` (control
 protocol `1..=1`). Live iPad streaming through the Omarchy panel is still
 pending in the [validation record](docs/VALIDATION.md#pending-live-acceptance).
 
@@ -118,7 +118,7 @@ pending in the [validation record](docs/VALIDATION.md#pending-live-acceptance).
 1. Build and install the native backend package from its release tag:
 
 ```sh
-git clone --branch v0.1.1 --depth 1 https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi
+git clone --branch v0.1.2 --depth 1 https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi
 ```
 
    If `opendisplay-hypr-git` is installed, type `y` at pacman's prompt to

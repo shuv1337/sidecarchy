@@ -1,5 +1,5 @@
 pkgname=opendisplay-hypr
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
 pkgdesc='Sidecarchy backend: native OpenDisplay sender for Hyprland'
 arch=('x86_64' 'aarch64')

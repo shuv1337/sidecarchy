@@ -104,7 +104,8 @@ Ui.PanelKeyCatcher {
       : (selection && selection.name ? TextSafety.plainText(selection.name, 120) : t("receiver.generic"))
     if (phase === "attached" && session) {
       if (session.state === "streaming") {
-        const transport = session.receiver && session.receiver.transport === "usb" ? t("receiver.usb") : t("receiver.wifi")
+        const kind = session.receiver ? session.receiver.transport : ""
+        const transport = kind === "usb" ? t("receiver.usb") : kind === "wifi" ? t("receiver.wifi") : ""
         const tail = session.output
           ? TextSafety.formatArgs(t("session.output_geometry"), [
               Commons.I18n.formatNumber(session.output.width),
@@ -113,7 +114,7 @@ Ui.PanelKeyCatcher {
             ])
           : t("state.streaming")
         const key = (view && !view.verified) ? "hero.streaming_unverified" : "hero.streaming"
-        return TextSafety.formatArgs(t(key), [rxName, transport, tail])
+        return TextSafety.formatArgs(t(transport ? key : key + "_unknown_transport"), [rxName, transport, tail])
       }
       if (session.state === "sleeping")
         return TextSafety.formatArgs(t("hero.sleeping"), [rxName])
@@ -589,16 +590,6 @@ Ui.PanelKeyCatcher {
 
           PlainLabel {
             width: parent.width
-            visible: !!(root.scan && root.scan.errors && root.scan.errors.wifi)
-            text: TextSafety.formatArgs(root.t("receiver.transport_failed"), [root.t("receiver.wifi")])
-            color: Qt.darker(root.foreground, 1.4)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
-          }
-
-          PlainLabel {
-            width: parent.width
             visible: !!(root.scan && root.scan.errors && root.scan.errors.usb)
             text: TextSafety.formatArgs(root.t("receiver.transport_failed"), [root.t("receiver.usb")])
             color: Qt.darker(root.foreground, 1.4)
@@ -681,7 +672,8 @@ Ui.PanelKeyCatcher {
 
           PlainLabel {
             width: parent.width
-            visible: !!(root.notice && root.notice.reason === "not_found" && root.selection)
+            visible: !!(root.notice && root.notice.reason === "not_found"
+              && root.selection && root.selection.transport === "usb")
             text: TextSafety.formatArgs(root.t("receiver.not_found_detail"), [
               TextSafety.plainText(root.selection && root.selection.name ? root.selection.name : root.t("receiver.generic"), 120)
             ])

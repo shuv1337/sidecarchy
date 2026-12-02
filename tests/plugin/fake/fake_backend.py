@@ -44,8 +44,10 @@ def wait_for_gate(path, seconds):
     return False
 
 
-def hello(proto=1):
-    return dict(type="hello", proto=proto, backend_version="0.1.0-test", pid=os.getpid(), features=["usb"])
+def hello(proto=1, features=None):
+    features = ["usb"] if features is None else features
+    version = "0.1.1-test" if "wifi" in features else "0.1.2-test"
+    return dict(type="hello", proto=proto, backend_version=version, pid=os.getpid(), features=features)
 
 
 def backend(args):
@@ -64,13 +66,14 @@ def backend(args):
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             print("x" * 150000, flush=True)
             time.sleep(60)
-        return emit(hello(settings.get("proto", 1)))
+        return emit(hello(settings.get("proto", 1), settings.get("caps_features")))
     if args == ["--list", "--json"]:
         if settings.get("scan_gate"):
             event("scan-blocked", None)
             if not wait_for_gate(STAGING / "scan-release", 7):
                 return 1
-        doc = dict(schema=1, receivers=settings.get("receivers", []), errors=dict(wifi=None, usb=None))
+        doc = dict(schema=1, receivers=settings.get("receivers", []),
+                   errors=dict(wifi=settings.get("wifi_error"), usb=None))
         if settings.get("split_list_ascii"):
             raw = (json.dumps(doc, ensure_ascii=True) + "\n").encode("ascii")
             token = b"\\u00e9" if b"\\u00e9" in raw else b"\\u2019"
@@ -227,7 +230,7 @@ def serve_peer(peer, settings):
         if settings.get("invalid_lines"):
             peer.sendall(b'{"type":"bye","reason":"error","last_error":"' + (b"x" * 65536) + b'"}\n')
             peer.sendall(b'{"type":"hello", garbage\n')
-        peer.sendall(encode(hello()) + encode(session))
+        peer.sendall(encode(hello(features=settings.get("live_features"))) + encode(session))
         if settings.get("invalid_lines"):
             peer.sendall(b'{"type":"bye","reason":"error","last_error":"' + (b"x" * 65536) + b'"}\n')
             peer.sendall(b'{"type":"bye","reason":"stopped"\n')

@@ -43,9 +43,10 @@ idevicepair pair
 
 ### Network & Security Model
 
-- **USB only:** Wi-Fi discovery and sessions are disabled. A failed or lost
-  USB connection never changes transport. Reconnect the cable and retry with
-  OpenDisplay open. The older `--transport auto` spelling means USB only.
+- **USB only:** Wi-Fi discovery and sessions are disabled until there is an
+  [authenticated, encrypted transport](https://github.com/shuv1337/sidecarchy/issues/6).
+  A failed or lost USB connection never changes transport. Reconnect the cable
+  and retry with OpenDisplay open. The older `--transport auto` spelling means USB only.
 - **No privilege elevation; owner-only local IPC:** The plugin and backend run
   as the session user. The `0700` directory at `$XDG_RUNTIME_DIR/sidecarchy`
   and `0600` control socket restrict socket access to the owner. The controller
@@ -114,6 +115,9 @@ protocol `1..=1`). Live iPad streaming through the Omarchy panel is still
 pending in the [validation record](docs/VALIDATION.md#pending-live-acceptance).
 
 ### Install
+
+When upgrading, install the v0.1.2 `opendisplay-hypr` package with `makepkg`
+before or alongside the plugin update.
 
 1. Build and install the native backend package from its release tag:
 

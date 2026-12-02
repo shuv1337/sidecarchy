@@ -17,7 +17,7 @@ const usb = (udid = 'test-usb-serial', id = 'ipad-1') => ({
 })
 const selection = { transport: 'wifi', key: 'ipad-1', name: 'My iPad' }
 const list = (receivers, errors = { wifi: null, usb: null }) => JSON.stringify({ schema: 1, receivers, errors })
-const hello = (proto = 1) => ({ type: 'hello', proto, pid: 321, backend_version: '0.1.0', features: ['wifi', 'usb'] })
+const hello = (proto = 1) => ({ type: 'hello', proto, pid: 321, backend_version: '0.1.2', features: ['usb'] })
 const wire = (doc) => parseLine(JSON.stringify(doc))
 const line = (state, rest = {}) => wire({ type: 'state', state, ...rest })
 
@@ -116,7 +116,8 @@ test('unit exit evidence distinguishes clean exit, crash and collected or unconf
 })
 
 test('hello version and typed fields in state and stats are sanitized', () => {
-  assert.deepEqual(wire({ ...hello(), features: ['usb', 'fake', 'wifi', 'usb'], extra: true }), hello())
+  assert.deepEqual(wire({ ...hello(), features: ['usb', 'fake', 'wifi', 'usb'], extra: true }),
+    { ...hello(), features: ['wifi', 'usb'] })
   assert.equal(wire({ ...hello(), pid: 0 }), null)
   assert.equal(wire({ ...hello(), proto: '1' }), null)
   assert.equal(wire({ ...hello(), features: {} }), null)
@@ -151,6 +152,18 @@ test('capabilities classify failed start, timeout, malformed/overflow/nonzero, a
   assert.equal(classify(JSON.stringify(hello(0))), 'incompatible')
   assert.equal(classify(JSON.stringify(hello(2))), 'incompatible')
   assert.equal(classify(JSON.stringify(hello())), 'ok')
+})
+
+test('executable and live hello must advertise USB without Wi-Fi', () => {
+  for (const [features, allowed] of [
+    [['usb'], true], [['usb', 'future-feature'], true], [['wifi', 'usb'], false],
+    [['wifi'], false], [['future-feature'], false], [[], false]
+  ]) {
+    const doc = { ...hello(), features }
+    assert.equal(model.compatible(wire(doc)), allowed, JSON.stringify(features))
+    assert.equal(model.classifyCapabilities({ exitCode: 0, stdout: JSON.stringify(doc) }).phase,
+      allowed ? 'ok' : 'incompatible', JSON.stringify(features))
+  }
 })
 
 test('list is byte- and row-bounded, follows exact key forms, validates identities and sanitizes errors', () => {

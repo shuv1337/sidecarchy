@@ -13,9 +13,10 @@ Original hardware target: Arch Linux, Hyprland 0.56.2, FFmpeg 9.
   numbered workspaces and distinguishes the built-in DRM panel from headless
   outputs using Hyprland's backend metadata. It passed 204 automated tests
   locally; SSH dropped before that revision could be verified on the ARM64 laptop.
-- No real iPad session was recorded in this 0.57.2 follow-up. Next: build on
-  the ARM64 laptop, rerun the live checks, then verify Wi-Fi video, rotation, touch, lock/wake with a
-  window on the iPad workspace, and clean disconnect.
+- No real iPad session was recorded in this 0.57.2 follow-up. The Wi-Fi video
+  check is superseded by USB-only acceptance in v0.1.2: verify USB video,
+  rotation, touch, lock/wake with a window on the iPad workspace, and clean
+  disconnect on the ARM64 laptop.
 
 ## Automated
 
@@ -189,7 +190,7 @@ The following live hardware and compositor checks remain pending on the ARM64
 laptop with Hyprland 0.57.2 and a physical iPad:
 
 - Live Hyprland 0.57.2 `omarchy-shell` panel interaction (mouse + full keyboard navigation, `Dropdown`, `ButtonGroup`, `ToggleSwitch`, RTL mirroring, `prefers-reduced-motion`).
-- Live physical iPad Wi-Fi and USB sessions via the panel (discovery, explicit selection, Connect, streaming telemetry, iPad lock/wake workspace restoration, retrying, Disconnect readback confirmation, crash recovery, and shell restart within/beyond the 30 s lease).
+- A physical iPad USB session on v0.1.2 via the panel (discovery, explicit selection, Connect, streaming telemetry, iPad lock/wake workspace restoration, retrying, Disconnect readback confirmation, crash recovery, and shell restart within/beyond the 30 s lease).
 - Fresh `makepkg -Csi` from `https://github.com/shuv1337/sidecarchy` followed by `omarchy plugin add` / `enable` / `bar put` / `remove`.
 
 ## v0.1.1 release prep
@@ -215,15 +216,25 @@ touch input in cleartext and that a failed USB connection could fall back to
 Wi-Fi. v0.1.2 removes Wi-Fi discovery, Wi-Fi sessions and that fallback;
 `--transport auto` now means USB.
 
-- Clean-archive checks for PR #8: formatting, strict locked Clippy, 198 Rust
-  library tests (7 live tests ignored), 15 controlled integration tests, and
-  a locked release build. The integration tests run the compiled backend
-  against an isolated fake `usbmuxd` that advertises one USB and one network
-  device, and confirm that discovery and sessions use only the USB device.
-- Node model/static checks passed 25/25, offscreen UI groups 4/4, and headless
-  controller tests 25/25 with no leftover processes. Omarchy manifest
-  validation and `makepkg --printsrcinfo` passed.
-- The preview fixture now shows a USB session.
+- PR #8 review round, from a clean `git archive HEAD` export: formatting,
+  strict locked Clippy, 199 Rust library tests passed (7 live tests ignored),
+  15 controlled integration tests passed, and the locked release build passed.
+  The fake `usbmuxd` advertises a USB and a network device. After a simulated
+  USB disconnect, it explicitly refuses each redial; the backend reports
+  `receiver_refused` after three USB refusals.
+- Node model/static checks passed 26/26, offscreen UI groups 4/4, and headless
+  controller tests 28/28 with all spawned processes reaped. The controller
+  rejected a Wi-Fi-capable executable before scanning, closed a legacy live
+  unit's socket and let its lease expire, and copied saved Wi-Fi settings only
+  after explicit selection of matching USB hardware without USB settings.
+- Qt 6 `qmllint` exited 0 on all 13 QML files with static warnings for dynamic
+  Omarchy properties. Omarchy manifest validation and `makepkg --printsrcinfo`
+  passed. The USB preview reproduced byte-for-byte.
+- Marketplace baseline v3 (`omacom/omarchy-plugin-marketplace` at `3366124`):
+  18 files scanned, `review-required`, zero findings, no automatic block.
+  Capabilities reported: privilege and package management in the README's
+  install/removal commands, user-service management, and remote source build
+  via `makepkg`.
 - Not yet run: a physical iPad session over USB on this revision.
 - Push annotated `v0.1.2` on the merge commit to make the pinned source and
   install commands available.

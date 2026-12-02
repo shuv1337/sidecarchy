@@ -39,12 +39,19 @@ flushes every line, and `bye` before closing. Tracing goes to stderr only.
 `stats.encode_ms` is reserved and currently always `null`. `stats.phone` is the
 receiver's most recent stats object, passed through.
 
+Sidecarchy requires protocol 1 and a `features` array that includes `"usb"` and
+does not include `"wifi"`. It ignores unrecognized feature names. The rule
+applies to both the executable's `--capabilities --json` output and the live
+`hello`. A failed executable probe blocks discovery and launch. Sidecarchy
+closes an incompatible live peer immediately and does not reconnect to it while
+the unit is active, letting its lease expire. Re-check after the unit exits.
+
 ### `state`
 
 ```json
 {"type":"state","state":"streaming","since_ms":1790000000000,
  "receiver":{"transport":"usb","name":"iPad","address":null,
-             "udid":null,"install_id":"…","protocol_version":3},
+             "udid":"00008101-0011223344556677","install_id":"…","protocol_version":3},
  "output":{"name":"OD-…","width":2732,"height":2048,"scale":2.0,
            "position":{"x":5120,"y":0}},
  "encoder":{"backend":"h264_nvenc","fps_target":30,"bitrate":18000000},

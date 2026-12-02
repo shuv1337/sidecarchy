@@ -35,7 +35,7 @@ def await_value(probe, description, seconds=6):
 
 
 class Rig:
-    def __init__(self, testcase, *, missing=False, no_selection=False, **settings):
+    def __init__(self, testcase, *, missing=False, no_selection=False, entry=None, **settings):
         self.temp = tempfile.TemporaryDirectory(prefix="sc", dir="/tmp")
         self.path = Path(self.temp.name)
         testcase.addCleanup(self.close)
@@ -58,6 +58,8 @@ class Rig:
             self.env["SIDECARCHY_TEST_BACKEND"] = str(self.path / "not-installed")
         if no_selection:
             self.env["SIDECARCHY_TEST_NO_SELECTION"] = "1"
+        if entry is not None:
+            self.env["SIDECARCHY_TEST_ENTRY"] = json.dumps(entry)
 
     @property
     def marker(self):
@@ -217,7 +219,45 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(block, sig)
         self.assertCountEqual([line.strip() for line in block[1].splitlines()],
                               ["function connect(): string", "function disconnect(): string",
-                               "function toggle(): string", "function status(): string", "function rescan(): void"], sig)
+                                "function toggle(): string", "function status(): string", "function rescan(): void"], sig)
+
+    def test_wifi_capable_executable_never_scans_or_checks_the_unit(self):
+        rig = self.rig(caps_features=["wifi", "usb"]).start_shell()
+        doc = rig.wait_status("incompatible", reason="incompatible")
+        self.assertIn("v0.1.2", doc["notice"]["command"])
+        rig.ipc("rescan")
+        rig.harness("panelOpened")
+        await_value(lambda: rig.calls("--capabilities") == 2, "panel re-probe")
+        rig.wait_status("incompatible", reason="incompatible")
+        self.assertEqual(rig.ipc("connect"), "incompatible")
+        self.assertEqual(rig.calls("--list"), 0)
+        self.assertEqual(rig.unit_checks(), 0)
+        self.assertEqual(rig.events("systemd-run"), [])
+
+    def test_usb_only_executable_rejects_legacy_live_unit_without_holding_lease(self):
+        rig = self.rig(live_features=["wifi", "usb"], grace=2.5).start_server().start_shell()
+        doc = rig.wait_status("incompatible", reason="legacy_session")
+        self.assertEqual(doc["backend"]["hello"]["features"], ["usb"])
+        self.assertEqual(doc["notice"]["titleKey"], "notice.legacy_session.title")
+        self.assertIsNone(doc["receiver"])
+        await_value(lambda: rig.events("peer-closed"), "legacy peer released")
+        self.assertFalse(rig.marker.exists())
+        self.assertEqual(rig.ipc("connect"), "incompatible")
+        rig.ipc("rescan")
+        rig.harness("recheck")
+        await_value(lambda: rig.unit_checks() == 2, "unit recheck")
+        rig.wait_status("incompatible", reason="legacy_session")
+        await_value(lambda: rig.events("lease-expired-offline"), "legacy unit lease expiry")
+        self.assertEqual(len(rig.events("accept")), 1)
+        self.assertEqual(rig.calls("--list"), 0)
+        self.assertEqual(rig.events("socket"), [])
+        self.assertEqual(rig.events("systemd-run"), [])
+        self.assertEqual(rig.system_stops(), [])
+        rig.harness("recheck")
+        rig.wait_status("idle")
+        self.assertEqual(rig.ipc("connect"), "ok")
+        launched = await_value(lambda: rig.events("systemd-run"), "USB launch after expiry")
+        self.assertIn("--transport=usb", launched[0])
 
     def test_initial_failed_connect_and_peer_close_then_failed_reconnect(self):
         rig = self.rig()
@@ -352,6 +392,41 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(rig.ipc("disconnect"), "not-running")
         self.assertEqual(rig.events("systemd-run"), [])
         self.assertEqual(rig.calls("--list"), 0)
+
+    def test_saved_wifi_selection_requires_explicit_usb_choice_and_preserves_settings(self):
+        selection = dict(transport="wifi", key="test-install", name="Test iPad")
+        wifi = selection | dict(install_id="test-install", wifi=dict(address="192.0.2.10:9000", port=9000))
+        prefs = dict(position="left", scale=2, encoder="x264", fps=24, bitrate=12000000, showCursor=False)
+        for existing in (False, True):
+            with self.subTest(existing_usb_settings=existing):
+                saved = [selection | prefs]
+                if existing:
+                    saved.append(dict(transport="usb", key="udid:test-usb", position="above", fps=15))
+                rig = self.rig(entry=dict(selection=selection, receiverSettings=saved),
+                               receivers=[wifi, receiver()], wifi_error="legacy Wi-Fi error").start_shell()
+                startup = rig.wait_status("idle", reason="not_found")
+                self.assertEqual(startup["notice"]["titleKey"], "notice.wifi_disabled.title")
+                self.assertFalse(json.loads(rig.harness("view"))["toggleEnabled"])
+                self.assertEqual(rig.ipc("connect"), "ok")
+                scanned = rig.wait_status("idle", reason="not_found")
+                self.assertEqual(scanned["scan"]["count"], 1)
+                self.assertIsNone(scanned["scan"]["errors"]["wifi"])
+                self.assertEqual(scanned["notice"]["bodyKey"], "notice.wifi_disabled.body")
+                self.assertEqual(scanned["selection"], selection)
+                self.assertEqual(rig.events("systemd-run"), [])
+                self.assertEqual(rig.harness("writes"), "[]")
+                self.assertEqual(rig.harness("selectReceiver", "0"), "true")
+                self.assertIsNone(rig.status()["notice"])
+                writes = json.loads(rig.harness("writes"))
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(writes[0]["selection"]["key"], "udid:test-usb")
+                self.assertEqual(rig.ipc("connect"), "ok")
+                args = await_value(lambda: rig.events("systemd-run"), "USB launch with saved settings")[0]
+                expected = ["--transport=usb", "--usb-udid=test-usb", "--expect-id=test-install"]
+                expected += (["--position=above", "--encoder=auto", "--fps=15"] if existing else
+                             ["--position=left", "--scale=2", "--encoder=x264", "--fps=24",
+                              "--bitrate=12000000", "--hidden-cursor"])
+                self.assertEqual(args[args.index("--transport=usb"):], expected)
 
     def test_disconnect_unit_inactive_with_confirmed_clean_exit_does_not_escalate(self):
         rig = self.rig(no_stop_bye=True).start_server().start_shell()

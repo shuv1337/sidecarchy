@@ -48,7 +48,8 @@ Ui.BorderSurface {
     ? TextSafety.formatArgs(t(notice.bodyKey), [bodyArg]) : ""
 
   readonly property string versionLine: {
-    if (!notice || notice.reason !== "incompatible" || !backend || !backend.hello) return ""
+    if (!notice || notice.reason !== "incompatible" || !backend || !backend.hello
+        || Model.protocolCompatible(backend.hello)) return ""
     var needed = Model.MIN_PROTO === Model.MAX_PROTO
       ? Commons.I18n.formatNumber(Model.MIN_PROTO)
       : Commons.I18n.formatNumber(Model.MIN_PROTO) + "–" + Commons.I18n.formatNumber(Model.MAX_PROTO)

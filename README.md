@@ -43,9 +43,11 @@ idevicepair pair
 
 ### Network & Security Model
 
-- **USB only:** Wi-Fi discovery and sessions are disabled. A failed or lost
+- **USB by default:** The Omarchy panel and standard OpenDisplay app use USB. A failed or lost
   USB connection never changes transport. Reconnect the cable and retry with
   OpenDisplay open. The older `--transport auto` spelling means USB only.
+  [Experimental encrypted Wi-Fi](docs/ENCRYPTED-WIFI.md) is CLI-only and
+  requires a TLS-capable receiver. The stock app cannot use this path.
 - **No privilege elevation; owner-only local IPC:** The plugin and backend run
   as the session user. The `0700` directory at `$XDG_RUNTIME_DIR/sidecarchy`
   and `0600` control socket restrict socket access to the owner. The controller

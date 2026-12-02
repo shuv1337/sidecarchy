@@ -6,6 +6,7 @@
 
 pub mod mdns;
 pub mod tcp;
+pub mod tls;
 pub mod usbmux;
 pub mod writer;
 

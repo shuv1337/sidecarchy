@@ -958,13 +958,20 @@ mod tests {
         BufReader::new(UnixStream::connect(path).await.unwrap()).lines()
     }
 
+    /// Next line other than the 1 Hz `stats`, which a slow runner can
+    /// interleave between the transitions a test drives.
     async fn next(lines: &mut tokio::io::Lines<BufReader<UnixStream>>) -> Value {
-        let line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
-            .await
-            .expect("line in time")
-            .unwrap()
-            .expect("open connection");
-        serde_json::from_str(&line).unwrap()
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+                .await
+                .expect("line in time")
+                .unwrap()
+                .expect("open connection");
+            let value: Value = serde_json::from_str(&line).unwrap();
+            if value["type"] != "stats" {
+                return value;
+            }
+        }
     }
 
     #[test]

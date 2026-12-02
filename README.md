@@ -3,14 +3,14 @@
 Sidecarchy is an Omarchy plugin (`dev.shuv.sidecarchy`) and native Hyprland
 sender (`opendisplay-hypr`) for using an iPad as an extended display.
 
-<img src="preview.png" alt="Sidecarchy panel streaming to an iPad Pro over Wi-Fi" width="380">
+<img src="preview.png" alt="Sidecarchy panel streaming to an iPad Pro" width="380">
 
 `opendisplay-hypr` turns an iPad running the unmodified OpenDisplay iOS app
 into an extended Hyprland display. It talks OpenDisplay protocol v3 directly,
 creates a Hyprland headless output, captures it over Wayland without a portal,
 encodes H.264, and forwards touch input through a Wayland virtual pointer.
 
-Physical iPad streaming passed over Wi-Fi and USB on Arch Linux with
+Physical iPad streaming passed over USB on Arch Linux with
 Hyprland 0.56.2, FFmpeg 9, and an NVIDIA RTX 5080. An earlier revision
 also built and captured on ARM64 with Hyprland 0.57.2. See the
 [validation record](docs/VALIDATION.md) for test coverage. The default frame
@@ -22,13 +22,12 @@ cursor noticeably.
 ## Prerequisites
 
 ```sh
-sudo pacman -S --needed hyprland ffmpeg nvidia-utils usbmuxd libimobiledevice systemd wayland-utils avahi
+sudo pacman -S --needed hyprland ffmpeg nvidia-utils usbmuxd libimobiledevice systemd wayland-utils
 ```
 
 Core runtime dependencies are `hyprland`, `ffmpeg`, `usbmuxd`, and `systemd`
 (`systemd-run --user` / `systemctl --user`); `nvidia-utils` enables NVENC
-hardware encoding, `libimobiledevice` provides `idevicepair`, `avahi` provides
-mDNS discovery fallback, and `wayland-utils` provides `wayland-info`.
+hardware encoding, `libimobiledevice` provides `idevicepair`, and `wayland-utils` provides `wayland-info`.
 
 Arch's `usbmuxd.service` is static and is started by udev when an Apple device
 is attached; do not try to enable it.
@@ -44,10 +43,9 @@ idevicepair pair
 
 ### Network & Security Model
 
-- **Wi-Fi (`TCP:9000`) is cleartext:** OpenDisplay protocol v3 does not encrypt
-  video frames or touch/control events on the network. Use Wi-Fi only on trusted
-  private LANs, and prefer **USB-C (`--transport usb` / `usbmuxd`)** on shared
-  or untrusted networks.
+- **USB only:** Wi-Fi discovery and sessions are disabled. A failed or lost
+  USB connection never changes transport. Reconnect the cable and retry with
+  OpenDisplay open. The older `--transport auto` spelling means USB only.
 - **No privilege elevation; owner-only local IPC:** The plugin and backend run
   as the session user. The `0700` directory at `$XDG_RUNTIME_DIR/sidecarchy`
   and `0600` control socket restrict socket access to the owner. The controller
@@ -56,23 +54,20 @@ idevicepair pair
 
 ## Use
 
-Start OpenDisplay on the iPad, then run:
+Connect the iPad by USB, start OpenDisplay on it, then run:
 
 ```sh
-opendisplay-hypr --transport auto
+opendisplay-hypr
 ```
 
 Useful diagnostics:
 
 ```sh
 opendisplay-hypr --list
-opendisplay-hypr --host 192.0.2.10
 opendisplay-hypr --transport usb
 opendisplay-hypr --dry-output 2732x2048@2
 opendisplay-hypr --capture-dump /tmp/frame.png
 opendisplay-hypr --capture-bench
-opendisplay-hypr --source testpattern --host 127.0.0.1
-cargo run --example fake_receiver -- --play
 ```
 
 Run `opendisplay-hypr --help` for all options. The sender places a new display

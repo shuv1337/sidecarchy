@@ -18,10 +18,9 @@ HARNESS = "sidecarchy.harness"
 CLEAN_EXIT = "Result=success\nExecMainCode=1\nExecMainStatus=0\n"
 
 
-def receiver(key="test-install", address="192.0.2.22:9000"):
-    host, port = address.rsplit(":", 1)
-    return dict(transport="wifi", key=key, name="Test iPad", install_id=key, protocol_version=3,
-                wifi=dict(addresses=[host], address=address, port=int(port)), usb=None, known=True)
+def receiver(udid="test-usb"):
+    return dict(transport="usb", key=f"udid:{udid}", name="Test iPad", install_id="test-install",
+                protocol_version=None, wifi=None, usb=dict(udid=udid, paired_name=True), known=True)
 
 
 def await_value(probe, description, seconds=6):
@@ -298,15 +297,15 @@ class ControllerTests(unittest.TestCase):
                     self.assertEqual(rig.ipc("disconnect"), "external")
                 self.assertEqual(rig.system_stops(), [])
 
-    def test_connect_launch_argv_dhcp_settings_and_graceful_disconnect(self):
-        rig = self.rig(receivers=[receiver(address="192.0.2.51:9001")]).start_shell()
+    def test_connect_launch_argv_usb_settings_and_graceful_disconnect(self):
+        rig = self.rig(receivers=[receiver()]).start_shell()
         rig.wait_status("idle")
         self.assertEqual(rig.ipc("toggle"), "ok")
         launched = await_value(lambda: rig.events("systemd-run"), "systemd-run")[0]
         self.assertEqual(launched, [
             "--user", "--unit=sidecarchy-session", "--collect", "-p", "BindsTo=graphical-session.target",
             "-p", "After=graphical-session.target", "-p", "TimeoutStopSec=10", "--", "opendisplay-hypr",
-            f"--control-socket={rig.path}/sidecarchy/control.sock", "--transport=wifi", "--host=192.0.2.51:9001",
+            f"--control-socket={rig.path}/sidecarchy/control.sock", "--transport=usb", "--usb-udid=test-usb",
             "--expect-id=test-install", "--position=left", "--scale=2", "--encoder=x264", "--fps=24",
             "--bitrate=12000000", "--hidden-cursor",
         ])
@@ -335,12 +334,12 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(rig.events("notify-send"), [])
 
     def test_selection_not_found_never_substitutes_and_allows_explicit_reselection(self):
-        rig = self.rig(receivers=[receiver(key="a-different-ipad")]).start_shell()
+        rig = self.rig(receivers=[receiver(udid="a-different-ipad")]).start_shell()
         rig.wait_status("idle")
         self.assertEqual(rig.ipc("connect"), "ok")
         status = rig.wait_status("idle", reason="not_found")
         self.assertEqual(status["scan"]["count"], 1)
-        self.assertEqual(status["selection"]["key"], "test-install")
+        self.assertEqual(status["selection"]["key"], "udid:test-usb")
         self.assertEqual(rig.events("systemd-run"), [])
         self.assertEqual(rig.harness("selectReceiver", "0"), "true")
         self.assertEqual(rig.status()["selection"]["key"], "a-different-ipad")
@@ -602,12 +601,12 @@ class ControllerTests(unittest.TestCase):
         rig.update(scan_gate=True)
         rig.ipc("rescan")
         await_value(lambda: len(rig.events("scan-blocked")) == 2, "ordinary scan held")
-        rig.update(scan_gate=False, receivers=[receiver(address="192.0.2.77:9000")])
+        rig.update(scan_gate=False, receivers=[receiver() | {"install_id": "fresh-install"}])
         self.assertEqual(rig.ipc("connect"), "ok")
         await_value(lambda: rig.calls("--recover") == 3, "connect preflight reached recovery")
         rig.write("scan-release", "")
         args = await_value(lambda: rig.events("systemd-run"), "launch after fresh scan")[0]
-        self.assertIn("--host=192.0.2.77:9000", args)
+        self.assertIn("--expect-id=fresh-install", args)
         self.assertEqual(rig.calls("--list"), 4)
 
 

@@ -5,9 +5,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
 pub enum TransportKind {
+    #[value(alias = "auto")]
     #[default]
-    Auto,
-    Wifi,
     Usb,
 }
 
@@ -23,10 +22,6 @@ pub enum EncoderKind {
 #[derive(Debug, Clone, Parser)]
 #[command(version, about)]
 pub struct Config {
-    /// Receiver address, optionally with :port.
-    #[arg(long)]
-    pub host: Option<String>,
-
     #[arg(long, value_enum, default_value_t)]
     pub transport: TransportKind,
 
@@ -67,9 +62,6 @@ pub struct Config {
     /// Alignment on the free axis: start, center, or end.
     #[arg(long, default_value = "start")]
     pub align: String,
-
-    #[arg(long, default_value_t = 9000)]
-    pub port: u16,
 
     /// H.264 bitrate in bits/s. Defaults to a resolution-based ladder.
     #[arg(long)]

@@ -45,7 +45,7 @@ def wait_for_gate(path, seconds):
 
 
 def hello(proto=1):
-    return dict(type="hello", proto=proto, backend_version="0.1.0-test", pid=os.getpid(), features=["wifi", "usb"])
+    return dict(type="hello", proto=proto, backend_version="0.1.0-test", pid=os.getpid(), features=["usb"])
 
 
 def backend(args):
@@ -171,7 +171,7 @@ def state(settings):
     name = settings.get("name", "Test iPad")
     phase = settings.get("wire_state", "streaming")
     return dict(type="state", state=phase, since_ms=int(time.time() * 1000),
-                receiver=dict(transport="wifi", name=name, address="192.0.2.22:9000", udid=None,
+                receiver=dict(transport="usb", name=name, address=None, udid="test-usb",
                               install_id="test-install", protocol_version=3),
                 output=dict(name="OD-test", width=2732, height=2048, scale=2, position=dict(x=1920, y=0))
                 if phase == "streaming" else None,

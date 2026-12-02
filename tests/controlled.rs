@@ -3,13 +3,96 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use opendisplay_hypr::wire::encode_frame;
 use serde_json::Value;
+
+use opendisplay_hypr::transport::usbmux::{
+    decode_plist_body, decode_plist_header, encode_plist_packet,
+};
+
+/// An isolated USB daemon which exposes one wired and one network device.
+fn fake_mux(path: &Path, app_port: u16) {
+    use plist::{Dictionary, Value};
+    let listener = UnixListener::bind(path).unwrap();
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(mut socket) = socket else { break };
+            // The fixture's lifetime is the test process, just like the fake receiver.
+            std::thread::spawn(move || {
+                let mut header = [0; 16];
+                if socket.read_exact(&mut header).is_err() {
+                    return;
+                }
+                let (len, tag) = decode_plist_header(&header).unwrap();
+                let mut body = vec![0; len as usize - 16];
+                socket.read_exact(&mut body).unwrap();
+                let request = decode_plist_body(&body).unwrap();
+                let device = |id: i64, connection: &str, udid: &str| {
+                    let properties: Dictionary = [
+                        ("DeviceID".to_owned(), Value::Integer(id.into())),
+                        (
+                            "ConnectionType".to_owned(),
+                            Value::String(connection.into()),
+                        ),
+                        ("SerialNumber".to_owned(), Value::String(udid.into())),
+                    ]
+                    .into_iter()
+                    .collect();
+                    Value::Dictionary(
+                        [("Properties".to_owned(), Value::Dictionary(properties))]
+                            .into_iter()
+                            .collect(),
+                    )
+                };
+                let mut reply = Dictionary::new();
+                if request["MessageType"].as_string() == Some("ListDevices") {
+                    reply.insert(
+                        "DeviceList".into(),
+                        Value::Array(vec![
+                            device(2, "Network", "FAKE-NETWORK"),
+                            device(1, "USB", "FAKE-USB"),
+                        ]),
+                    );
+                    let _ = socket.write_all(&encode_plist_packet(&reply, tag).unwrap());
+                    return;
+                }
+                assert_eq!(request["MessageType"].as_string(), Some("Connect"));
+                assert_eq!(request["DeviceID"].as_signed_integer(), Some(1));
+                let port = request["PortNumber"].as_signed_integer().unwrap();
+                let peer = (port == opendisplay_hypr::transport::mux_port(9000))
+                    .then(|| TcpStream::connect(("127.0.0.1", app_port)).ok())
+                    .flatten();
+                reply.insert("MessageType".into(), Value::String("Result".into()));
+                reply.insert(
+                    "Number".into(),
+                    Value::Integer(if peer.is_some() { 0i64 } else { 3i64 }.into()),
+                );
+                if socket
+                    .write_all(&encode_plist_packet(&reply, tag).unwrap())
+                    .is_err()
+                {
+                    return;
+                }
+                if let Some(mut peer) = peer {
+                    let mut socket_reader = socket.try_clone().unwrap();
+                    let mut peer_writer = peer.try_clone().unwrap();
+                    let copy = std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut socket_reader, &mut peer_writer);
+                        let _ = peer_writer.shutdown(std::net::Shutdown::Write);
+                    });
+                    let _ = std::io::copy(&mut peer, &mut socket);
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                    let _ = copy.join();
+                }
+            });
+        }
+    });
+}
 
 const BIN: &str = env!("CARGO_BIN_EXE_opendisplay-hypr");
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -79,14 +162,16 @@ impl Backend {
         let mut command = Command::new(BIN);
         command
             .env("XDG_RUNTIME_DIR", runtime_dir)
+            .env("USBMUXD_SOCKET_ADDRESS", runtime_dir.join("usb.sock"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         command
     }
 
-    fn spawn(args: &[&str]) -> Self {
+    fn spawn(port: u16, args: &[&str]) -> Self {
         let runtime_dir = tempfile::tempdir().unwrap();
+        fake_mux(&runtime_dir.path().join("usb.sock"), port);
         let child = Self::command(runtime_dir.path())
             .args(["--source", "testpattern", "--encoder", "x264"])
             .args(args)
@@ -190,6 +275,7 @@ fn stdout_json(output: std::process::Output) -> Value {
 #[test]
 fn capabilities_json_is_the_hello_object() {
     let dir = tempfile::tempdir().unwrap();
+    fake_mux(&dir.path().join("usb.sock"), unused_port());
     let output = Backend::command(dir.path())
         .args(["--capabilities", "--json"])
         .output()
@@ -220,18 +306,19 @@ fn list_json_is_one_schema_tagged_document() {
     assert_eq!(doc["schema"], 1);
     assert!(doc["receivers"].is_array());
     assert!(doc["errors"].get("wifi").is_some() && doc["errors"].get("usb").is_some());
-    for row in doc["receivers"].as_array().unwrap() {
+    let rows = doc["receivers"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(doc["errors"]["wifi"], Value::Null);
+    for row in rows {
         assert!(row["key"].is_string() && row["known"].is_boolean());
-        assert!(row["transport"] == "wifi" || row["transport"] == "usb");
+        assert!(row["transport"] == "usb");
     }
 }
 
 #[test]
 fn controlled_session_reports_states_and_stops_on_command() {
     let port = fake_receiver(Some("FAKE-1"));
-    let host = format!("127.0.0.1:{port}");
-    let mut backend =
-        Backend::spawn(&["--control-socket", "--host", &host, "--expect-id", "FAKE-1"]);
+    let mut backend = Backend::spawn(port, &["--control-socket", "--expect-id", "FAKE-1"]);
     let mut control = backend.connect();
 
     let hello = control.next().unwrap();
@@ -242,8 +329,8 @@ fn controlled_session_reports_states_and_stops_on_command() {
     assert_eq!(first["type"], "state", "a full state follows hello");
 
     let streaming = control.until_state("streaming");
-    assert_eq!(streaming["receiver"]["transport"], "wifi");
-    assert_eq!(streaming["receiver"]["address"], host);
+    assert_eq!(streaming["receiver"]["transport"], "usb");
+    assert_eq!(streaming["receiver"]["udid"], "FAKE-USB");
     assert_eq!(streaming["receiver"]["install_id"], "FAKE-1");
     assert_eq!(streaming["receiver"]["protocol_version"], 3);
     assert_eq!(streaming["lease"]["attached"], true);
@@ -257,7 +344,7 @@ fn controlled_session_reports_states_and_stops_on_command() {
 
     // A second Session is refused by the Session lock.
     let second = Backend::command(backend.runtime_dir.path())
-        .args(["--source", "testpattern", "--host", &host])
+        .args(["--source", "testpattern"])
         .output()
         .unwrap();
     assert_eq!(second.status.code(), Some(10));
@@ -289,8 +376,7 @@ fn controlled_session_reports_states_and_stops_on_command() {
 #[test]
 fn identity_mismatch_ends_the_session_with_13() {
     let port = fake_receiver_after(Some("SOMEONE-ELSE"), Duration::from_secs(1));
-    let host = format!("127.0.0.1:{port}");
-    let mut backend = Backend::spawn(&["--control-socket", "--host", &host, "--expect-id", "MINE"]);
+    let mut backend = Backend::spawn(port, &["--control-socket", "--expect-id", "MINE"]);
     let mut control = backend.connect();
     let rest = control.rest();
     let bye = rest.last().unwrap();
@@ -306,8 +392,7 @@ fn identity_mismatch_ends_the_session_with_13() {
 #[test]
 fn receiver_without_an_id_proceeds_as_unverified() {
     let port = fake_receiver(None);
-    let host = format!("127.0.0.1:{port}");
-    let mut backend = Backend::spawn(&["--control-socket", "--host", &host, "--expect-id", "MINE"]);
+    let mut backend = Backend::spawn(port, &["--control-socket", "--expect-id", "MINE"]);
     let mut control = backend.connect();
     let streaming = control.until_state("streaming");
     assert_eq!(streaming["receiver"]["install_id"], Value::Null);
@@ -318,8 +403,8 @@ fn receiver_without_an_id_proceeds_as_unverified() {
 
 #[test]
 fn refused_at_start_ends_a_controlled_session_with_13() {
-    let host = format!("127.0.0.1:{}", unused_port());
-    let mut backend = Backend::spawn(&["--control-socket", "--host", &host]);
+    let port = unused_port();
+    let mut backend = Backend::spawn(port, &["--control-socket"]);
     let mut control = backend.connect();
     let bye = control.rest().pop().unwrap();
     assert_eq!(bye["reason"], "receiver_refused");
@@ -329,8 +414,7 @@ fn refused_at_start_ends_a_controlled_session_with_13() {
 #[test]
 fn lease_expiry_stops_cleanly() {
     let port = fake_receiver(Some("FAKE-1"));
-    let host = format!("127.0.0.1:{port}");
-    let mut backend = Backend::spawn(&["--control-socket", "--lease-grace", "1", "--host", &host]);
+    let mut backend = Backend::spawn(port, &["--control-socket", "--lease-grace", "1"]);
     let mut control = backend.connect();
     control.until_state("streaming");
     drop(control);
@@ -339,7 +423,7 @@ fn lease_expiry_stops_cleanly() {
     assert!(started.elapsed() >= Duration::from_millis(900));
 
     // Reattaching within the grace keeps the Session alive.
-    let mut backend = Backend::spawn(&["--control-socket", "--lease-grace", "1", "--host", &host]);
+    let mut backend = Backend::spawn(port, &["--control-socket", "--lease-grace", "1"]);
     let mut control = backend.connect();
     control.until_state("streaming");
     drop(control);
@@ -355,8 +439,7 @@ fn lease_expiry_stops_cleanly() {
 #[test]
 fn lease_grace_runs_from_start_when_nothing_attaches() {
     let port = fake_receiver(Some("FAKE-1"));
-    let host = format!("127.0.0.1:{port}");
-    let mut backend = Backend::spawn(&["--control-socket", "--lease-grace", "1", "--host", &host]);
+    let mut backend = Backend::spawn(port, &["--control-socket", "--lease-grace", "1"]);
     assert_eq!(backend.wait().code(), Some(0));
     assert!(!backend.socket_path().exists());
 }
@@ -364,8 +447,7 @@ fn lease_grace_runs_from_start_when_nothing_attaches() {
 #[test]
 fn ctl_stop_ends_the_session_cleanly() {
     let port = fake_receiver(Some("FAKE-1"));
-    let host = format!("127.0.0.1:{port}");
-    let mut backend = Backend::spawn(&["--control-socket", "--host", &host]);
+    let mut backend = Backend::spawn(port, &["--control-socket"]);
     backend.connect().until_state("streaming");
     let ctl = Backend::command(backend.runtime_dir.path())
         .args(["ctl", "stop"])
@@ -387,8 +469,7 @@ fn ctl_stop_ends_the_session_cleanly() {
 fn sigterm_and_sigint_take_the_same_graceful_path() {
     for signal in [libc::SIGTERM, libc::SIGINT] {
         let port = fake_receiver(Some("FAKE-1"));
-        let host = format!("127.0.0.1:{port}");
-        let mut backend = Backend::spawn(&["--control-socket", "--host", &host]);
+        let mut backend = Backend::spawn(port, &["--control-socket"]);
         let mut control = backend.connect();
         control.until_state("streaming");
         backend.signal(signal);
@@ -402,8 +483,7 @@ fn sigterm_and_sigint_take_the_same_graceful_path() {
 #[test]
 fn plain_cli_is_unchanged_without_the_new_flags() {
     let port = fake_receiver(Some("FAKE-1"));
-    let host = format!("127.0.0.1:{port}");
-    let mut backend = Backend::spawn(&["--host", &host]);
+    let mut backend = Backend::spawn(port, &[]);
     std::thread::sleep(Duration::from_millis(1500));
     assert!(
         backend.child.try_wait().unwrap().is_none(),
@@ -417,8 +497,8 @@ fn plain_cli_is_unchanged_without_the_new_flags() {
     assert_eq!(backend.wait().code(), Some(0));
 
     // Without Controlled mode the CLI keeps waiting for a receiver.
-    let host = format!("127.0.0.1:{}", unused_port());
-    let mut backend = Backend::spawn(&["--host", &host]);
+    let port = unused_port();
+    let mut backend = Backend::spawn(port, &[]);
     std::thread::sleep(Duration::from_secs(5));
     assert!(
         backend.child.try_wait().unwrap().is_none(),
@@ -522,8 +602,7 @@ fn marker_cli_round_trip_and_security_validation() {
 #[test]
 fn control_socket_emits_pure_ascii_json_lines() {
     let port = fake_receiver(Some("Café-—-Studio’s-😀"));
-    let host = format!("127.0.0.1:{port}");
-    let mut backend = Backend::spawn(&["--control-socket", "--host", &host]);
+    let mut backend = Backend::spawn(port, &["--control-socket"]);
     let sock = backend.socket_path();
     let until = Instant::now() + PATIENCE;
     while !sock.exists() {
@@ -546,4 +625,46 @@ fn control_socket_emits_pure_ascii_json_lines() {
     assert_eq!(ctl.status.code(), Some(0));
     let _ = backend.wait();
     assert!(lines.iter().any(|l| l.contains("\\u")));
+}
+
+#[test]
+fn network_arguments_do_not_open_a_plaintext_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["--transport", "wifi"][..],
+        &["--host", "127.0.0.1:9000"][..],
+    ] {
+        let output = Backend::command(dir.path()).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+    }
+}
+
+#[test]
+fn a_disconnected_usb_session_retries_only_usb() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (disconnect, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        drop(listener); // The fake device now refuses future USB Connect calls.
+        peer.write_all(&encode_frame(
+            br#"{"type":"hello","pixelsWide":640,"pixelsHigh":480,"scale":1,"id":"FAKE-1","pv":3}"#,
+        ))
+        .unwrap();
+        wait.recv_timeout(PATIENCE).unwrap();
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
+    });
+    let mut backend = Backend::spawn(port, &["--control-socket", "--transport", "auto"]);
+    let mut control = backend.connect();
+    assert_eq!(
+        control.until_state("streaming")["receiver"]["transport"],
+        "usb"
+    );
+    disconnect.send(()).unwrap();
+    assert_eq!(
+        control.until_state("retrying")["receiver"]["transport"],
+        "usb"
+    );
+    control.send("stop");
+    assert_eq!(backend.wait().code(), Some(0));
 }

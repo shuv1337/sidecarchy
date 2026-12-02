@@ -193,31 +193,29 @@ test('recover trusts only exit 0 with a complete schema, or exit 10 for external
   })
 })
 
-test('launch is fixed systemd argv; Wi-Fi/USB identity, flags, auto options and settings match the CLI', () => {
+test('launch is fixed systemd argv; USB identity, flags, auto options and settings match the CLI', () => {
   const sockPath = '/run/user/1000/sidecarchy/control.sock'
   const systemd = ['systemd-run', '--user', '--unit=sidecarchy-session', '--collect',
     '-p', 'BindsTo=graphical-session.target', '-p', 'After=graphical-session.target', '-p', 'TimeoutStopSec=10', '--']
   const launch = (row, more = {}) => buildLaunchArgv({ backend: 'opendisplay-hypr', sockPath, row, ...more })
-  assert.deepEqual(launch(wifi()), [...systemd, 'opendisplay-hypr', `--control-socket=${sockPath}`, '--transport=wifi',
-    '--host=192.0.2.4:9000', '--expect-id=ipad-1', '--encoder=auto', '--fps=30'])
+  assert.equal(launch(wifi()), null)
   assert.deepEqual(launch(usb(), {
     backend: '/opt/backend', receiverSettings: { position: 'above', scale: 2, encoder: 'x264',
       fps: 24, bitrate: 8000000, showCursor: false }
   }), [...systemd, '/opt/backend', `--control-socket=${sockPath}`, '--transport=usb',
     '--usb-udid=test-usb-serial', '--expect-id=ipad-1', '--position=above', '--scale=2',
     '--encoder=x264', '--fps=24', '--bitrate=8000000', '--hidden-cursor'])
-  assert.ok(launch(wifi(), { receiverSettings: { fps: '60' } }).includes('--fps=60'))
-  assert.equal(launch(wifi(), { receiverSettings: { fps: 120 } }), null)
+  assert.ok(launch(usb(), { receiverSettings: { fps: '60' } }).includes('--fps=60'))
+  assert.equal(launch(usb(), { receiverSettings: { fps: 120 } }), null)
   assert.ok(!launch(usb('valid-UDID', null)).some((arg) => arg.startsWith('--expect-id=')))
-  assert.ok(!launch(wifi('addr:192.0.2.4:9000')).some((arg) => arg.startsWith('--expect-id=')))
   for (const more of [{ backend: 'other' }, { backend: '/tmp/%n' }, { sockPath: '/tmp/$HI' },
     { sockPath: '/' + 'x'.repeat(107) }, { receiverSettings: { fps: '24 --source=testpattern' } },
     { receiverSettings: { position: '%n' } }, { receiverSettings: { encoder: '--user' } }])
-    assert.equal(launch(wifi(), more), null)
+    assert.equal(launch(usb(), more), null)
   assert.equal(launch(wifi('id', 'evil.test:9000 --bad')), null)
   assert.equal(launch(wifi('id', '[fe80::1234%wlan0]:9000')), null)
   assert.equal(launch(usb('-leading-dash')), null)
-  assert.equal(launch({ ...wifi(), ambiguous: true }), null)
+  assert.equal(launch({ ...usb(), ambiguous: true }), null)
 })
 
 test('inline write retains unknown keys, constrains settings, and keeps active selection even when oldest', () => {

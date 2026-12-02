@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use plist::{Dictionary, Value};
@@ -204,8 +204,16 @@ async fn read_message(stream: &mut UnixStream) -> Result<Dictionary, UsbmuxError
     decode_plist_body(&body)
 }
 
+// Honor a local usbmuxd socket override, never a TCP daemon address.
+fn local_socket_path() -> PathBuf {
+    std::env::var_os("USBMUXD_SOCKET_ADDRESS")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(SOCKET_PATH))
+}
+
 pub async fn list_devices() -> Result<Vec<UsbmuxDevice>, UsbmuxError> {
-    list_devices_at(Path::new(SOCKET_PATH)).await
+    list_devices_at(&local_socket_path()).await
 }
 
 pub async fn list_devices_at(path: &Path) -> Result<Vec<UsbmuxDevice>, UsbmuxError> {
@@ -231,7 +239,7 @@ pub async fn list_devices_at(path: &Path) -> Result<Vec<UsbmuxDevice>, UsbmuxErr
 
 /// Connect to `port` on `device_id`. On success the socket is a raw byte pipe.
 pub async fn connect(device_id: u32, port: u16) -> Result<UnixStream, UsbmuxError> {
-    connect_at(Path::new(SOCKET_PATH), device_id, port).await
+    connect_at(&local_socket_path(), device_id, port).await
 }
 
 pub async fn connect_at(path: &Path, device_id: u32, port: u16) -> Result<UnixStream, UsbmuxError> {

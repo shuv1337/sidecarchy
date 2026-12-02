@@ -305,6 +305,9 @@ Item {
     listing.run([command, "--list", "--json"], 8000, Model.MAX_LIST_BYTES, function(result) {
       var parsed = result.exitCode === 0 && !result.overflow && !result.timedOut ? Model.parseList(result.stdout) : null
       if (parsed) {
+        // A previously installed backend can still advertise plaintext Wi-Fi.
+        parsed.receivers = parsed.receivers.filter(function(row) { return row.transport === "usb" })
+        parsed.errors.wifi = null
         parsed.atMs = Date.now()
         scan = parsed
         if (notice && (notice.reason === "scan_failed" || (notice.reason === "not_found"

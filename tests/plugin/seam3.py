@@ -342,7 +342,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(status["selection"]["key"], "udid:test-usb")
         self.assertEqual(rig.events("systemd-run"), [])
         self.assertEqual(rig.harness("selectReceiver", "0"), "true")
-        self.assertEqual(rig.status()["selection"]["key"], "a-different-ipad")
+        self.assertEqual(rig.status()["selection"]["key"], "udid:a-different-ipad")
         self.assertEqual(len(json.loads(rig.harness("writes"))), 1)
 
     def test_no_selection_and_never_connects_on_load(self):

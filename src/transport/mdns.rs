@@ -1,311 +1,301 @@
-//! Browse `_opensidecar._tcp` (PROTOCOL.md §2.1).
-//!
-//! Primary path is in-process `mdns-sd` (plan D8). If that yields nothing or
-//! cannot bind alongside avahi-daemon, fall back to parsing
-//! `avahi-browse -rpt _opensidecar._tcp`. TXT `id`/`pv` may be absent.
-
+//! Bounded discovery. Advertisements provide routes, never credentials.
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::process::Stdio;
 use std::time::Duration;
 
+use anyhow::{Context, Result, ensure};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
-use thiserror::Error;
+use tokio::io::AsyncReadExt;
 
-/// DNS-SD type including the `.local.` suffix `mdns-sd` requires.
-pub const SERVICE_TYPE: &str = "_opensidecar._tcp.local.";
-/// Bare type `avahi-browse` wants.
-pub const AVAHI_TYPE: &str = "_opensidecar._tcp";
-
-#[derive(Debug, Error)]
-pub enum MdnsError {
-    #[error("mDNS browse failed: {0}")]
-    Mdns(String),
-    #[error("avahi-browse failed: {0}")]
-    Avahi(String),
-    #[error("avahi-browse not installed")]
-    AvahiMissing,
-}
+pub const SERVICE_TYPE: &str = "_sidecarchy._tcp.local.";
+const PAIR_TYPE: &str = "_sidecarchy-pair._tcp.local.";
+const MAX_SERVICES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
-    /// Human-readable instance name. Display only — never an identity.
     pub name: String,
-    pub fullname: String,
+    pub id: String,
     pub port: u16,
     pub addresses: Vec<IpAddr>,
-    /// TXT `id`: stable per-install UUID. Absent on pre-pv-2 receivers.
-    pub id: Option<String>,
-    /// TXT `pv`. Absent means protocol 1.
-    pub pv: Option<u32>,
 }
 
 impl Peer {
-    pub fn socket_addrs(&self) -> Vec<SocketAddr> {
-        let mut addrs: Vec<SocketAddr> = self
-            .addresses
+    pub fn socket_addrs(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.addresses
             .iter()
-            .copied()
-            .map(|ip| SocketAddr::new(ip, self.port))
-            .collect();
-        addrs.sort_by_key(|a| a.is_ipv6());
-        addrs
-    }
-
-    pub fn protocol_version(&self) -> u32 {
-        self.pv.unwrap_or(crate::wire::ASSUMED_WHEN_ABSENT)
+            .map(|ip| SocketAddr::new(*ip, self.port))
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BrowseEvent {
-    Found(Peer),
-    Removed { fullname: String },
+#[derive(Clone, Copy)]
+enum Profile<'a> {
+    Streaming,
+    Pairing(&'a str),
 }
 
-fn instance_name(fullname: &str) -> String {
-    fullname
-        .strip_suffix(SERVICE_TYPE)
-        .or_else(|| fullname.strip_suffix("._opensidecar._tcp.local."))
-        .or_else(|| fullname.strip_suffix("._opensidecar._tcp.local"))
-        .unwrap_or(fullname)
-        .trim_end_matches('.')
-        .to_string()
-}
-
-fn peer_from_resolved(info: &mdns_sd::ResolvedService) -> Peer {
-    let props = info.get_properties();
-    let id = props
-        .get_property_val_str("id")
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let pv = props
-        .get_property_val_str("pv")
-        .and_then(|s| s.parse().ok());
-    let mut addresses: Vec<IpAddr> = info
-        .get_addresses()
-        .iter()
-        .map(|a| a.to_ip_addr())
-        .collect();
-    addresses.sort();
-    addresses.dedup();
-    Peer {
-        name: instance_name(&info.fullname),
-        fullname: info.fullname.clone(),
-        port: info.port,
-        addresses,
-        id,
-        pv,
-    }
-}
-
-/// Browse with `mdns-sd` until `timeout`, collecting resolved peers.
-pub async fn browse(timeout: Duration) -> Result<Vec<Peer>, MdnsError> {
-    let mdns = ServiceDaemon::new().map_err(|e| MdnsError::Mdns(e.to_string()))?;
-    let rx = mdns
-        .browse(SERVICE_TYPE)
-        .map_err(|e| MdnsError::Mdns(e.to_string()))?;
-    let mut peers: BTreeMap<String, Peer> = BTreeMap::new();
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if left.is_zero() {
-            break;
+impl Profile<'_> {
+    fn service(self) -> &'static str {
+        match self {
+            Self::Streaming => SERVICE_TYPE,
+            Self::Pairing(_) => PAIR_TYPE,
         }
-        match tokio::time::timeout(left, rx.recv_async()).await {
-            Ok(Ok(ServiceEvent::ServiceResolved(info))) => {
-                let peer = peer_from_resolved(&info);
-                tracing::debug!(
-                    name = %peer.name,
-                    id = ?peer.id,
-                    pv = ?peer.pv,
-                    addrs = ?peer.addresses,
-                    "mDNS resolved _opensidecar._tcp"
-                );
-                peers.insert(peer.fullname.clone(), peer);
+    }
+    fn peer<'a>(
+        self,
+        name: &str,
+        port: u16,
+        txt: impl Iterator<Item = (&'a str, &'a str)>,
+        mut addresses: Vec<IpAddr>,
+    ) -> Option<Peer> {
+        if name.is_empty()
+            || name.len() > 63
+            || name.chars().any(char::is_control)
+            || name.contains(char::REPLACEMENT_CHARACTER)
+            || port == 0
+            || addresses.is_empty()
+            || addresses.len() > 8
+        {
+            return None;
+        }
+        let mut props = BTreeMap::new();
+        for (key, val) in txt {
+            if props.len() == 16
+                || key.is_empty()
+                || key.len() > 64
+                || val.len() > 256
+                || !key
+                    .bytes()
+                    .chain(val.bytes())
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                || props.insert(key, val).is_some()
+            {
+                return None;
             }
-            Ok(Ok(ServiceEvent::ServiceRemoved(_, fullname))) => {
-                peers.remove(&fullname);
+        }
+        if props.get("v") != Some(&"1") {
+            return None;
+        }
+        let id = match self {
+            Self::Pairing(tag) if props.get("pair") == Some(&tag) => "",
+            Self::Streaming if props.get("tls") == Some(&"1") && props.get("pv") == Some(&"3") => {
+                *props
+                    .get("id")
+                    .filter(|id| !id.is_empty() && id.len() <= 128)?
+            }
+            _ => return None,
+        };
+        addresses.sort();
+        Some(Peer {
+            name: name.into(),
+            id: id.into(),
+            port,
+            addresses,
+        })
+    }
+}
+
+struct Browser(ServiceDaemon);
+impl Drop for Browser {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown();
+    }
+}
+
+async fn discover(profile: Profile<'_>, duration: Duration) -> Result<Vec<Peer>> {
+    let daemon = Browser(ServiceDaemon::new()?);
+    let rx = daemon.0.browse(profile.service())?;
+    let mut peers = BTreeMap::new();
+    let deadline = tokio::time::Instant::now() + duration;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, rx.recv_async()).await {
+            Ok(Ok(ServiceEvent::ServiceResolved(info))) if info.ty_domain == profile.service() => {
+                if info.txt_properties.len() > 16 {
+                    continue;
+                }
+                let Some(name) = info
+                    .fullname
+                    .strip_suffix(profile.service())
+                    .and_then(|s| s.strip_suffix('.'))
+                else {
+                    continue;
+                };
+                let props: Option<Vec<_>> = info
+                    .txt_properties
+                    .iter()
+                    .map(|p| Some((p.key(), std::str::from_utf8(p.val()?).ok()?)))
+                    .collect();
+                if let Some(props) = props
+                    && (peers.len() < MAX_SERVICES || peers.contains_key(name))
+                    && let Some(peer) = profile.peer(
+                        name,
+                        info.port,
+                        props.into_iter(),
+                        info.addresses
+                            .iter()
+                            .take(8)
+                            .map(|a| a.to_ip_addr())
+                            .collect(),
+                    )
+                {
+                    peers.insert(name.to_owned(), peer);
+                }
+            }
+            Ok(Ok(ServiceEvent::ServiceRemoved(_, full))) => {
+                if let Some(name) = full.strip_suffix(profile.service()) {
+                    peers.remove(name.trim_end_matches('.'));
+                }
             }
             Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                tracing::debug!(error = %e, "mDNS browse channel closed");
-                break;
-            }
-            Err(_) => break,
+            _ => break,
         }
     }
-    let _ = mdns.shutdown();
     Ok(peers.into_values().collect())
 }
 
-/// Try `mdns-sd`; if it errors or finds nothing, parse `avahi-browse`.
-pub async fn browse_with_fallback(timeout: Duration) -> Result<Vec<Peer>, MdnsError> {
-    match browse(timeout).await {
-        Ok(peers) if !peers.is_empty() => Ok(peers),
-        Ok(_) => {
-            tracing::info!("mDNS browse found no _opensidecar._tcp peers; trying avahi-browse");
-            browse_avahi(timeout).await
-        }
-        Err(e) => {
-            tracing::info!(error = %e, "mDNS browse failed; trying avahi-browse");
-            match browse_avahi(timeout).await {
-                Ok(peers) => Ok(peers),
-                Err(MdnsError::AvahiMissing) => Err(e),
-                Err(other) => Err(other),
-            }
-        }
+async fn with_fallback(profile: Profile<'_>, duration: Duration) -> Result<Vec<Peer>> {
+    let primary = discover(profile, duration).await;
+    if matches!(&primary, Ok(peers) if !peers.is_empty()) {
+        return primary;
     }
+    let service = profile.service().trim_end_matches(".local.");
+    let mut child = match tokio::process::Command::new("avahi-browse")
+        .args(["-rpt", service])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return primary,
+        Err(err) => return Err(err.into()),
+    };
+    tokio::time::timeout(duration, async {
+        const MAX_OUTPUT: u64 = 1024 * 1024;
+        let mut bytes = Vec::new();
+        child
+            .stdout
+            .take()
+            .context("missing avahi stdout")?
+            .take(MAX_OUTPUT + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        ensure!(
+            bytes.len() as u64 <= MAX_OUTPUT && child.wait().await?.success(),
+            "invalid avahi response"
+        );
+        Ok(parse_avahi(std::str::from_utf8(&bytes)?, profile))
+    })
+    .await?
 }
 
-pub async fn browse_avahi(timeout: Duration) -> Result<Vec<Peer>, MdnsError> {
-    let mut cmd = tokio::process::Command::new("avahi-browse");
-    cmd.args(["-rpt", AVAHI_TYPE]);
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(MdnsError::AvahiMissing);
-        }
-        Err(e) => return Err(MdnsError::Avahi(e.to_string())),
-    };
-    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(MdnsError::Avahi(e.to_string())),
-        Err(_) => return Err(MdnsError::Avahi("timed out".into())),
-    };
-    if !output.status.success() && output.stdout.is_empty() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(MdnsError::Avahi(stderr.trim().to_string()));
+pub async fn browse_with_fallback(duration: Duration) -> Result<Vec<Peer>> {
+    with_fallback(Profile::Streaming, duration).await
+}
+pub async fn browse_pairing(tag: &str, duration: Duration) -> Result<Vec<Peer>> {
+    // Keep manual input responsive even when neither discovery backend starts.
+    let next = tokio::time::Instant::now() + duration;
+    let result = with_fallback(Profile::Pairing(tag), duration).await;
+    if !matches!(&result, Ok(peers) if !peers.is_empty()) {
+        tokio::time::sleep_until(next).await;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_avahi_browse(&stdout))
+    result
 }
 
-/// Parse `avahi-browse -p` (semicolon-separated) resolved `=` lines.
-///
-/// Format:
-/// `=;iface;protocol;name;type;domain;hostname;address;port;txt`
-pub fn parse_avahi_browse(stdout: &str) -> Vec<Peer> {
-    let mut by_name: BTreeMap<String, Peer> = BTreeMap::new();
-    for line in stdout.lines() {
-        if !line.starts_with('=') {
-            continue;
+fn unescape_name(raw: &str) -> Option<String> {
+    let mut bytes = raw.bytes();
+    let mut out = Vec::new();
+    while let Some(b) = bytes.next() {
+        if out.len() >= 63 {
+            return None;
         }
-        let cols: Vec<&str> = line.splitn(10, ';').collect();
-        if cols.len() < 10 {
-            continue;
-        }
-        let name = unescape_avahi(cols[3]);
-        let ty = cols[4];
-        if !ty.contains("_opensidecar._tcp") {
-            continue;
-        }
-        let domain = cols[5];
-        let addr: IpAddr = match cols[7].parse() {
-            Ok(a) => a,
-            Err(_) => continue,
-        };
-        let port: u16 = match cols[8].parse() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let (id, pv) = parse_txt(cols[9]);
-        let fullname = format!("{name}.{ty}.{domain}.");
-        let entry = by_name.entry(fullname.clone()).or_insert_with(|| Peer {
-            name: name.clone(),
-            fullname,
-            port,
-            addresses: Vec::new(),
-            id: id.clone(),
-            pv,
+        out.push(if b == b'\\' {
+            let digits = [bytes.next()?, bytes.next()?, bytes.next()?];
+            std::str::from_utf8(&digits).ok()?.parse::<u8>().ok()?
+        } else {
+            b
         });
-        if !entry.addresses.contains(&addr) {
-            entry.addresses.push(addr);
-        }
-        if entry.id.is_none() {
-            entry.id = id;
-        }
-        if entry.pv.is_none() {
-            entry.pv = pv;
-        }
     }
-    by_name.into_values().collect()
+    String::from_utf8(out).ok()
 }
 
-fn unescape_avahi(s: &str) -> String {
-    // avahi-browse escapes spaces as `\032`.
-    let mut out = String::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && let Ok(n) = std::str::from_utf8(&bytes[i + 1..i + 4])
-                .unwrap_or("")
-                .parse::<u8>()
-        {
-            out.push(n as char);
-            i += 4;
+fn parse_avahi(stdout: &str, profile: Profile<'_>) -> Vec<Peer> {
+    let mut peers = BTreeMap::<String, Peer>::new();
+    for line in stdout.lines().filter(|l| l.len() <= 8192) {
+        let fields = line.splitn(10, ';').collect::<Vec<_>>();
+        let ["=", _, _, raw, ty, "local", _, ip, port, txt] = fields.as_slice() else {
+            continue;
+        };
+        if *ty != profile.service().trim_end_matches(".local.") {
             continue;
         }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    out
-}
-
-fn parse_txt(field: &str) -> (Option<String>, Option<u32>) {
-    let mut id = None;
-    let mut pv = None;
-    for token in field.split(|c: char| c == '"' || c.is_whitespace()) {
-        if let Some(rest) = token.strip_prefix("id=") {
-            if !rest.is_empty() {
-                id = Some(rest.to_string());
+        let (Some(name), Ok(ip), Ok(port)) = (unescape_name(raw), ip.parse(), port.parse()) else {
+            continue;
+        };
+        let props: Option<Vec<_>> = txt
+            .split_ascii_whitespace()
+            .take(17)
+            .map(|s| s.strip_prefix('"')?.strip_suffix('"')?.split_once('='))
+            .collect();
+        let Some(peer) = props.and_then(|p| profile.peer(&name, port, p.into_iter(), vec![ip]))
+        else {
+            continue;
+        };
+        if let Some(old) = peers.get_mut(&name) {
+            if old.id == peer.id
+                && old.port == port
+                && old.addresses.len() < 8
+                && !old.addresses.contains(&ip)
+            {
+                old.addresses.push(ip);
             }
-        } else if let Some(rest) = token.strip_prefix("pv=") {
-            pv = rest.parse().ok();
+        } else if peers.len() < MAX_SERVICES {
+            peers.insert(name, peer);
         }
     }
-    (id, pv)
+    peers.into_values().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn parses_avahi_resolved_line_with_txt() {
-        let stdout = concat!(
-            "+;wlan0;IPv4;Studio\\032iPad;_opensidecar._tcp;local\n",
-            "=;wlan0;IPv4;Studio\\032iPad;_opensidecar._tcp;local;iPad.local;192.0.2.20;9000;\"id=abc-123\" \"pv=3\"\n",
-            "=;wlan0;IPv6;Studio\\032iPad;_opensidecar._tcp;local;iPad.local;fe80::1;9000;\"id=abc-123\" \"pv=3\"\n",
+    fn caps_service_address_and_txt_counts() {
+        let record = |name: usize, ip: usize| {
+            format!(
+                "=;eth0;IPv4;Tablet{name};_sidecarchy._tcp;local;p.local;192.0.2.{ip};9443;\"v=1\" \"pv=3\" \"tls=1\" \"id=test{name}\""
+            )
+        };
+        let mut lines = (0..80).map(|name| record(name, 1)).collect::<Vec<_>>();
+        lines.extend((2..=12).map(|ip| record(0, ip)));
+        let peers = parse_avahi(&lines.join("\n"), Profile::Streaming);
+        assert_eq!(peers.len(), 64);
+        assert_eq!(
+            peers
+                .iter()
+                .find(|p| p.name == "Tablet0")
+                .unwrap()
+                .addresses
+                .len(),
+            8
         );
-        let peers = parse_avahi_browse(stdout);
-        assert_eq!(peers.len(), 1);
-        let p = &peers[0];
-        assert_eq!(p.name, "Studio iPad");
-        assert_eq!(p.port, 9000);
-        assert_eq!(p.id.as_deref(), Some("abc-123"));
-        assert_eq!(p.pv, Some(3));
-        assert!(p.addresses.contains(&"192.0.2.20".parse().unwrap()));
-        assert!(p.addresses.contains(&"fe80::1".parse().unwrap()));
-        assert_eq!(p.protocol_version(), 3);
+        let mut fields = record(0, 1);
+        for i in 0..13 {
+            fields.push_str(&format!(" \"k{i}=ok\""));
+        }
+        assert!(parse_avahi(&fields, Profile::Streaming).is_empty());
     }
-
     #[test]
-    fn absent_txt_is_tolerated() {
-        let stdout = "=;eth0;IPv4;iPad;_opensidecar._tcp;local;iPad.local;192.0.2.5;9000;\n";
-        let peers = parse_avahi_browse(stdout);
-        assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].id, None);
-        assert_eq!(peers[0].pv, None);
-        assert_eq!(peers[0].protocol_version(), 1);
-    }
-
-    #[test]
-    fn ignores_unrelated_services() {
-        let stdout = "=;eth0;IPv4;printer;_ipp._tcp;local;p.local;192.0.2.9;631;\"foo=bar\"\n";
-        assert!(parse_avahi_browse(stdout).is_empty());
+    fn avahi_requires_exact_service_and_encrypted_profile() {
+        let line = r#"=;eth0;IPv4;Studio\032iPad;_sidecarchy._tcp;local;p.local;192.0.2.4;9443;"id=test" "v=1" "pv=3" "tls=1""#;
+        assert_eq!(parse_avahi(line, Profile::Streaming)[0].name, "Studio iPad");
+        for bad in [
+            line.replace("tls=1", "tls=0"),
+            line.replace("_sidecarchy", "_opensidecar"),
+            line.replace("id=test", &format!("id={}", "x".repeat(257))),
+            line.replace("id=test", "id=bad\\010"),
+        ] {
+            assert!(parse_avahi(&bad, Profile::Streaming).is_empty());
+        }
     }
 }

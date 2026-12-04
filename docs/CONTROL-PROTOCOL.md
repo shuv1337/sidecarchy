@@ -1,4 +1,4 @@
-# Control protocol (proto 1)
+# Control protocol (proto 2)
 
 The machine contract between the Backend (`opendisplay-hypr`) and a controller
 such as the Sidecarchy plugin. Nothing here changes the plain CLI: without the
@@ -31,7 +31,7 @@ flushes every line, and `bye` before closing. Tracing goes to stderr only.
 
 | `type` | When | Fields |
 |---|---|---|
-| `hello` | First line on every connection | `proto` (1), `backend_version`, `pid`, `features` (transports only: `["usb"]`) |
+| `hello` | First line on every connection | `proto` (2), `backend_version`, `pid`, `features: ["usb", "wifi-mtls"]` |
 | `state` | After `hello`, on every change, and in reply to `status` | see below |
 | `stats` | 1 Hz while a connection is open and the Session is `streaming`, `sleeping` or `retrying` | `fps`, `encode_ms`, `queue_bytes`, `phone` — each may be `null` |
 | `bye` | Last line before exit | `reason`, `last_error` |
@@ -39,17 +39,11 @@ flushes every line, and `bye` before closing. Tracing goes to stderr only.
 `stats.encode_ms` is reserved and currently always `null`. `stats.phone` is the
 receiver's most recent stats object, passed through.
 
-Sidecarchy requires protocol 1 and a `features` array that includes `"usb"` and
-does not include `"wifi"`. It ignores unrecognized feature names. The rule
-applies to both the executable's `--capabilities --json` output and the live
-`hello`. A failed executable probe blocks discovery and launch. Sidecarchy
-closes an incompatible live peer immediately and does not reconnect to it while
-the unit is active, letting its lease expire. Re-check after the unit exits.
-A live `hello` whose `features` is missing or not an array counts as an
-incompatible peer. Because the executable can change after the probe,
-Sidecarchy also passes `--usb-only` to every `--list` and launch: this backend
-accepts it, and Wi-Fi-capable releases (0.1.1 and earlier) reject it before
-doing any discovery or networking.
+USB remains the default; reconnect never switches transports. Controllers
+must gate encrypted Wi-Fi on **both** `proto == 2` and `"wifi-mtls"` in
+`features`, reject legacy `"wifi"`, and check both the executable's
+`--capabilities --json` and the live `hello`. The v0.1.2 plugin only accepts
+proto 1. Use its matching USB-only binary until the plugin is updated.
 
 ### `state`
 
@@ -68,11 +62,16 @@ doing any discovery or networking.
   `attempt`, `next_retry_ms`); `stopping`; terminal `ended`, which adds
   `reason`.
 - `reason` ∈ `stopped`, `lease_expired`, `receiver_closed`, `receiver_refused`,
-  `receiver_withdrawn`, `identity_mismatch`, `error`. There is no error state:
+  `receiver_withdrawn`, `identity_mismatch`, `peer_not_paired`, `tls_auth_failed`,
+  `alpn_mismatch`, `receiver_busy`, `error`. There is no error state:
   errors are an `ended` reason or `last_error` on a live state.
 - `since_ms`: Unix epoch milliseconds at which the current `state` was entered.
 - `receiver.install_id` and `protocol_version` are set only after the
   receiver's `hello`. `receiver.name` is display-only, never identity.
+- `receiver.paired_id` identifies the selected Wi-Fi target even before dialing.
+  `receiver.security` appears only after admission of a live peer's `hello`:
+  `{"mode":"usb-usbmuxd"}` or `{"mode":"tls13-mtls","peer_fp":"sha256:<base64url>"}`.
+  A discovery result is never proof of authentication.
 - `output` is `null` until an output exists, while `sleeping`, and for the
   synthetic source. `output.position` is in logical layout coordinates.
 
@@ -110,14 +109,37 @@ Each prints exactly one JSON document on stdout.
   `key` is `udid:<udid>`. `usb.paired_name` is true when lockdown
   returned a device name. `known` is true when the ledger or preferences have
   seen the install ID.
+- `--list --json --wifi-mtls` also emits `_sidecarchy._tcp` routes and saved
+  manual hosts (`paired`, `encrypted`, `addresses`, `port`). Only launch
+  paired encrypted rows: `--transport=wifi --wifi-mtls --paired-id ID`.
+  Optional `--host` and `--port` change routing only. `--usb-only` conflicts
+  with both Wi-Fi scan and launch. Authentication, ALPN and trust failures
+  end the session immediately with exit 13, including on reconnect.
 - `--recover --json` — `{"schema":1,"removed":[…],"forgotten":[…],"skipped":[…]}`
   (output names). Takes the lock, runs the stale sweep, leaves parked-workspace
   records alone.
 
 `--expect-id <install_id>`: after the receiver's `hello`, a different id ends
 the Session with `identity_mismatch` (exit 13) before any output is created. A
-receiver that sends no id proceeds with
+USB receiver that sends no id proceeds with
 `last_error = "receiver identity unverified"`.
+
+### Pairing
+
+`pair --qr --json` is interactive. Read one ASCII JSON event per line:
+`ready` contains `tx_id`, `qr_uri`, `qr_matrix` (rows of 0/1), `sender_fp_short`,
+and `expires_in_s`. Keep the URI and matrix in memory only. `candidate`
+contains the verified `receiver_id`, `name`, `peer_fp`, `peer_fp_short` and
+`address`. Send `{"type":"confirm","tx_id":"…"}` only after the user checks
+the fingerprint. `dial_manual` also requires `address` (literal `ip:port`).
+`cancel`, stdin EOF, SIGTERM and expiry invalidate pending confirmation.
+`terminal.status` is `paired`, `cancelled`, `expired`, `disconnected`,
+`id_pin_conflict` or `error`. A lost ACK can be recovered with same-pin pairing.
+
+`pair --list --json` returns the schema-1 trust store. `pair --revoke ID --json`
+removes trust and stops the matching session. `pair --set-host ID HOST --json`
+saves a routing override; pass `clear` to remove it. The store defaults to
+`$XDG_DATA_HOME/opendisplay-hypr` (override: `--data-dir` or `OPENDISPLAY_DATA_DIR`).
 
 `opendisplay-hypr ctl status|stop [--socket PATH]` — a thin socket client for
 when the shell is down. `status` prints the `state` line; `stop` sends `stop`

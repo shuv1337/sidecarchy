@@ -2,20 +2,26 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use opendisplay_hypr::capture::{self, CaptureConfig};
 use opendisplay_hypr::compositor::Compositor;
 use opendisplay_hypr::compositor::hypr::HyprCompositor;
 use opendisplay_hypr::compositor::hypr::OutputGuard;
 use opendisplay_hypr::compositor::hypr::layout::{LayoutPrefs, PanelSize, plan};
-use opendisplay_hypr::config::{Command, Config, CtlVerb, DevicePreferences, MarkerVerb};
+use opendisplay_hypr::config::{
+    Command, Config, CtlVerb, DevicePreferences, MarkerVerb, TransportKind,
+};
 use opendisplay_hypr::control::{
     self, ControlServer, CtlAction, EndedReason, LockError, MarkerAction, PublicState,
-    ReceiverInfo, SessionLock, Status, StopCause,
+    ReceiverInfo, ReceiverSecurity, SessionLock, Status, StopCause,
 };
 use opendisplay_hypr::encode::SwscaleFrameConverter;
 use opendisplay_hypr::input::InputEvent;
 use opendisplay_hypr::input::pointer::{PointerConfig, VirtualPointer};
+use opendisplay_hypr::pairing::{
+    self,
+    store::{Receiver, Store, host_port},
+};
 use opendisplay_hypr::runtime::{Runtime, UsbIdentity, sweep_stale};
 use opendisplay_hypr::session::{
     ConnectionEnd, EndReason, Phase, SenderHealth, Session, SessionConfig, SessionHandler,
@@ -52,6 +58,39 @@ fn main() -> ExitCode {
         )
         .init();
     let config = Config::parse();
+    if config.usb_only && matches!(&config.command, Some(Command::Pair(options)) if options.qr) {
+        Config::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--usb-only forbids Wi-Fi pairing",
+            )
+            .exit();
+    }
+    if matches!(config.transport, TransportKind::Usb)
+        && (config.paired_id.is_some() || config.host.is_some() || config.port.is_some())
+    {
+        Config::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "Wi-Fi routing options require --transport=wifi",
+            )
+            .exit();
+    }
+    if matches!(config.transport, TransportKind::Wifi) && (!config.wifi_mtls || config.usb_only) {
+        Config::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--transport=wifi requires --wifi-mtls and excludes --usb-only",
+            )
+            .exit();
+    }
+    if let Some(host) = &config.host
+        && host_port(host, 9443).is_err()
+    {
+        Config::command()
+            .error(clap::error::ErrorKind::InvalidValue, "invalid --host")
+            .exit();
+    }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -94,6 +133,10 @@ async fn connect_compositor() -> Result<HyprCompositor> {
 }
 
 async fn run(config: Config) -> Result<u8> {
+    if let Some(Command::Pair(options)) = &config.command {
+        pairing::run(options, config.data_dir.as_deref()).await?;
+        return Ok(0);
+    }
     if let Some(Command::Ctl { action, socket }) = &config.command {
         let path = match socket {
             Some(path) => path.clone(),
@@ -122,7 +165,7 @@ async fn run(config: Config) -> Result<u8> {
         return Ok(0);
     }
     if config.list {
-        return list_receivers(config.json).await.map(|()| 0);
+        return list_receivers(&config).await.map(|()| 0);
     }
     if config.recover {
         return recover(config.json).await.map(|()| 0);
@@ -153,10 +196,23 @@ enum Outcome {
 async fn run_session(config: &Config) -> Result<u8> {
     // The lock comes first: before the stale-socket unlink, the sweep, and
     // any output.
-    let lock = acquire_lock()?;
-    let status = Status::new(receiver_info(config), config.lease_grace);
-    let server = match config.control_socket_path()? {
-        Some(path) => Some(ControlServer::bind(status.clone(), path, &lock)?),
+    let mut lock = acquire_lock()?;
+    let wifi = matches!(config.transport, TransportKind::Wifi);
+    let mut path = config.control_socket_path()?;
+    let mut grace = config.lease_grace;
+    if wifi && path.is_none() {
+        path = Some(control::runtime_dir()?.join("wifi.sock"));
+        grace = 0;
+    }
+    let status = Status::new(receiver_info(config), grace);
+    let server = match path {
+        Some(path) => {
+            let server = ControlServer::bind(status.clone(), path.clone(), &lock)?;
+            if wifi {
+                lock.register_wifi(&path)?;
+            }
+            Some(server)
+        }
         None => None,
     };
     spawn_signal_task(status.clone());
@@ -178,6 +234,10 @@ async fn run_session(config: &Config) -> Result<u8> {
                     (EndedReason::ReceiverWithdrawn, None, lost)
                 }
                 EndReason::DialRefused => (EndedReason::ReceiverRefused, None, lost),
+                EndReason::TlsAuthFailed => (EndedReason::TlsAuthFailed, None, EXIT_RECEIVER),
+                EndReason::PeerNotPaired => (EndedReason::PeerNotPaired, None, EXIT_RECEIVER),
+                EndReason::AlpnMismatch => (EndedReason::AlpnMismatch, None, EXIT_RECEIVER),
+                EndReason::ReceiverBusy => (EndedReason::ReceiverBusy, None, EXIT_RECEIVER),
                 EndReason::IdentityMismatch => (
                     EndedReason::IdentityMismatch,
                     Some("receiver install ID does not match the selection".to_owned()),
@@ -193,7 +253,9 @@ async fn run_session(config: &Config) -> Result<u8> {
     };
     match &outcome {
         Err(error) => tracing::error!("session failed: {error:#}"),
-        Ok(_) if code != 0 => tracing::error!(?reason, "session ended"),
+        Ok(_) if code != 0 => {
+            tracing::error!(reason = %serde_json::to_value(reason)?, "session ended")
+        }
         Ok(_) => tracing::info!(?reason, "session ended"),
     }
     status.end(reason, last_error);
@@ -205,6 +267,12 @@ async fn run_session(config: &Config) -> Result<u8> {
 }
 
 async fn session_body(config: &Config, status: &Status) -> Result<Outcome> {
+    if matches!(config.transport, TransportKind::Wifi) && paired_receiver(config).await.is_err() {
+        return Ok(Outcome::Ended {
+            reason: EndReason::PeerNotPaired,
+            ever_connected: false,
+        });
+    }
     if config.source.as_deref() == Some("testpattern") {
         let bitrate = config.bitrate.unwrap_or(18_000_000);
         let handler = TestPatternHandler::new(config.encoder, config.fps, bitrate);
@@ -260,7 +328,12 @@ fn spawn_signal_task(status: Status) {
 
 fn receiver_info(config: &Config) -> ReceiverInfo {
     ReceiverInfo {
-        transport: "usb".to_owned(),
+        transport: match config.transport {
+            TransportKind::Usb => "usb",
+            TransportKind::Wifi => "wifi",
+        }
+        .to_owned(),
+        paired_id: config.paired_id.clone(),
         udid: config.usb_udid.clone(),
         ..ReceiverInfo::default()
     }
@@ -271,6 +344,7 @@ struct Observed<H> {
     inner: H,
     status: Status,
     expects_id: bool,
+    peer_fp: Option<String>,
 }
 
 impl<H> Observed<H> {
@@ -279,6 +353,7 @@ impl<H> Observed<H> {
             inner,
             status,
             expects_id: config.expect_id.is_some(),
+            peer_fp: None,
         }
     }
 }
@@ -308,6 +383,14 @@ impl<H: SessionHandler> SessionHandler for Observed<H> {
             hello.protocol_version(),
             hello.device.as_deref(),
             self.expects_id && hello.id.is_none(),
+            ReceiverSecurity {
+                mode: if self.peer_fp.is_some() {
+                    "tls13-mtls"
+                } else {
+                    "usb-usbmuxd"
+                },
+                peer_fp: self.peer_fp.clone(),
+            },
         );
         self.inner.on_peer_hello(hello, settled);
     }
@@ -344,10 +427,15 @@ impl<H: SessionHandler> SessionHandler for Observed<H> {
     }
 }
 
-async fn list_receivers(json: bool) -> Result<()> {
+async fn list_receivers(config: &Config) -> Result<()> {
     let usb = transport::list_devices().await;
-    if json {
-        return list_receivers_json(usb).await;
+    if config.json {
+        return list_receivers_json(usb, config).await;
+    }
+    if config.wifi_mtls {
+        for row in wifi_rows(config).await?.0 {
+            println!("wifi\t{}\t{}", row["name"], row["install_id"]);
+        }
     }
     match usb {
         Ok(devices) => {
@@ -364,6 +452,7 @@ async fn list_receivers(json: bool) -> Result<()> {
 /// `errors`, never as a non-zero exit.
 async fn list_receivers_json(
     usb: Result<Vec<transport::UsbmuxDevice>, transport::UsbmuxError>,
+    config: &Config,
 ) -> Result<()> {
     let state = StateStore::open_default().ok();
     let preferences = DevicePreferences::load().unwrap_or_default();
@@ -400,6 +489,15 @@ async fn list_receivers_json(
         }
         Err(error) => errors["usb"] = json!(error.to_string()),
     }
+    if config.wifi_mtls {
+        match wifi_rows(config).await {
+            Ok((rows, error)) => {
+                receivers.extend(rows);
+                errors["wifi"] = json!(error);
+            }
+            Err(e) => errors["wifi"] = json!(e.to_string()),
+        }
+    }
     println!(
         "{}",
         control::to_ascii_json_string(
@@ -407,6 +505,43 @@ async fn list_receivers_json(
         )
     );
     Ok(())
+}
+
+async fn wifi_rows(config: &Config) -> Result<(Vec<serde_json::Value>, Option<String>)> {
+    let records = Store::open(config.data_dir.as_deref()).await?.read()?;
+    let discovery = transport::browse_with_fallback(Duration::from_secs(2)).await;
+    let error = discovery.as_ref().err().map(ToString::to_string);
+    let mut rows = std::collections::BTreeMap::new();
+    let row = |id: &str, name: &str, addresses: Vec<String>, port: u16, paired: bool| {
+        json!({
+            "transport":"wifi","key":format!("wifi:{id}"),"name":name,"install_id":id,"protocol_version":3,
+            "paired":paired,"encrypted":true,"known":paired,"addresses":addresses,"port":port,
+            "wifi":{"address":addresses.first(),"addresses":addresses,"port":port},"usb":null
+        })
+    };
+    for peer in discovery.unwrap_or_default() {
+        let saved = records.find(&peer.id);
+        rows.insert(
+            peer.id.clone(),
+            row(
+                &peer.id,
+                saved.map_or(peer.name.as_str(), |r| &r.name),
+                peer.addresses.iter().map(ToString::to_string).collect(),
+                peer.port,
+                saved.is_some(),
+            ),
+        );
+    }
+    for receiver in records.receivers {
+        if let Some(host) = &receiver.manual_host {
+            let (host, port) = host_port(host, receiver.port)?;
+            rows.insert(
+                receiver.id.clone(),
+                row(&receiver.id, &receiver.name, vec![host], port, true),
+            );
+        }
+    }
+    Ok((rows.into_values().collect(), error))
 }
 
 /// Lock, run the stale sweep, report. Parked-workspace records are untouched.
@@ -521,30 +656,46 @@ async fn run_output_tool(config: &Config) -> Result<()> {
     action.and(cleanup)
 }
 
-async fn run_session_loop<H>(config: &Config, handler: &mut H, status: &Status) -> Result<Outcome>
+async fn run_session_loop<H>(
+    config: &Config,
+    handler: &mut Observed<H>,
+    status: &Status,
+) -> Result<Outcome>
 where
     H: SessionHandler,
 {
     let session_config = SessionConfig {
         max_pending_bytes: config.max_pending_bytes,
-        expect_id: config.expect_id.clone(),
+        expect_id: if matches!(config.transport, TransportKind::Wifi) {
+            config.paired_id.clone()
+        } else {
+            config.expect_id.clone()
+        },
+        wifi_strict_hello: matches!(config.transport, TransportKind::Wifi),
         give_up_before_first_connect: config.control_socket.is_some(),
         ..SessionConfig::default()
     };
     let mut session = Session::new(session_config);
     let mut attempt = 0u32;
+    let mut sleep_delay = 1;
     status.set_state(PublicState::Connecting);
     loop {
         let dial = tokio::select! {
-            value = dial_once(config) => value,
+            value = dial_once(config, attempt > 0 || sleep_delay > 1) => value,
             cause = status.stop_requested() => {
                 session.cancel(Instant::now());
                 return Ok(Outcome::Stopped(cause));
             }
         };
-        let (stream, identity) = match dial {
+        let (stream, identity, peer_fp) = match dial {
             Ok(value) => value,
             Err(error) => {
+                if let Some(terminal) = error.downcast_ref::<Terminal>() {
+                    return Ok(Outcome::Ended {
+                        reason: terminal.0,
+                        ever_connected: session.machine.ever_connected(),
+                    });
+                }
                 tracing::info!(%error, "receiver unavailable; retrying");
                 let refused = error.chain().any(|cause| {
                     cause
@@ -558,9 +709,17 @@ where
                         ever_connected: session.machine.ever_connected(),
                     });
                 }
-                let delay = Duration::from_secs(1);
+                let delay = if matches!(config.transport, TransportKind::Wifi)
+                    && session.phase() == Phase::AwaitingWake
+                {
+                    let delay = sleep_delay;
+                    sleep_delay = (sleep_delay * 2).min(8);
+                    Duration::from_secs(delay)
+                } else {
+                    Duration::from_secs(1)
+                };
+                attempt = attempt.saturating_add(1);
                 if session.machine.ever_connected() && session.phase() != Phase::AwaitingWake {
-                    attempt += 1;
                     status.set_retrying(attempt, delay);
                 }
                 tokio::select! {
@@ -574,6 +733,7 @@ where
             }
         };
         attempt = 0;
+        handler.peer_fp = peer_fp;
         handler.on_usb_transport(
             identity.as_ref().map(|value| value.udid.as_str()),
             identity.as_ref().and_then(|value| value.name.as_deref()),
@@ -595,9 +755,18 @@ where
                 });
             }
             ConnectionEnd::Disconnected { redial_after } => {
+                let mut redial_after = redial_after;
                 if session.phase() != Phase::AwaitingWake {
+                    sleep_delay = 1;
                     attempt += 1;
                     status.set_retrying(attempt, redial_after);
+                } else if matches!(config.transport, TransportKind::Wifi) {
+                    // A fresh hello before sleeping begins a new sleep interval.
+                    if session.last_hello().is_some() {
+                        sleep_delay = 1;
+                    }
+                    redial_after = Duration::from_secs(sleep_delay);
+                    sleep_delay = (sleep_delay * 2).min(8);
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(redial_after) => {}
@@ -611,7 +780,79 @@ where
     }
 }
 
-async fn dial_once(config: &Config) -> Result<(BoxStream, Option<UsbIdentity>)> {
+#[derive(Debug, thiserror::Error)]
+#[error("{0:?}")]
+struct Terminal(EndReason);
+
+async fn paired_receiver(config: &Config) -> Result<(Store, Receiver)> {
+    let id = config.paired_id.as_deref().context("peer_not_paired")?;
+    let store = Store::open(config.data_dir.as_deref()).await?;
+    let receiver = store.read()?.find(id).cloned().context("peer_not_paired")?;
+    Ok((store, receiver))
+}
+
+async fn dial_once(
+    config: &Config,
+    rediscover: bool,
+) -> Result<(BoxStream, Option<UsbIdentity>, Option<String>)> {
+    if matches!(config.transport, TransportKind::Wifi) {
+        let (store, receiver) = paired_receiver(config)
+            .await
+            .map_err(|e| e.context(Terminal(EndReason::PeerNotPaired)))?;
+        let mut routes = Vec::new();
+        if let Some(host) = config.host.as_ref().or(receiver.manual_host.as_ref()) {
+            let (host, port) = host_port(host, receiver.port)?;
+            routes.extend(
+                tokio::net::lookup_host((host.as_str(), config.port.unwrap_or(port)))
+                    .await?
+                    .take(8),
+            );
+        } else {
+            if rediscover || receiver.last_addresses.is_empty() {
+                for peer in transport::browse_with_fallback(Duration::from_secs(1))
+                    .await
+                    .unwrap_or_default()
+                {
+                    if peer.id == receiver.id {
+                        routes.extend(peer.socket_addrs());
+                    }
+                }
+            }
+            routes.extend(
+                receiver
+                    .last_addresses
+                    .iter()
+                    .map(|ip| std::net::SocketAddr::new(*ip, receiver.port)),
+            );
+        }
+        for mut addr in routes {
+            if let Some(port) = config.port {
+                addr.set_port(port);
+            }
+            let current = store
+                .read()
+                .and_then(|r| r.find(&receiver.id).cloned().context("peer_not_paired"))
+                .map_err(|e| e.context(Terminal(EndReason::PeerNotPaired)))?;
+            let pin = transport::SpkiPin::from_b64url(&current.spki_sha256)
+                .map_err(|e| e.context(Terminal(EndReason::TlsAuthFailed)))?;
+            match transport::dial_mtls_streaming(addr, &store.identity, pin).await {
+                Ok((tls, verified)) if verified.peer_id == current.id => {
+                    return Ok((
+                        Box::new(tls),
+                        None,
+                        Some(format!("sha256:{}", verified.peer_pin)),
+                    ));
+                }
+                Ok(_) => return Err(Terminal(EndReason::IdentityMismatch).into()),
+                Err(e) if e.is::<transport::DialError>() => continue,
+                Err(e) if e.is::<transport::mtls::AlpnMismatch>() => {
+                    return Err(e.context(Terminal(EndReason::AlpnMismatch)));
+                }
+                Err(e) => return Err(e.context(Terminal(EndReason::TlsAuthFailed))),
+            }
+        }
+        bail!("no reachable Wi-Fi route");
+    }
     let (device, stream) = transport::usbmux_dial(config.usb_udid.as_deref(), APP_PORT)
         .await
         .inspect_err(|error| {
@@ -626,5 +867,6 @@ async fn dial_once(config: &Config) -> Result<(BoxStream, Option<UsbIdentity>)> 
             udid: device.udid,
             name,
         }),
+        None,
     ))
 }

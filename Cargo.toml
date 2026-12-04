@@ -20,6 +20,7 @@ nix = { version = "0.30", features = ["fs", "signal", "socket"] }
 parking_lot = "0.12"
 plist = "1.8"
 png = "0.17"
+qrcode = { version = "0.14", default-features = false }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -35,6 +36,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x509-parser = "0.17"
+zeroize = "1"
 
 [dev-dependencies]
 tempfile = "3.20"

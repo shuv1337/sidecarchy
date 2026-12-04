@@ -4,6 +4,7 @@ pub mod config;
 pub mod control;
 pub mod encode;
 pub mod input;
+pub mod pairing;
 pub mod runtime;
 pub mod session;
 pub mod source;

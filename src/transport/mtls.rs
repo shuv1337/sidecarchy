@@ -167,7 +167,11 @@ pub fn derive_id(spki_der: &[u8; SPKI_P256_LEN]) -> String {
     b.copy_from_slice(&d.as_ref()[..16]);
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    let h = hex_lower(&b);
+    format_uuid(&b)
+}
+
+pub(crate) fn format_uuid(bytes: &[u8; 16]) -> String {
+    let h = hex_lower(bytes);
     format!(
         "{}-{}-{}-{}-{}",
         &h[0..8],
@@ -180,10 +184,10 @@ pub fn derive_id(spki_der: &[u8; SPKI_P256_LEN]) -> String {
 
 /// Compute 16-char lowercase hex Bonjour discovery tag for raw 16-byte pairing token (`WIRE-PROTOCOL.md` §6.2).
 pub fn pair_tag(tok_bytes: &[u8; 16]) -> String {
-    let mut input = Vec::with_capacity(PAIR_TAG_DOMAIN.len() + 16);
-    input.extend_from_slice(PAIR_TAG_DOMAIN);
-    input.extend_from_slice(tok_bytes);
-    let d = digest(&SHA256, &input);
+    let mut hash = ring::digest::Context::new(&SHA256);
+    hash.update(PAIR_TAG_DOMAIN);
+    hash.update(tok_bytes);
+    let d = hash.finish();
     hex_lower(&d.as_ref()[..8])
 }
 
@@ -247,26 +251,6 @@ impl DeviceIdentity {
             key_spki == spki_der,
             "private key public point does not match certificate SPKI"
         );
-        let pin = spki_sha256(&spki_der);
-        let device_id = derive_id(&spki_der);
-        Ok(Self {
-            cert_der,
-            pkcs8_der,
-            spki_der,
-            pin,
-            device_id,
-        })
-    }
-
-    /// Construct from a DER certificate and PKCS#8 DER key WITHOUT checking key/cert equality.
-    ///
-    /// Intended strictly for negative tests proving that a valid pinned certificate paired with
-    /// the wrong private key fails TLS 1.3 `CertificateVerify`.
-    pub fn from_cert_and_pkcs8_der_unchecked(
-        cert_der: Vec<u8>,
-        pkcs8_der: Vec<u8>,
-    ) -> Result<Self> {
-        let spki_der = extract_p256_spki_der(&cert_der)?;
         let pin = spki_sha256(&spki_der);
         let device_id = derive_id(&spki_der);
         Ok(Self {
@@ -361,7 +345,7 @@ fn into_raw_fd(fd: OwnedFd) -> std::os::fd::RawFd {
     fd.into_raw_fd()
 }
 
-fn ensure_owner_dir_nofollow(parent: &Path, subdir: &str) -> Result<OwnedFd> {
+pub(crate) fn ensure_owner_dir_nofollow(parent: &Path, subdir: &str) -> Result<OwnedFd> {
     std::fs::create_dir_all(parent)
         .with_context(|| format!("create parent dir {}", parent.display()))?;
     let parent_fd = open(
@@ -371,7 +355,8 @@ fn ensure_owner_dir_nofollow(parent: &Path, subdir: &str) -> Result<OwnedFd> {
     )
     .with_context(|| format!("open parent dir {}", parent.display()))?;
     match mkdirat(&parent_fd, subdir, Mode::from_bits_truncate(0o700)) {
-        Ok(()) | Err(Errno::EEXIST) => {}
+        Ok(()) => nix::unistd::fsync(&parent_fd)?,
+        Err(Errno::EEXIST) => {}
         Err(err) => return Err(err).with_context(|| format!("mkdirat {subdir}")),
     }
     let dir_fd = openat(
@@ -395,7 +380,11 @@ fn ensure_owner_dir_nofollow(parent: &Path, subdir: &str) -> Result<OwnedFd> {
     Ok(dir_fd)
 }
 
-fn write_file_atomic_nofollow(dir_fd: &OwnedFd, file_name: &str, data: &[u8]) -> Result<()> {
+pub(crate) fn write_file_atomic_nofollow(
+    dir_fd: &OwnedFd,
+    file_name: &str,
+    data: &[u8],
+) -> Result<()> {
     let mut suffix = [0u8; 8];
     SystemRandom::new()
         .fill(&mut suffix)
@@ -512,6 +501,60 @@ impl ServerCertVerifier for PinnedSpkiServerVerifier {
         )
     }
 
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+    }
+}
+
+/// Only installed by `dial_pairing`. The SPKI is extracted from the completed
+/// handshake, then authenticated by the QR secret and explicit user approval.
+#[derive(Debug)]
+struct PairingCertVerifier;
+
+impl ServerCertVerifier for PairingCertVerifier {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        chain: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        if !chain.is_empty() || extract_p256_spki_der(leaf.as_ref()).is_err() {
+            return Err(TlsError::InvalidCertificate(
+                rustls::CertificateError::BadEncoding,
+            ));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Err(TlsError::PeerIncompatible(
+            PeerIncompatible::Tls12NotOfferedOrEnabled,
+        ))
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        if dss.scheme != SignatureScheme::ECDSA_NISTP256_SHA256 {
+            return Err(TlsError::PeerIncompatible(
+                PeerIncompatible::NoSignatureSchemesInCommon,
+            ));
+        }
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &ring_provider().signature_verification_algorithms,
+        )
+    }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         vec![SignatureScheme::ECDSA_NISTP256_SHA256]
     }
@@ -668,9 +711,20 @@ pub fn build_mtls_client_config(
     expected_server_pin: SpkiPin,
     alpn: &[u8],
 ) -> Result<(ClientConfig, Arc<ClientAuthState>)> {
+    client_config(
+        local,
+        Arc::new(PinnedSpkiServerVerifier::new(expected_server_pin)),
+        alpn,
+    )
+}
+
+fn client_config(
+    local: &DeviceIdentity,
+    verifier: Arc<dyn ServerCertVerifier>,
+    alpn: &[u8],
+) -> Result<(ClientConfig, Arc<ClientAuthState>)> {
     let certified = local.certified_key()?;
     let (resolver, auth_state) = TrackingClientCertResolver::new(certified);
-    let verifier = Arc::new(PinnedSpkiServerVerifier::new(expected_server_pin));
     let mut config = ClientConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("configure TLS 1.3 client")?
@@ -695,28 +749,52 @@ pub async fn dial_mtls(
 ) -> Result<(ClientTlsStream<TcpStream>, VerifiedPeerInfo)> {
     ensure!(!expected_alpn.is_empty(), "ALPN protocol must not be empty");
     let (config, auth_state) = build_mtls_client_config(local, expected_server_pin, expected_alpn)?;
+    let tcp = super::dial_timeout(addr, timeout).await?;
+    handshake(tcp, config, auth_state, expected_alpn).await
+}
+
+pub(crate) async fn dial_pairing(
+    addr: SocketAddr,
+    local: &DeviceIdentity,
+) -> Result<(ClientTlsStream<TcpStream>, VerifiedPeerInfo)> {
+    let tcp = super::dial_timeout(addr, Duration::from_secs(3)).await?;
+    let (config, state) = client_config(local, Arc::new(PairingCertVerifier), ALPN_PAIRING)?;
+    handshake(tcp, config, state, ALPN_PAIRING).await
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("ALPN mismatch")]
+pub struct AlpnMismatch;
+
+async fn handshake(
+    tcp: TcpStream,
+    config: ClientConfig,
+    auth_state: Arc<ClientAuthState>,
+    expected_alpn: &[u8],
+) -> Result<(ClientTlsStream<TcpStream>, VerifiedPeerInfo)> {
     let connector = TlsConnector::from(Arc::new(config));
     // SNI is disabled (`enable_sni = false`), so this placeholder name is never sent on the wire.
     let server_name = ServerName::try_from("sidecarchy.invalid")
         .map_err(|_| anyhow!("invalid placeholder server name"))?;
 
-    tokio::time::timeout(timeout, async {
-        let tcp = TcpStream::connect(addr)
-            .await
-            .with_context(|| format!("TCP connect {addr}"))?;
-        let _ = tcp.set_nodelay(true);
-        let tls = connector
-            .connect(server_name, tcp)
-            .await
-            .context("TLS 1.3 mTLS handshake failed")?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let tls = connector.connect(server_name, tcp).await.map_err(|err| {
+            if matches!(
+                err.get_ref().and_then(|e| e.downcast_ref::<TlsError>()),
+                Some(TlsError::AlertReceived(
+                    rustls::AlertDescription::NoApplicationProtocol
+                ))
+            ) {
+                anyhow::Error::new(AlpnMismatch)
+            } else {
+                anyhow::Error::new(err).context("TLS 1.3 mTLS handshake failed")
+            }
+        })?;
 
         let (_, conn) = tls.get_ref();
-        ensure!(
-            conn.alpn_protocol() == Some(expected_alpn),
-            "ALPN mismatch: expected {:?}, got {:?}",
-            String::from_utf8_lossy(expected_alpn),
-            conn.alpn_protocol().map(String::from_utf8_lossy)
-        );
+        if conn.alpn_protocol() != Some(expected_alpn) {
+            return Err(AlpnMismatch.into());
+        }
         ensure!(
             auth_state.requested.load(Ordering::Acquire),
             "peer did not request mutual TLS client authentication"
@@ -731,10 +809,6 @@ pub async fn dial_mtls(
         let leaf = peer_certs.first().context("empty peer certificate chain")?;
         let spki = extract_p256_spki_der(leaf.as_ref())?;
         let peer_pin = spki_sha256(&spki);
-        ensure!(
-            peer_pin.ct_eq(&expected_server_pin),
-            "post-handshake peer SPKI pin mismatch"
-        );
         let peer_id = derive_id(&spki);
 
         Ok((

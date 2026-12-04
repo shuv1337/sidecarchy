@@ -346,8 +346,8 @@ fn capabilities_json_is_the_hello_object() {
     assert!(std::str::from_utf8(&output.stdout).unwrap().is_ascii());
     let doc = stdout_json(output);
     assert_eq!(doc["type"], "hello");
-    assert_eq!(doc["proto"], 1);
-    assert_eq!(doc["features"], serde_json::json!(["usb"]));
+    assert_eq!(doc["proto"], 2);
+    assert_eq!(doc["features"], serde_json::json!(["usb", "wifi-mtls"]));
     assert!(doc["backend_version"].is_string());
     assert!(doc["pid"].is_u64());
 }
@@ -384,7 +384,7 @@ fn controlled_session_reports_states_and_stops_on_command() {
 
     let hello = control.next().unwrap();
     assert_eq!(hello["type"], "hello", "hello is the first line");
-    assert_eq!(hello["proto"], 1);
+    assert_eq!(hello["proto"], 2);
     assert_eq!(hello["pid"], backend.child.id());
     let first = control.next().unwrap();
     assert_eq!(first["type"], "state", "a full state follows hello");

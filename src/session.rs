@@ -35,6 +35,10 @@ pub enum EndReason {
     Cancelled,
     /// `hello.id` differed from the expected install ID.
     IdentityMismatch,
+    ReceiverBusy,
+    TlsAuthFailed,
+    AlpnMismatch,
+    PeerNotPaired,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +95,7 @@ pub struct SessionConfig {
     pub max_pending_bytes: usize,
     /// End the session when `hello.id` is present and differs.
     pub expect_id: Option<String>,
+    pub wifi_strict_hello: bool,
     /// Apply the refusal and grace limits before the first connection too.
     /// Off for the plain CLI, which waits for a receiver indefinitely.
     pub give_up_before_first_connect: bool,
@@ -110,6 +115,7 @@ impl Default for SessionConfig {
             refusals_before_give_up: 3,
             max_pending_bytes: 2_000_000,
             expect_id: None,
+            wifi_strict_hello: false,
             give_up_before_first_connect: false,
         }
     }
@@ -179,6 +185,8 @@ pub enum SessionError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Control(#[from] crate::wire::msg::MsgError),
+    #[error(transparent)]
+    Writer(#[from] crate::transport::SubmitError),
 }
 
 /// Pure session state. Time is injected so debounce and grace are testable.
@@ -259,6 +267,10 @@ impl Machine {
     }
 
     fn on_connected(&mut self, now: Instant) -> Vec<Action> {
+        if self.config.wifi_strict_hello {
+            self.last_hello = None;
+            self.pending_rebuild = None;
+        }
         self.connected = true;
         self.ever_connected = true;
         self.consecutive_refusals = 0;
@@ -317,6 +329,11 @@ impl Machine {
     }
 
     fn on_inbound(&mut self, msg: Inbound, now: Instant) -> Vec<Action> {
+        if self.waiting_for_wifi_hello()
+            && (self.hello_expired(now) || !matches!(msg, Inbound::Hello(_) | Inbound::Busy { .. }))
+        {
+            return self.end(EndReason::IdentityMismatch);
+        }
         self.last_rx = Some(now);
         match msg {
             Inbound::Hello(hello) => self.on_hello(hello, now),
@@ -334,6 +351,10 @@ impl Machine {
             }
             Inbound::Stats(v) => vec![Action::LogStats(v)],
             Inbound::Sleeping => self.on_sleeping(),
+            Inbound::Busy { .. } if self.config.wifi_strict_hello => {
+                self.end(EndReason::ReceiverBusy)
+            }
+            Inbound::Busy { .. } => Vec::new(),
             Inbound::Closing => self.end(EndReason::Closing),
             Inbound::CursorAck => Vec::new(),
             Inbound::Unknown { type_name, .. } => {
@@ -346,7 +367,26 @@ impl Machine {
         }
     }
 
-    fn on_hello(&mut self, hello: Hello, now: Instant) -> Vec<Action> {
+    fn waiting_for_wifi_hello(&self) -> bool {
+        self.config.wifi_strict_hello && self.connected && self.last_hello.is_none()
+    }
+    fn hello_expired(&self, now: Instant) -> bool {
+        self.last_rx
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
+    }
+    fn on_hello(&mut self, mut hello: Hello, now: Instant) -> Vec<Action> {
+        if self.config.wifi_strict_hello {
+            if hello.id.is_none()
+                || hello.id != self.config.expect_id
+                || hello.pv != Some(3)
+                || !(1..=16384).contains(&hello.pixels_wide)
+                || !(1..=16384).contains(&hello.pixels_high)
+                || !(0.25..=16.0).contains(&hello.scale)
+            {
+                return self.end(EndReason::IdentityMismatch);
+            }
+            hello.cursor_port = None;
+        }
         if let (Some(expected), Some(actual)) = (&self.config.expect_id, &hello.id)
             && expected != actual
         {
@@ -365,6 +405,9 @@ impl Machine {
         }
 
         let waking = self.phase == Phase::AwaitingWake || !self.display_live;
+        if self.config.wifi_strict_hello {
+            self.phase = Phase::Streaming;
+        }
         self.last_hello = Some(hello.clone());
 
         if waking && self.applied.is_none() {
@@ -415,6 +458,13 @@ impl Machine {
     }
 
     fn on_tick(&mut self, now: Instant) -> Vec<Action> {
+        if self.waiting_for_wifi_hello() {
+            return if self.hello_expired(now) {
+                self.end(EndReason::IdentityMismatch)
+            } else {
+                vec![]
+            };
+        }
         let mut actions = Vec::new();
 
         if let Some((hello, due)) = self.pending_rebuild.clone()
@@ -480,6 +530,15 @@ fn display_geometry(hello: &Hello) -> (u32, u32, u64) {
 pub struct Session {
     pub machine: Machine,
     writer: Option<WriterHandle>,
+}
+
+/// Dropping `Session::run` (for example, on revoke) must also drop the
+/// transport's write half, even if the receiver has stopped reading video.
+struct AbortWriter(tokio::task::AbortHandle);
+impl Drop for AbortWriter {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Session {
@@ -549,10 +608,14 @@ impl Session {
         let max_pending = self.machine.config.max_pending_bytes;
         let (read, write) = tokio::io::split(stream);
         let (handle, writer_task) = spawn_writer(write, max_pending);
+        let _abort_on_cancel = AbortWriter(writer_task.abort_handle());
         self.writer = Some(handle.clone());
         handler.on_writer(Some(handle.clone()));
         let result = self.read_loop(read, handle.clone(), handler).await;
         handle.close();
+        if self.machine.config.wifi_strict_hello {
+            writer_task.abort();
+        }
         let _ = writer_task.await;
         handler.on_writer(None);
         self.writer = None;
@@ -589,6 +652,8 @@ impl Session {
                                 if let Some(end) = self.apply_actions(actions, &writer, handler).await? {
                                     return Ok(end);
                                 }
+                            } else if self.machine.config.wifi_strict_hello {
+                                return Ok(ConnectionEnd::Finished(EndReason::IdentityMismatch));
                             }
                         }
                         Err(e) if e.is_closed() => {
@@ -598,6 +663,8 @@ impl Session {
                             );
                             return self.actions_to_end(actions, &writer, handler).await;
                         }
+                        Err(FrameError::Io(_)) if self.machine.config.wifi_strict_hello =>
+                            return Ok(ConnectionEnd::Finished(EndReason::TlsAuthFailed)),
                         Err(e) => return Err(e.into()),
                     }
                 }
@@ -631,7 +698,7 @@ impl Session {
             match action {
                 Action::Send(msg) => {
                     let bytes = encode_control(&msg)?;
-                    let _ = writer.submit_control(bytes);
+                    writer.submit_control(bytes)?;
                 }
                 Action::PeerHello { hello, settled } => {
                     handler.on_peer_hello(&hello, settled);
@@ -1079,6 +1146,81 @@ mod tests {
         fn on_unknown(&mut self, _type_name: &str) {}
         fn sender_health(&self) -> SenderHealth {
             SenderHealth::default()
+        }
+    }
+
+    fn strict_machine() -> (Machine, Instant) {
+        let now = Instant::now();
+        let mut machine = Machine::new(SessionConfig {
+            wifi_strict_hello: true,
+            expect_id: Some("FAKE-3".into()),
+            ..Default::default()
+        });
+        machine.handle(Event::Connected, now);
+        (machine, now)
+    }
+
+    #[test]
+    fn wifi_first_frame_gate_is_rearmed_on_reconnect() {
+        for raw in [
+            r#"{"type":"touch","phase":"began","x":0.5,"y":0.5}"#,
+            r#"{"type":"pencil","phase":"down","x":0.5,"y":0.5}"#,
+            r#"{"type":"kf"}"#,
+            r#"{"type":"stats"}"#,
+        ] {
+            for reconnect in [false, true] {
+                let (mut m, now) = strict_machine();
+                if reconnect {
+                    m.handle(Event::Inbound(Inbound::Hello(hello(800, 600))), now);
+                    m.handle(Event::Disconnected { refused: false }, now);
+                    m.handle(Event::Connected, now);
+                }
+                let msg = parse_inbound(raw.as_bytes()).unwrap();
+                assert_eq!(
+                    m.handle(Event::Inbound(msg), now),
+                    vec![Action::End(EndReason::IdentityMismatch)]
+                );
+            }
+        }
+        let (mut m, now) = strict_machine();
+        assert_eq!(
+            m.handle(Event::Tick, now + Duration::from_secs(5)),
+            vec![Action::End(EndReason::IdentityMismatch)]
+        );
+    }
+    #[test]
+    fn wifi_validates_all_hellos_before_dispatch_and_strips_cursor_port() {
+        for (id, pv, w, scale) in [
+            (None, Some(3), 800, 1.),
+            (Some("other"), Some(3), 800, 1.),
+            (Some("FAKE-3"), None, 800, 1.),
+            (Some("FAKE-3"), Some(2), 800, 1.),
+            (Some("FAKE-3"), Some(3), 0, 1.),
+            (Some("FAKE-3"), Some(3), 800, 0.),
+        ] {
+            for repeat in [false, true] {
+                let (mut m, now) = strict_machine();
+                if repeat {
+                    let actions = m.handle(
+                        Event::Inbound(Inbound::Hello(hello_cursor(800, 600, 9001))),
+                        now,
+                    );
+                    assert!(
+                        actions.iter().any(
+                            |a| matches!(a,Action::ApplyDisplay(h) if h.cursor_port.is_none())
+                        )
+                    );
+                    assert!(m.last_hello().unwrap().cursor_port.is_none());
+                }
+                let mut h = hello(w, 900);
+                h.id = id.map(str::to_owned);
+                h.pv = pv;
+                h.scale = scale;
+                assert_eq!(
+                    m.handle(Event::Inbound(Inbound::Hello(h)), now),
+                    vec![Action::End(EndReason::IdentityMismatch)]
+                );
+            }
         }
     }
 

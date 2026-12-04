@@ -21,6 +21,8 @@ use crate::wire::{DemuxError, encode_frame, validate_outbound_control};
 pub enum SubmitError {
     #[error("writer closed")]
     Closed,
+    #[error("control queue full")]
+    Full,
     #[error(transparent)]
     Demux(#[from] DemuxError),
 }
@@ -38,7 +40,7 @@ pub struct WriterStats {
 }
 
 struct Inner {
-    control_tx: mpsc::UnboundedSender<Bytes>,
+    control_tx: mpsc::Sender<Bytes>,
     video: Mutex<Option<Bytes>>,
     notify: Notify,
     closed: AtomicBool,
@@ -72,7 +74,7 @@ impl WriterHandle {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.inner.closed.load(Ordering::Relaxed)
+        self.inner.closed.load(Ordering::Relaxed) || self.inner.control_tx.is_closed()
     }
 
     /// True when another video frame can be accepted without replacing work.
@@ -98,17 +100,18 @@ impl WriterHandle {
         let payload = payload.into();
         validate_outbound_control(&payload)?;
         let n = payload.len() as u64;
-        self.inner.queued_control.fetch_add(1, Ordering::Relaxed);
+        let permit = self.inner.control_tx.try_reserve().map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => SubmitError::Full,
+            mpsc::error::TrySendError::Closed(_) => SubmitError::Closed,
+        })?;
         self.inner
             .queued_control_bytes
-            .fetch_add(n, Ordering::Relaxed);
-        if self.inner.control_tx.send(payload).is_err() {
-            self.inner.queued_control.fetch_sub(1, Ordering::Relaxed);
-            self.inner
-                .queued_control_bytes
-                .fetch_sub(n, Ordering::Relaxed);
-            return Err(SubmitError::Closed);
-        }
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used + n <= 512 * 1024).then_some(used + n)
+            })
+            .map_err(|_| SubmitError::Full)?;
+        self.inner.queued_control.fetch_add(1, Ordering::Relaxed);
+        permit.send(payload);
         self.inner.notify.notify_one();
         Ok(())
     }
@@ -145,7 +148,7 @@ pub fn spawn_writer<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+    let (control_tx, mut control_rx) = mpsc::channel(64);
     let inner = Arc::new(Inner {
         control_tx,
         video: Mutex::new(None),
@@ -192,12 +195,17 @@ where
                 }
             }
 
-            // Control has priority: drain every waiting control frame first.
-            while let Ok(payload) = control_rx.try_recv() {
+            // Flush one bounded batch even if producers continuously refill it.
+            let batch = control_rx.len();
+            for _ in 0..batch {
+                let payload = control_rx.try_recv().expect("sole control consumer");
                 let n = payload.len() as u64;
                 inner.queued_control.fetch_sub(1, Ordering::Relaxed);
                 inner.queued_control_bytes.fetch_sub(n, Ordering::Relaxed);
                 write_payload(&mut sink, payload, &inner.in_flight, None).await?;
+            }
+            if batch > 0 {
+                sink.flush().await?;
             }
 
             let video = inner.video.lock().expect("video slot mutex").take();
@@ -209,27 +217,15 @@ where
                     Some(&inner.video_in_flight),
                 )
                 .await?;
+                sink.flush().await?;
                 continue;
             }
 
             if inner.closed.load(Ordering::Relaxed) {
-                break;
+                continue;
             }
 
-            tokio::select! {
-                payload = control_rx.recv() => {
-                    match payload {
-                        Some(payload) => {
-                            let n = payload.len() as u64;
-                            inner.queued_control.fetch_sub(1, Ordering::Relaxed);
-                            inner.queued_control_bytes.fetch_sub(n, Ordering::Relaxed);
-                            write_payload(&mut sink, payload, &inner.in_flight, None).await?;
-                        }
-                        None => break,
-                    }
-                }
-                _ = inner.notify.notified() => {}
-            }
+            inner.notify.notified().await;
         }
         sink.flush().await?;
         inner.closed.store(true, Ordering::Relaxed);
@@ -247,6 +243,45 @@ mod tests {
 
     fn json(s: &str) -> Bytes {
         Bytes::from(s.as_bytes().to_vec())
+    }
+
+    #[tokio::test]
+    async fn rejects_both_control_limits() {
+        for (payload, count) in [(json("{}"), 64), (json(&format!("{{{:16382}}}", "")), 32)] {
+            let (sink, _) = duplex(1);
+            let (w, task) = spawn_writer(sink, 0);
+            for _ in 0..count {
+                w.submit_control(payload.clone()).unwrap();
+            }
+            assert!(matches!(w.submit_control(payload), Err(SubmitError::Full)));
+            assert_eq!(w.stats().queued_control, count);
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_control_and_video_are_flushed_before_close() {
+        use tokio::io::{AsyncReadExt, BufWriter};
+        let (sink, mut peer) = duplex(128);
+        let (w, task) = spawn_writer(BufWriter::new(sink), 0);
+        for control in [true, false] {
+            if control {
+                w.submit_control(json("{}")).unwrap();
+            } else {
+                w.submit_video(json("au")).unwrap();
+            }
+            let mut frame = [0; 6];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                peer.read_exact(&mut frame),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&frame[4..], if control { b"{}" } else { b"au" });
+        }
+        w.close();
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

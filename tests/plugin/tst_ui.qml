@@ -38,6 +38,25 @@ Item {
     property string expectedId: ""
     property var terminalState: null
     property double sessionStartedMs: 0
+    property string pairingState: "idle"
+    property var pairingQrMatrix: []
+    property string pairingSenderFpShort: "ABCD-EF01"
+    property double pairingExpiresMs: 0
+    property var pairingCandidate: null
+    property string pairingError: ""
+    property var pairedReceivers: []
+    property int cancels: 0
+
+    function startQrPairing() {
+      pairingQrMatrix = Array.from({ length: 21 }, function() { return Array(21).fill(1) })
+      pairingExpiresMs = Date.now() + 120000
+      pairingState = "qr"
+    }
+    function cancelPairing() {
+      cancels++
+      pairingQrMatrix = []
+      pairingState = "idle"
+    }
 
     property int stopUnresponsiveCalls: 0
     property int openLogsCalls: 0
@@ -145,6 +164,15 @@ Item {
     } else {
       console.log("UI_TEST_FAIL " + name)
     }
+  }
+
+  function named(item, name) {
+    if (item.objectName === name) return item
+    for (let i = 0; i < item.children.length; ++i) {
+      const match = named(item.children[i], name)
+      if (match) return match
+    }
+    return null
   }
 
   // Step-driven test runner so Qt event-loop ticks, animations, Popup open/close,
@@ -326,6 +354,48 @@ Item {
     } else if (stepIndex === 12) {
       const ok = assertEq("b4.scrolledBackToTopOnHeader", panel.scrollContentY, 0)
       recordTest("b4_keyboard_cursor_scrolls_into_view", ok)
+    } else if (stepIndex === 13) {
+      const receiver = { transport: "wifi", key: "ipad", name: "Test iPad", paired: false, encrypted: true }
+      fakeService.backend = { phase: "ok", hello: { proto: 2, features: ["usb", "wifi-mtls"] } }
+      fakeService.scan = { receivers: [receiver], errors: {} }
+      panel.setCursorTo("receivers", 0, 0)
+      panel.activateCursor()
+      recordTest("unpaired_row_opens_pairing", assertTrue("pair.open", panel.pairingOpen)
+        && assertEq("pair.noConnect", fakeService.connectCalls, 0))
+    } else if (stepIndex === 14) {
+      const qr = named(panel, "pairingCode")
+      const before = failures.length
+      assertTrue("qr.visible", qr && qr.visible)
+      if (qr && qr.available) {
+        const ctx = qr.getContext("2d")
+        const pixel = function(x, y) {
+          const rgba = ctx.getImageData(x, y, 1, 1).data
+          return [rgba[0], rgba[1], rgba[2], rgba[3]].join(",")
+        }
+        const unit = qr.width / 29
+        assertEq("qr.integerScale", unit, Math.floor(unit))
+        assertEq("qr.quietZone", pixel(0, 0), pixel(4 * unit - 1, 4 * unit))
+        const dark = pixel(4 * unit, 4 * unit)
+        assertTrue("qr.darkModule", pixel(0, 0) !== dark, "module and margin both " + dark)
+      } else assertTrue("qr.painted", false)
+      panel.opened = false
+      assertEq("pair.cancel", fakeService.cancels, 1)
+      assertEq("pair.matrixCleared", fakeService.pairingQrMatrix.length, 0)
+      recordTest("qr_quiet_zone_and_panel_close", before === failures.length)
+    } else if (stepIndex === 15) {
+      const before = failures.length
+      panel.opened = true
+      fakeService.phase = "attached"
+      const receiver = { transport: "wifi", security: { mode: "tls13-mtls", peer_fp: "sha256:" + "A".repeat(43) } }
+      fakeService.session = { state: "connecting", receiver: receiver }
+      const badge = named(panel, "liveSecurityBadge")
+      assertEq("tls.connecting", badge.visible, false)
+      fakeService.session = { state: "streaming", receiver: receiver }
+      assertEq("tls.streaming", badge.visible, true)
+      assertEq("tls.verifiedPeer", fakeService.view.livePeerFpShort, "0000-0000")
+      fakeService.phase = "attaching"
+      assertEq("tls.reattaching", badge.visible, false)
+      recordTest("live_security_badge", before === failures.length)
     } else {
       runner.stop()
       if (failures.length === 0) {

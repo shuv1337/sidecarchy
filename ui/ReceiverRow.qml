@@ -20,6 +20,7 @@ Ui.CursorSurface {
 
   signal selectRequested()
   signal connectRequested()
+  signal pairRequested()
   signal hovered(bool isHovered)
 
   function t(key) {
@@ -27,6 +28,7 @@ Ui.CursorSurface {
   }
 
   readonly property bool isUsb: !!row && row.transport === "usb"
+  readonly property bool needsPair: !!row && !isUsb && !row.paired
   readonly property string transportGlyph: isUsb ? "󰕓" : "󰖩"
   readonly property string endpointText: {
     if (!row) return ""
@@ -57,7 +59,8 @@ Ui.CursorSurface {
     onContainsMouseChanged: if (!root.ambiguous) root.hovered(containsMouse)
     onClicked: {
       if (root.ambiguous || root.streaming) return
-      if (root.selected) {
+      if (root.needsPair) root.pairRequested()
+      else if (root.selected) {
         if (root.canConnect) root.connectRequested()
       } else {
         root.selectRequested()
@@ -116,6 +119,12 @@ Ui.CursorSurface {
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
       }
+    }
+
+    PlainLabel {
+      visible: !root.isUsb && !root.needsPair
+      text: root.t("receiver.wifi_paired")
+      font.pixelSize: Style.font.caption
     }
 
     Ui.BorderSurface {
@@ -185,7 +194,7 @@ Ui.CursorSurface {
     }
 
     Ui.Button {
-      visible: !root.streaming && root.selected
+      visible: !root.streaming && root.selected && !root.needsPair
       text: root.t("action.connect")
       bordered: true
       enabled: root.canConnect && !root.ambiguous
@@ -201,8 +210,8 @@ Ui.CursorSurface {
     }
 
     Ui.Button {
-      visible: !root.streaming && !root.selected
-      text: root.t("action.select")
+      visible: root.needsPair || (!root.streaming && !root.selected)
+      text: root.t(root.needsPair ? "action.pair" : "action.select")
       bordered: true
       enabled: !root.ambiguous
       opacity: enabled ? 1.0 : 0.45
@@ -213,7 +222,10 @@ Ui.CursorSurface {
       verticalPadding: Style.space(2)
       Layout.alignment: Qt.AlignVCenter
       onHovered: function(isHovered) { if (isHovered && !root.ambiguous) root.hovered(true) }
-      onClicked: if (!root.ambiguous) root.selectRequested()
+      onClicked: if (!root.ambiguous) {
+        if (root.needsPair) root.pairRequested()
+        else root.selectRequested()
+      }
     }
   }
 }

@@ -30,6 +30,18 @@ Ui.PanelKeyCatcher {
   readonly property var settings: service && service.settings ? service.settings : Model.normalizeSettings({})
   readonly property var receivers: scan && Array.isArray(scan.receivers) ? scan.receivers : []
   readonly property bool isLive: !!(view && (view.showSession || view.toggleChecked))
+  readonly property bool pairingOpen: !!(opened && service && service.pairingState && service.pairingState !== "idle")
+  readonly property var managedPairs: {
+    if (!view.wifiMtlsEnabled || !service || !Array.isArray(service.pairedReceivers)) return []
+    return service.pairedReceivers.filter(function(peer) {
+      return (settingsExpanded && selection && selection.transport === "wifi" && selection.key === peer.id)
+        || !Model.resolveSelection({ transport: "wifi", key: peer.id }, receivers)
+    })
+  }
+  onPairingOpenChanged: {
+    scrollArea.contentY = 0
+    if (!pairingOpen && opened) forceActiveFocus()
+  }
   readonly property real scrollContentY: scrollArea.contentY
 
   property bool listExpandedWhileLive: false
@@ -159,6 +171,7 @@ Ui.PanelKeyCatcher {
 
   readonly property var receiversHeaderActions: {
     var list = []
+    if (view && view.wifiMtlsEnabled) list.push("pairWifi")
     if (!receiversCollapsed) list.push("rescan")
     if (view && view.collapseList) list.push(receiversCollapsed ? "show" : "hide")
     return list
@@ -196,6 +209,8 @@ Ui.PanelKeyCatcher {
     }
     if (showFooterLogs)
       stops.push({ id: "footerLogs", section: "footer", row: 0, subCount: 1 })
+    for (let i = 0; i < managedPairs.length; i++)
+      stops.push({ id: "trust:" + managedPairs[i].id, section: "trust", row: i, subCount: 3 })
     return stops
   }
 
@@ -258,6 +273,7 @@ Ui.PanelKeyCatcher {
     if (activeStop.section === "receivers") return receiverRepeater.itemAt(activeStop.row)
     if (activeStop.section === "settings") return settingsBlock.rowItem(activeStop.row)
     if (activeStop.section === "footer") return footerLogsRow
+    if (activeStop.section === "trust") return trustRepeater.itemAt(activeStop.row)
     return null
   }
 
@@ -329,6 +345,7 @@ Ui.PanelKeyCatcher {
 
   function handleReceiversHeaderAction(action) {
     if (action === "rescan" && service) service.requestScan()
+    else if (action === "pairWifi" && service) service.startQrPairing()
     else if (action === "show") listExpandedWhileLive = true
     else if (action === "hide") listExpandedWhileLive = false
   }
@@ -349,13 +366,17 @@ Ui.PanelKeyCatcher {
       const row = receivers[activeStop.row]
       if (!row || row.ambiguous || !service) return
       const isSelected = !!selection && selection.transport === row.transport && selection.key === row.key
-      if (isSelected) {
+      if (row.transport === "wifi" && !row.paired) service.startQrPairing()
+      else if (isSelected) {
         if (!isLive && view && view.toggleEnabled) service.requestConnect()
       } else {
         service.selectReceiver(row)
       }
     } else if (activeStop.section === "settings") {
       settingsBlock.activateRow(activeStop.row, cursorSubIndex)
+    } else if (activeStop.section === "trust") {
+      const editor = cursorTargetItem()
+      if (editor) editor.activate(cursorSubIndex)
     }
   }
 
@@ -378,6 +399,7 @@ Ui.PanelKeyCatcher {
       refreshRetryCountdown()
     } else {
       listExpandedWhileLive = false
+      if (service && service.pairingState && service.pairingState !== "idle") service.cancelPairing()
     }
   }
   Component.onCompleted: {
@@ -385,8 +407,9 @@ Ui.PanelKeyCatcher {
     retryReceivedMs = Date.now()
     refreshRetryCountdown()
   }
+  Component.onDestruction: if (pairingOpen && service) service.cancelPairing()
 
-  blocked: settingsBlock.dropdownOpen
+  blocked: settingsBlock.dropdownOpen || pairingOpen
   onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
   // Enter emits both returnRequested and activateRequested in PanelKeyCatcher;
   // handle ONLY activateRequested so Enter never triggers an action twice.
@@ -422,11 +445,12 @@ Ui.PanelKeyCatcher {
   }
 
   readonly property real bodyCap: Style.space(480)
-  implicitHeight: headerColumn.implicitHeight
-    + (bodyColumn.implicitHeight > 0 ? Style.space(10) + Math.min(bodyColumn.implicitHeight, bodyCap) : 0)
+  implicitHeight: (pairingOpen ? 0 : headerColumn.implicitHeight)
+    + (scrollArea.contentHeight > 0 ? Style.space(10) + Math.min(scrollArea.contentHeight, bodyCap) : 0)
 
   Column {
     id: headerColumn
+    visible: !root.pairingOpen
     anchors.top: parent.top
     anchors.left: parent.left
     anchors.right: parent.right
@@ -472,21 +496,30 @@ Ui.PanelKeyCatcher {
 
   Flickable {
     id: scrollArea
-    anchors.top: headerColumn.bottom
+    anchors.top: root.pairingOpen ? parent.top : headerColumn.bottom
     anchors.topMargin: bodyColumn.implicitHeight > 0 ? Style.space(10) : 0
     anchors.left: parent.left
     anchors.right: parent.right
     anchors.bottom: parent.bottom
     clip: true
     contentWidth: width
-    contentHeight: bodyColumn.implicitHeight
+    contentHeight: root.pairingOpen ? sheet.implicitHeight : bodyColumn.implicitHeight
     boundsBehavior: Flickable.StopAtBounds
     interactive: contentHeight > height
 
     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
+    PairingSheet {
+      id: sheet
+      visible: root.pairingOpen
+      width: scrollArea.width
+      service: root.service
+      strings: root.strings
+    }
+
     Column {
       id: bodyColumn
+      visible: !root.pairingOpen
       width: scrollArea.width
       spacing: Style.space(10)
 
@@ -647,7 +680,10 @@ Ui.PanelKeyCatcher {
               width: bodyColumn.width
               row: modelData
               selected: rowSelected
-              streaming: rowSelected && root.phase === "attached" && !!root.session && root.session.state === "streaming"
+              streaming: root.phase === "attached" && !!root.session && root.session.state === "streaming"
+                && !!root.session.receiver && root.session.receiver.transport === modelData.transport
+                && (modelData.transport === "usb" ? root.session.receiver.udid === modelData.usb.udid
+                  : modelData.paired && root.session.receiver.install_id === modelData.install_id)
               sameDevice: Model.isSameDevice(modelData, root.receivers)
               lastUsed: root.lastUsedIdentity === (modelData.transport + "/" + modelData.key)
               canConnect: !!(root.view && root.view.toggleEnabled && !root.isLive)
@@ -658,6 +694,7 @@ Ui.PanelKeyCatcher {
               onHovered: function(isHovered) { if (isHovered && !modelData.ambiguous) root.setCursorTo("receivers", index, 0) }
               onSelectRequested: if (root.service && !modelData.ambiguous) root.service.selectReceiver(modelData)
               onConnectRequested: if (root.service && !modelData.ambiguous) root.service.requestConnect()
+              onPairRequested: if (root.service) root.service.startQrPairing()
             }
           }
 
@@ -710,6 +747,64 @@ Ui.PanelKeyCatcher {
         onSettingChanged: function(patch) {
           if (root.service && root.selection)
             root.service.saveReceiverSettings(root.selection.transport, root.selection.key, patch)
+        }
+      }
+
+      // Keep offline pairings manageable even if mDNS never finds the iPad.
+      Repeater {
+        id: trustRepeater
+        model: root.managedPairs
+        delegate: Column {
+          id: trust
+          required property int index
+          required property var modelData
+          function activate(subIndex) {
+            if (subIndex === 0) hostField.forceActiveFocus()
+            else if (subIndex === 1 && saveHost.enabled) saveHost.clicked()
+            else if (subIndex === 2) root.service.revokePairedReceiver(modelData.id)
+          }
+          width: bodyColumn.width
+          spacing: Style.space(4)
+          PlainLabel {
+            width: parent.width
+            wrapMode: Text.Wrap
+            text: TextSafety.formatArgs(root.t("pair.manage"), [trust.modelData.name])
+          }
+          Ui.TextField {
+            id: hostField
+            width: parent.width
+            maximumLength: 255
+            text: trust.modelData.manual_host
+            placeholderText: root.t("pair.host")
+            hasCursor: root.isCursor("trust", trust.index) && root.cursorSubIndex === 0
+            onActiveFocusChanged: if (activeFocus) root.setCursorTo("trust", trust.index, 0)
+            Keys.onEscapePressed: root.forceActiveFocus()
+            onAccepted: {
+              if (saveHost.enabled) saveHost.clicked()
+              root.forceActiveFocus()
+            }
+          }
+          Row {
+            spacing: Style.space(6)
+            Ui.Button {
+              id: saveHost
+              focusable: true
+              bordered: true
+              enabled: hostField.text !== trust.modelData.manual_host
+                && (!hostField.text || !!Model.ipLiteral(hostField.text) || !!Model.socketAddress(hostField.text))
+              text: root.t(hostField.text ? "action.saveHost" : "action.clearHost")
+              hasCursor: root.isCursor("trust", trust.index) && root.cursorSubIndex === 1
+              onHovered: function(hot) { if (hot) root.setCursorTo("trust", trust.index, 1) }
+              onClicked: root.service.setPairedManualHost(trust.modelData.id, hostField.text || "clear")
+            }
+            Ui.Button {
+              focusable: true
+              text: root.t("action.unpair")
+              hasCursor: root.isCursor("trust", trust.index) && root.cursorSubIndex === 2
+              onHovered: function(hot) { if (hot) root.setCursorTo("trust", trust.index, 2) }
+              onClicked: root.service.revokePairedReceiver(trust.modelData.id)
+            }
+          }
         }
       }
 

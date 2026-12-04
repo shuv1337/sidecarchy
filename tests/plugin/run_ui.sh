@@ -42,7 +42,7 @@ if grep -qE 'ReferenceError|TypeError|Binding loop|Unable to assign' "$LOG"; the
   exit 1
 fi
 
-if ! grep -q 'UI_TESTS_PASS' "$LOG"; then
+if ! grep -q 'UI_TESTS_PASS' "$LOG" || grep -q 'UI_TEST_FAIL' "$LOG"; then
   echo "UI tests did not pass:" >&2
   cat "$LOG" >&2
   exit 1

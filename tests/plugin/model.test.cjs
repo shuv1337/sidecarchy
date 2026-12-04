@@ -7,8 +7,8 @@ const { parseLine, parseList, parseRecover, resolveSelection, isSameDevice, norm
   findReceiverSettings, upsertReceiverSettings, buildLaunchArgv, deriveView, buildStatusJson,
   shouldNotifyReason, noticeForEnded, classifyCapabilities, frameChunk, classifyStopEvidence } = model
 
-const wifi = (key = 'ipad-1', address = '192.0.2.4:9000') => ({
-  transport: 'wifi', key, install_id: key.startsWith('addr:') ? null : key, name: 'My iPad',
+const wifi = (key = 'ipad-1', address = '192.0.2.4') => ({
+  transport: 'wifi', key, install_id: key.startsWith('addr:') ? null : key, name: 'My iPad', encrypted: true, paired: true,
   wifi: { address, addresses: ['192.0.2.4'], port: 9000 }, usb: null, protocol_version: 3, known: true
 })
 const usb = (udid = 'test-usb-serial', id = 'ipad-1') => ({
@@ -133,7 +133,7 @@ test('hello version and typed fields in state and stats are sanitized', () => {
     encoder: { backend: 'libx264\n', fps_target: '30', bitrate: 12000000 },
     lease: { attached: true, grace_s: 30 }, last_error: '<b>not markup here</b>', test: 'ignored'
   })
-  assert.deepEqual(doc.receiver, { transport: 'usb', name: 'IPad', address: null, udid: 'udid-12', install_id: null, protocol_version: 3 })
+  assert.deepEqual(doc.receiver, { transport: 'usb', name: 'IPad', address: null, udid: 'udid-12', install_id: null, protocol_version: 3, security: null })
   assert.deepEqual(doc.output, { name: 'OD-test', width: 2560, height: 1440, scale: 2, position: { x: -1920, y: 24 } })
   assert.deepEqual(doc.encoder, { backend: 'libx264', fps_target: null, bitrate: 12000000 })
   assert.deepEqual(doc.lease, { attached: true, grace_s: 30 })
@@ -155,7 +155,7 @@ test('capabilities classify failed start, timeout, malformed/overflow/nonzero, a
   assert.equal(classify(JSON.stringify(hello()), { exitCode: 2 }), 'broken')
   assert.equal(classify(JSON.stringify(hello()), { overflow: true }), 'broken')
   assert.equal(classify(JSON.stringify(hello(0))), 'incompatible')
-  assert.equal(classify(JSON.stringify(hello(2))), 'incompatible')
+  assert.equal(classify(JSON.stringify(hello(3))), 'incompatible')
   assert.equal(classify(JSON.stringify(hello())), 'ok')
 })
 
@@ -176,20 +176,20 @@ test('list is byte- and row-bounded, follows exact key forms, validates identiti
   assert.equal(parseList(`{"schema":1,"receivers":[],"errors":{"wifi":"${'é'.repeat(530000)}"}}`), null)
   assert.equal(parseList('{"schema":2,"receivers":[],"errors":{}}'), null)
   assert.equal(parseList('{"schema":1,"receivers":[],"errors":[]}'), null)
-  const ipv6 = wifi('addr:[2001:db8::1]:9000', '[2001:db8::1]:9000')
+  const ipv6 = wifi('v6', '2001:db8::1')
   const rows = parseList(list([wifi(), usb(), ipv6, wifi('bad key'), wifi('id', 'example.test:99999'),
     { ...wifi(), install_id: '--nope' }, { ...usb(), key: 'udid:wrong' }],
   { wifi: 'not\x00\nfound', usb: '<b>unavailable</b>' }))
-  assert.deepEqual(rows.receivers.map((r) => r.key), ['ipad-1', 'udid:test-usb-serial', ipv6.key])
+  assert.deepEqual(rows.receivers.map((r) => r.key), ['udid:test-usb-serial', 'ipad-1', ipv6.key])
   assert.deepEqual(rows.errors, { wifi: 'not found', usb: '<b>unavailable</b>' })
-  assert.equal(rows.receivers[1].usb.paired_name, true)
-  assert.equal(rows.receivers[2].install_id, null)
+  assert.equal(rows.receivers[0].usb.paired_name, true)
+  assert.equal(rows.receivers[2].install_id, 'v6')
   assert.equal(parseList(list(Array.from({ length: 80 }, (_, i) => wifi(`ipad-${i}`)))).receivers.length, 64)
 })
 
 test('selection re-resolves DHCP but rejects a different transport, absent keys and ambiguous matches beyond the cap', () => {
-  const moved = wifi('ipad-1', '192.0.2.77:9000')
-  assert.equal(resolveSelection(selection, parseList(list([moved])).receivers).wifi.address, '192.0.2.77:9000')
+  const moved = wifi('ipad-1', '192.0.2.77')
+  assert.equal(resolveSelection(selection, parseList(list([moved])).receivers).wifi.address, '192.0.2.77')
   assert.equal(resolveSelection(selection, [usb(), wifi('different')]), null)
   assert.equal(resolveSelection({ ...selection, transport: 'usb' }, [moved]), null)
   assert.equal(resolveSelection(selection, [moved, wifi()]), null)
@@ -284,7 +284,7 @@ test('view maps the prototype states to glyph, label, tone, toggle and section v
     [{ phase: 'incompatible' }, ['󰀦', '', 'incompatible', 'urgent', false, false, false, false, false, false]]
   ]
   for (const [fields, expected] of cases) {
-    const values = deriveView({ selection, ...fields })
+    const values = deriveView({ selection: usb(), ...fields })
     const v = values
     assert.deepEqual([v.glyph, v.label, v.wordKey.slice(6), v.tone, v.toggleChecked, v.toggleBusy, v.toggleEnabled,
       v.showList, v.showSettings, v.showSession], expected, JSON.stringify(fields))
@@ -334,7 +334,8 @@ test('end notices encode exact notification gating, severity and next action; st
     ['stopped', [false, 'dim']], ['stop_unconfirmed', [false, 'dim']], ['receiver_closed', [false, 'dim']],
     ['shell_was_away', [false, 'dim']],
     ['lease_expired', [true, 'dim']], ['receiver_withdrawn', [true, 'dim']], ['receiver_refused', [true, 'urgent']],
-    ['identity_mismatch', [true, 'urgent']], ['error', [true, 'urgent']], ['crashed', [true, 'urgent']]
+    ['identity_mismatch', [true, 'urgent']], ['error', [true, 'urgent']], ['crashed', [true, 'urgent']],
+    ...['peer_not_paired', 'tls_auth_failed', 'alpn_mismatch', 'receiver_busy'].map(r => [r, [true, 'urgent']])
   ])
   for (const [reason, [notify, tone]] of reasons) {
     const notice = noticeForEnded(reason, { name: 'iPad\0', error: '\u202eToo\nlate', removed: true })
@@ -354,4 +355,89 @@ test('end notices encode exact notification gating, severity and next action; st
   assert.equal(noticeForEnded('crashed', { removed: true }).titleKey, 'end.crash_removed.title')
   assert.equal(en['receiver.count'].one, '%1 receiver')
   assert.equal(en['receiver.count'].other, '%1 receivers')
+})
+
+test('executable and socket negotiate encrypted Wi-Fi independently of USB compatibility', () => {
+  for (const proto of [1, 2]) {
+    for (const features of [['usb'], ['usb', 'wifi-mtls'], ['usb', 'wifi'], ['usb', 'wifi', 'wifi-mtls']]) {
+      const doc = { ...hello(proto), features }
+      const caps = classifyCapabilities({ stdout: JSON.stringify(doc), exitCode: 0 })
+      const compatible = !features.includes('wifi')
+      const encrypted = compatible && proto === 2 && features.includes('wifi-mtls')
+      assert.equal(caps.phase === 'ok', compatible)
+      assert.equal(model.compatible(wire(doc)), compatible)
+      assert.equal(model.supportsWifiMtls(wire(doc)), encrypted)
+      assert.equal(deriveView({ phase: 'idle', backend: caps }).wifiMtlsEnabled, encrypted)
+    }
+  }
+})
+
+test('real proto 2 discovery keys normalize to the paired identity; only encrypted rows survive', () => {
+  const real = { ...wifi(), key: 'wifi:ipad-1' }
+  const parsed = parseList(list([real, usb()])).receivers
+  assert.deepEqual(parsed.map(r => r.key), [usb().key, 'ipad-1'])
+  assert.deepEqual(parsed[1].wifi, real.wifi)
+  assert.equal(parsed[1].paired, true)
+  assert.equal(parseList(list([{ ...real, paired: false }])).receivers[0].paired, false)
+  for (const patch of [{ encrypted: false }, { encrypted: undefined }, { encrypted: 'true' },
+    { key: 'wifi:another' }, { install_id: null }])
+    assert.deepEqual(parseList(list([{ ...real, ...patch }])).receivers, [])
+  assert.equal(parseList(list([real, wifi()])).receivers.every(r => r.ambiguous), true)
+})
+
+test('Wi-Fi launch requires fresh paired encrypted identity, uses only authenticated transport flags', () => {
+  const launch = (row, supported = true) => buildLaunchArgv({ backend: 'opendisplay-hypr', sockPath: '/run/s.sock',
+    row, wifiMtlsSupported: supported })
+  const args = launch(wifi())
+  assert.deepEqual(args.slice(args.indexOf('--') + 1), ['opendisplay-hypr', '--control-socket=/run/s.sock',
+    '--wifi-mtls', '--transport=wifi', '--paired-id=ipad-1', '--encoder=auto', '--fps=30'])
+  assert.ok(!args.some(a => /^--(host|port)=/.test(a)))
+  assert.ok(!launch(usb()).includes('--wifi-mtls'))
+  assert.equal(launch(wifi(), false), null)
+  for (const patch of [{ paired: false }, { encrypted: false }, { ambiguous: true }, { install_id: null }])
+    assert.equal(launch({ ...wifi(), ...patch }), null)
+  for (const address of ['1.2.3.999', '1::2::3', '10.1.2', '--host=x', 'a:1:b', '1.2.3.4\n'])
+    assert.equal(launch(wifi('id', address)), null)
+  const noRoute = launch({ ...wifi(), wifi: { addresses: [] } })
+  assert.ok(noRoute && !noRoute.some(a => /^--(host|port)=/.test(a)))
+})
+
+const pin = 'sha256:' + Buffer.from(Array.from({ length: 32 }, (_, i) => 255 - i)).toString('base64url')
+test('only a verified streaming state supplies the security badge and digest prefix', () => {
+  const receiver = { transport: 'wifi', install_id: 'ipad-1', security: { mode: 'tls13-mtls', peer_fp: pin, peer_fp_short: 'CAFE-BABE' } }
+  const view = (phase, state, r, expectedId) => deriveView({ phase, session: line(state, { receiver: r }), scan: { receivers: [receiver] }, expectedId })
+  assert.equal(view('attached', 'streaming', receiver, 'ipad-1').livePeerFpShort, 'FFFE-FDFC')
+  assert.equal(view('attached', 'streaming', receiver, 'ipad-1').liveSecurityMode, 'tls13-mtls')
+  assert.equal(view('attached', 'streaming', receiver, 'other-ipad').liveSecurityMode, null)
+  assert.equal(view('attached', 'streaming', receiver, 'other-ipad').livePeerFpShort, null)
+  for (const [phase, state, r] of [['attaching', 'streaming', receiver], ['attached', 'connecting', receiver],
+    ['attached', 'sleeping', receiver], ['attached', 'retrying', receiver], ['attached', 'streaming', {}],
+    ['attached', 'streaming', { ...receiver, transport: 'usb' }],
+    ['attached', 'streaming', { ...receiver, security: { mode: 'tls13-mtls', peer_fp: 'sha256:bad' } }]]) {
+    assert.equal(view(phase, state, r).liveSecurityMode, null)
+    assert.equal(view(phase, state, r).livePeerFpShort, null)
+  }
+  const cable = view('attached', 'streaming', { transport: 'usb', security: { mode: 'usb-usbmuxd' } })
+  assert.equal(cable.liveSecurityMode, 'usb-usbmuxd')
+  assert.equal(cable.livePeerFpShort, null)
+})
+
+test('pairing event projection validates the QR, identity, pins, endpoint and terminal vocabulary', () => {
+  const tx_id = '85df5e02-7fda-40d8-a7ae-ed569f955d6c'
+  const parse = doc => model.parsePairingEvent(JSON.stringify(doc))
+  const matrix = Array.from({ length: 21 }, () => Array(21).fill(0))
+  const ready = { type: 'ready', tx_id, qr_matrix: matrix, sender_fp_short: 'FFFE-FDFC', expires_in_s: 120 }
+  assert.deepEqual(parse({ ...ready, qr_uri: 'hidden', tok: 'hidden' }), ready)
+  for (const patch of [{ qr_matrix: [] }, { qr_matrix: matrix.slice(1) }, { qr_matrix: [[], ...matrix.slice(1)] },
+    { qr_matrix: matrix.map(row => row.map(() => true)) }, { expires_in_s: 121 }, { tx_id: '--bad' },
+    { sender_fp_short: '<img>' }, { tok: 'é'.repeat(33000) }]) assert.equal(parse({ ...ready, ...patch }), null)
+  const candidate = { type: 'candidate', tx_id, receiver_id: 'ipad', name: 'iPad', peer_fp: pin,
+    peer_fp_short: 'FFFE-FDFC', address: '[2001:db8::a]:9443' }
+  assert.deepEqual(parse({ ...candidate, name: 'i\u202ePad', qr_uri: 'hidden' }), candidate)
+  for (const patch of [{ peer_fp_short: 'AAAA-BBBB' }, { peer_fp: 'abc' }, { receiver_id: '--flag' },
+    { address: 'example.org:443' }, { address: '1.1.1.1:0' }, { address: '[ffff:::]:42' }])
+    assert.equal(parse({ ...candidate, ...patch }), null)
+  const terminal = { type: 'terminal', tx_id, status: 'paired' }
+  assert.deepEqual(parse({ ...terminal, error: 'secret', result: 'secret' }), terminal)
+  assert.equal(parse({ ...terminal, status: 'unknown' }), null)
 })

@@ -61,6 +61,14 @@ ShellRoot {
     function recover(): void { harness.service.recover() }
     function recheck(): void { harness.service.recheck() }
     function panelOpened(): void { harness.service.panelOpened() }
+    function pair(): bool { return harness.service.startQrPairing() }
+    function pairState(): string { return harness.service.pairingState }
+    function dial(): bool { return harness.service.dialManualPairing("100.64.0.2:9444") }
+    function confirm(): void { harness.service.confirmPairing() }
+    function cancel(): void { harness.service.cancelPairing() }
+    function pairedCount(): int { return harness.service.pairedReceivers.length }
+    function setHost(host: string): bool { return harness.service.setPairedManualHost("ipad", host) }
+    function unpair(): bool { return harness.service.revokePairedReceiver("ipad") }
     function selectReceiver(index: int): bool {
       return harness.service.selectReceiver(harness.service.scan.receivers[index])
     }

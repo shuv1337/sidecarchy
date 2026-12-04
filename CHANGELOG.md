@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to this project are listed here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+_No notable changes._
+
+## [0.1.2] - 2026-12-02
+
+### Changed
+
+- Clear a legacy marker only when it belongs to the rejected unit (`70697ae`)
+- Require --usb-only on scan and launch; reject malformed live hellos (`e6bac08`)
+- Enforce USB-only Sidecarchy upgrades (`569832f`)
+- Verify USB-only capabilities and discovery at the process boundary (`d0e88e6`)
+- Keep Sidecarchy sessions on wired USB (`6e498a9`)
+
+## [0.1.1] - 2026-12-01
+
+### Added
+
+- **plugin:** Offer opt-in 45 and 60 fps settings (`34f1b84`)
+
+### Fixed
+
+- **plugin:** Fit streaming and notice text at the shipped width (`7043d17`)
+- **plugin:** Wrap text at word boundaries and render a neutral preview (`f88c50a`)
+
+## [0.1.0] - 2026-11-28
+
+### Added
+
+- **plugin:** Harden subprocess/marker/socket I/O, host text, right-click toggle, and marketplace assets (`19734dc`)
+- Add Sidecarchy bar widget, panel UI, static checks, CI, and docs (`3c2bd88`)
+- Add the Sidecarchy service and headless controller tests (`495d980`)
+- Add Controlled mode to the backend (`ca07be3`)
+- Implement native Hyprland sender (`41aead9`)
+
+### Fixed
+
+- **encode:** Check sws_scale return rows against destination height (`e1a2b1d`)
+- **test:** Trigger rescan and guard null scan in split-listing seam3 test (`c5381e2`)
+- Address cross-family review findings (swscale padding, ASCII CLI JSON, 800ms layer timeout, PKGBUILD tag) (`11dc01e`)
+- Preserve split UTF-8 across socket reads and avoid 1 Hz scroll snap-back (`70e0412`)
+- Address Sidecarchy controller review findings (`8e609c1`)
+- Address Slice 2 review findings (B1-B5, UI polish, and UI tests) (`62953ed`)
+- Support Hyprland 0.57 workspace and monitor IPC (`634e31c`)
+- Make the session frame reader cancellation-safe (`da14dce`)

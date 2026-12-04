@@ -3,7 +3,7 @@ name = "opendisplay-hypr"
 version = "0.1.2"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "Sidecarchy backend: native OpenDisplay sender for Hyprland"
+description = "Sidecarchy backend: Apple Sidecar for Omarchy — stream a virtual Hyprland display to an iPad over USB-C"
 repository = "https://github.com/shuv1337/sidecarchy"
 
 [dependencies]

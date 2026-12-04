@@ -29,28 +29,70 @@ Ui.BorderSurface {
 
   QtObject {
     id: fixture
-    readonly property string phase: "attached"
+    readonly property string mode: Quickshell.env("SIDECARCHY_PREVIEW_STATE") || "streaming"
+    readonly property string phase: mode === "missing" ? "missing" : (mode === "streaming" ? "attached" : "idle")
     readonly property string expectedId: "preview-ipad"
     readonly property string udid: "00008103-PREVIEW00000001"
-    readonly property var selection: ({ transport: "usb", key: "udid:" + udid, name: "iPad Pro" })
+    readonly property string secondaryUdid: "00008103-PREVIEW00000002"
+    readonly property var selection: mode === "missing" ? null
+      : ({ transport: "usb", key: "udid:" + udid, name: "iPad Pro" })
     readonly property var receiver: ({
-      transport: selection.transport, name: selection.name, install_id: expectedId,
+      transport: "usb", name: "iPad Pro", install_id: expectedId,
       address: null, udid: udid, protocol_version: 3
     })
-    readonly property var scan: ({
-      receivers: [Object.assign({ key: selection.key, known: true, wifi: null,
-        usb: { udid: udid, paired_name: true } }, receiver)]
+    readonly property var secondaryReceiver: ({
+      transport: "usb", name: "iPad Air", install_id: "preview-ipad-air",
+      address: null, udid: secondaryUdid, protocol_version: 3
     })
-    readonly property var session: ({
+    readonly property var scan: mode === "missing" ? null : ({
+      atMs: Date.now() - 8000,
+      receivers: mode === "streaming"
+        ? [Object.assign({ key: "udid:" + udid, known: true, wifi: null,
+            usb: { udid: udid, paired_name: true } }, receiver)]
+        : [
+            Object.assign({ key: "udid:" + udid, known: true, wifi: null,
+              usb: { udid: udid, paired_name: true } }, receiver),
+            Object.assign({ key: "udid:" + secondaryUdid, known: false, wifi: null,
+              usb: { udid: secondaryUdid, paired_name: true } }, secondaryReceiver)
+          ]
+    })
+    readonly property var settings: ({
+      selection: selection,
+      backendPath: "",
+      receiverSettings: [
+        {
+          transport: "usb",
+          key: "udid:" + udid,
+          position: "right",
+          scale: 2,
+          encoder: "auto",
+          fps: 60,
+          bitrate: 18000000,
+          showCursor: true,
+          lastUsedMs: Date.now() - 60000
+        }
+      ]
+    })
+    readonly property var session: mode === "streaming" ? ({
       state: "streaming",
       receiver: receiver,
       output: { name: "OD-demo", width: 2732, height: 2048, scale: 2, position: { x: 2560, y: 0 } },
       encoder: { backend: "nvenc", fps_target: 30, bitrate: 18000000 }
-    })
-    readonly property var stats: ({ fps: 30, phone: { fps: 29.8 } })
+    }) : null
+    readonly property var stats: mode === "streaming" ? ({ fps: 30, phone: { fps: 29.8 } }) : null
+    readonly property var notice: mode === "missing" ? ({
+      reason: "missing",
+      tone: "dim",
+      titleKey: "notice.missing.title",
+      bodyKey: "notice.missing.body",
+      actions: ["recheck", "copyCommand", "openLogs"],
+      detail: null,
+      command: "git clone --branch v0.1.2 --depth 1 https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi"
+    }) : null
     property double sessionStartedMs: 0
     readonly property var view: Model.deriveView({
-      phase: phase, expectedId: expectedId, selection: selection, session: session, stats: stats, scan: scan
+      phase: phase, expectedId: expectedId, selection: selection, session: session,
+      stats: stats, scan: scan, notice: notice
     })
   }
 
@@ -62,6 +104,7 @@ Ui.BorderSurface {
     anchors.rightMargin: card.contentRightInset
     anchors.bottomMargin: card.contentBottomInset
     opened: true
+    settingsExpanded: fixture.mode === "settings"
     service: fixture
     view: fixture.view
     strings: translations

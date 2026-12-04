@@ -245,8 +245,9 @@ class ControllerTests(unittest.TestCase):
         args = await_value(lambda: rig.events("systemd-run"), "paired launch")[0]
         self.assertIn(["--list", "--json", "--wifi-mtls"], rig.events("backend"))
         self.assertNotIn("--usb-only", args)
-        self.assertEqual(args[args.index("--wifi-mtls"):][:5],
-                         ["--wifi-mtls", "--transport=wifi", "--paired-id=ipad", "--host=100.64.0.2", "--port=9443"])
+        self.assertEqual(args[args.index("--wifi-mtls"):][:3],
+                         ["--wifi-mtls", "--transport=wifi", "--paired-id=ipad"])
+        self.assertFalse(any(a.startswith(("--host=", "--port=")) for a in args))
         rig.start_server()  # USB-only proto 1 live hello cannot admit a Wi-Fi launch.
         rig.wait_status("incompatible", reason="legacy_session")
         self.assertIsNone(json.loads(rig.harness("view"))["liveSecurityMode"])

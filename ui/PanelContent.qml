@@ -680,10 +680,10 @@ Ui.PanelKeyCatcher {
               width: bodyColumn.width
               row: modelData
               selected: rowSelected
-               streaming: root.phase === "attached" && !!root.session && root.session.state === "streaming"
-                 && !!root.session.receiver && root.session.receiver.transport === modelData.transport
-                 && (modelData.transport === "usb" ? root.session.receiver.udid === modelData.usb.udid
-                   : modelData.paired && root.session.receiver.install_id === modelData.install_id)
+              streaming: root.phase === "attached" && !!root.session && root.session.state === "streaming"
+                && !!root.session.receiver && root.session.receiver.transport === modelData.transport
+                && (modelData.transport === "usb" ? root.session.receiver.udid === modelData.usb.udid
+                  : modelData.paired && root.session.receiver.install_id === modelData.install_id)
               sameDevice: Model.isSameDevice(modelData, root.receivers)
               lastUsed: root.lastUsedIdentity === (modelData.transport + "/" + modelData.key)
               canConnect: !!(root.view && root.view.toggleEnabled && !root.isLive)
@@ -693,7 +693,7 @@ Ui.PanelKeyCatcher {
               strings: root.strings
               onHovered: function(isHovered) { if (isHovered && !modelData.ambiguous) root.setCursorTo("receivers", index, 0) }
               onSelectRequested: if (root.service && !modelData.ambiguous) root.service.selectReceiver(modelData)
-               onConnectRequested: if (root.service && !modelData.ambiguous) root.service.requestConnect()
+              onConnectRequested: if (root.service && !modelData.ambiguous) root.service.requestConnect()
               onPairRequested: if (root.service) root.service.startQrPairing()
             }
           }

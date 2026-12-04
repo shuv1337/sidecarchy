@@ -390,7 +390,8 @@ test('Wi-Fi launch requires fresh paired encrypted identity, uses only authentic
     row, wifiMtlsSupported: supported })
   const args = launch(wifi())
   assert.deepEqual(args.slice(args.indexOf('--') + 1), ['opendisplay-hypr', '--control-socket=/run/s.sock',
-    '--wifi-mtls', '--transport=wifi', '--paired-id=ipad-1', '--host=192.0.2.4', '--port=9000', '--encoder=auto', '--fps=30'])
+    '--wifi-mtls', '--transport=wifi', '--paired-id=ipad-1', '--encoder=auto', '--fps=30'])
+  assert.ok(!args.some(a => /^--(host|port)=/.test(a)))
   assert.ok(!launch(usb()).includes('--wifi-mtls'))
   assert.equal(launch(wifi(), false), null)
   for (const patch of [{ paired: false }, { encrypted: false }, { ambiguous: true }, { install_id: null }])
@@ -403,10 +404,12 @@ test('Wi-Fi launch requires fresh paired encrypted identity, uses only authentic
 
 const pin = 'sha256:' + Buffer.from(Array.from({ length: 32 }, (_, i) => 255 - i)).toString('base64url')
 test('only a verified streaming state supplies the security badge and digest prefix', () => {
-  const receiver = { transport: 'wifi', security: { mode: 'tls13-mtls', peer_fp: pin, peer_fp_short: 'CAFE-BABE' } }
-  const view = (phase, state, r) => deriveView({ phase, session: line(state, { receiver: r }), scan: { receivers: [receiver] } })
-  assert.equal(view('attached', 'streaming', receiver).livePeerFpShort, 'FFFE-FDFC')
-  assert.equal(view('attached', 'streaming', receiver).liveSecurityMode, 'tls13-mtls')
+  const receiver = { transport: 'wifi', install_id: 'ipad-1', security: { mode: 'tls13-mtls', peer_fp: pin, peer_fp_short: 'CAFE-BABE' } }
+  const view = (phase, state, r, expectedId) => deriveView({ phase, session: line(state, { receiver: r }), scan: { receivers: [receiver] }, expectedId })
+  assert.equal(view('attached', 'streaming', receiver, 'ipad-1').livePeerFpShort, 'FFFE-FDFC')
+  assert.equal(view('attached', 'streaming', receiver, 'ipad-1').liveSecurityMode, 'tls13-mtls')
+  assert.equal(view('attached', 'streaming', receiver, 'other-ipad').liveSecurityMode, null)
+  assert.equal(view('attached', 'streaming', receiver, 'other-ipad').livePeerFpShort, null)
   for (const [phase, state, r] of [['attaching', 'streaming', receiver], ['attached', 'connecting', receiver],
     ['attached', 'sleeping', receiver], ['attached', 'retrying', receiver], ['attached', 'streaming', {}],
     ['attached', 'streaming', { ...receiver, transport: 'usb' }],

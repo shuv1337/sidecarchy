@@ -1,188 +1,209 @@
-# Sidecarchy for iPad — Clean-Room Receiver & Encrypted Wi-Fi Architecture Specification
+# Sidecarchy iPad Receiver & Encrypted Wi-Fi Architecture Specification (Rev 2)
 
-**TL;DR:** Build a clean-room Swift/Metal/VideoToolbox iPadOS receiver (`Sidecarchy for iPad`) speaking OpenDisplay protocol v3 over **mandatory TLS 1.3 mTLS** (pinned P-256 SPKI keys, QR/SAS pairing, `_sidecarchy._tcp`, zero plaintext Wi-Fi listener) alongside loopback-only USB-C (`127.0.0.1:9000`), so `dev.shuv.sidecarchy` and `opendisplay-hypr` can safely re-enable Wi-Fi on the Omarchy Marketplace.
+**TL;DR:** Build an independent Swift/Metal/VideoToolbox iPadOS receiver speaking OpenDisplay protocol v3 over **mandatory TLS 1.3 mTLS** (pinned P-256 SPKI keys, outbound-only Linux pairing & streaming, zero plaintext Wi-Fi listener) alongside loopback-only USB-C (`127.0.0.1:9000`), so `dev.shuv.sidecarchy` and `opendisplay-hypr` can safely re-enable Wi-Fi on the Omarchy Marketplace.
 
-> **Status:** Draft Specification (design only — no app implementation yet)  
-> **Target:** Enable mutually authenticated, encrypted Wi-Fi transport on the published Omarchy Marketplace plugin (`dev.shuv.sidecarchy` + `opendisplay-hypr`) by pairing it with a clean-room iPadOS receiver built for Wi-Fi security from day one.  
+> **Status:** Draft Specification — Revision 2 (design only; no app code written yet)  
 > **Tracks:** [shuv1337/sidecarchy#6](https://github.com/shuv1337/sidecarchy/issues/6) · Draft backend baseline: [PR #9 (`sidecarchy/wifi-mtls`)](https://github.com/shuv1337/sidecarchy/pull/9) · Marketplace review: [omacom/omarchy-plugin-marketplace#16510](https://github.com/omacom/omarchy-plugin-marketplace/issues/16510)
 
 ---
 
 ## Table of Contents
 
-1. [Context, Goals, and Clean-Room Licensing Boundary](#1-context-goals-and-clean-room-licensing-boundary)
-2. [Wi-Fi Transport Security and Pairing Protocol](#2-wi-fi-transport-security-and-pairing-protocol)
-3. [Wire Protocol Compatibility and Targeted Extensions](#3-wire-protocol-compatibility-and-targeted-extensions)
+1. [Context, Goals, and Independent-Implementation Boundary](#1-context-goals-and-independent-implementation-boundary)
+2. [Wi-Fi Transport Security, Pairing Protocol, and Trust Store](#2-wi-fi-transport-security-pairing-protocol-and-trust-store)
+3. [Wire Protocol Compatibility, Color/Cursor Contract, and Extensions](#3-wire-protocol-compatibility-colorcursor-contract-and-extensions)
 4. [iPadOS Receiver Architecture](#4-ipados-receiver-architecture)
 5. [Required Changes to `opendisplay-hypr` and `dev.shuv.sidecarchy`](#5-required-changes-to-opendisplay-hypr-and-devshuvsidecarchy)
-6. [Phased Roadmap, Test Plan, and Open Decisions](#6-phased-roadmap-test-plan-and-open-decisions)
+6. [Phased Roadmap, Proof Matrix, and Open Decisions](#6-phased-roadmap-proof-matrix-and-open-decisions)
 
 ---
 
-## 1. Context, Goals, and Clean-Room Licensing Boundary
+## 1. Context, Goals, and Independent-Implementation Boundary
 
 ### 1.1 Problem Statement
 
-Sidecarchy (`dev.shuv.sidecarchy` + `opendisplay-hypr`) currently ships **wired USB-C only** (`v0.1.2`). In the Omarchy Marketplace security review (`omacom/omarchy-plugin-marketplace#16510`), cleartext Wi-Fi streaming and automatic USB-to-Wi-Fi fallback were flagged as a Medium security finding because display frames and touch/control input crossed the local network without confidentiality or integrity.
+Sidecarchy (`dev.shuv.sidecarchy` + `opendisplay-hypr`) currently ships **wired USB-C only** (`v0.1.2`). During Omarchy Marketplace review (`omacom/omarchy-plugin-marketplace#16510`), cleartext Wi-Fi streaming and automatic USB-to-Wi-Fi fallback were flagged as a Medium security finding because display pixels and touch/control traffic crossed the local network without transport confidentiality or integrity.
 
-The stock third-party [OpenDisplay](https://github.com/peetzweg/opendisplay) iPad app (`com.peetzweg.opensidecar.ios`, `GPL-3.0`) currently exposes a plaintext TCP listener on LAN port `9000` (tracked upstream in `peetzweg/opendisplay#16`). Even though draft PR #9 (`sidecarchy/wifi-mtls`) already prototypes a TLS 1.3 mutually authenticated Wi-Fi dialer in `opendisplay-hypr`, we cannot safely ship Wi-Fi on the Omarchy Marketplace until:
+The stock third-party [OpenDisplay](https://github.com/peetzweg/opendisplay) iPad app (`com.peetzweg.opensidecar.ios`, `GPL-3.0`) currently listens in plaintext on LAN TCP port `9000` (tracked upstream in `peetzweg/opendisplay#16`). Even though draft PR #9 (`sidecarchy/wifi-mtls`) prototyped a TLS 1.3 dialer in `opendisplay-hypr`, we cannot safely ship Wi-Fi on the Omarchy Marketplace until:
 
-1. There is a compatible iPad receiver that terminates TLS 1.3 mutual authentication natively and **never opens a plaintext Wi-Fi listener**.
-2. Pairing requires zero manual `openssl` commands and is resistant to LAN MITM attacks.
-3. End-to-end physical iPad video, touch/Pencil, rejection, and reconnect tests pass cleanly.
+1. A compatible iPad receiver terminates TLS 1.3 mutual authentication natively and **never opens a plaintext Wi-Fi listener**.
+2. Pairing works out of the box behind Omarchy's default `ufw` firewall (`default deny incoming`), requires zero manual `openssl` commands, and resists active LAN MITM attacks.
+3. End-to-end automated rejection tests and physical MacBook/iPad QA pass cleanly.
 
 ### 1.2 Goals
 
-- **Clean-room iPadOS app ("Sidecarchy for iPad")** implementing the OpenDisplay protocol v3 wire format over **mandatory TLS 1.3 mTLS on Wi-Fi** and **loopback-only USB (`usbmuxd`)**.
-- **Marketplace-grade security invariants:** USB remains default with zero automatic Wi-Fi fallback; Wi-Fi fails closed on every authentication, pinning, ALPN, downgrade, or reconnect error; zero plaintext Wi-Fi bytes ever leave either host.
-- **Zero-friction, MITM-resistant pairing:** QR scan from the Omarchy panel (with 6-digit SAS fallback and Phase 2 one-tap USB-assisted pairing), backed by persistent per-device pinned keys rather than manual certificate files or fragile IP SANs.
-- **Native Apple Silicon iPad performance:** Hardware VideoToolbox decode (`VTDecompressionSession`) → zero-copy `IOSurface`/`CVMetalTextureCache` → `CAMetalLayer` presentation with low-latency hardware cursor compositing, full-screen edge-to-edge display, touch, two-finger scroll, and Apple Pencil input.
-- **Backward compatibility on USB-C:** `opendisplay-hypr` continues to support both stock OpenDisplay for iPad and Sidecarchy for iPad over wired USB-C (`usbmuxd` port `9000`).
+- **Independent Swift/Metal/VideoToolbox iPadOS receiver** speaking OpenDisplay protocol v3 over **mandatory TLS 1.3 mTLS on Wi-Fi** and **loopback-only USB (`usbmuxd`)**.
+- **Strict Linux outbound-only invariant:** `opendisplay-hypr` **only ever dials out** on the network — neither pairing nor streaming opens a listening network port on Linux, working cleanly with Omarchy's default `ufw` firewall and giving Marketplace reviewers an airtight network posture.
+- **Marketplace-grade fail-closed security:** USB stays default with zero automatic Wi-Fi fallback; Wi-Fi uses one single trust policy (paired ID + exact stored leaf SPKI pin, zero CA/manual-PEM fallback in production); every auth, pin, ALPN, downgrade, or reconnect failure aborts immediately.
+- **Native iPadOS video & input pipeline:** Hardware VideoToolbox H.264 decode → 1-slot latest-decoded-frame mailbox → zero-copy `CVMetalTextureCache` / `CAMetalLayer` presentation with accurate color-space handling, edge-to-edge display, touch, two-finger scroll, and Apple Pencil input.
+- **Backward compatibility on USB-C:** `opendisplay-hypr` continues to drive both stock OpenDisplay for iPad and our iPad receiver over wired USB-C (`usbmuxd` port `9000`).
 
 ### 1.3 Non-Goals (Phase 1)
 
-- Supporting plaintext Wi-Fi connections to stock OpenDisplay receivers (explicitly forbidden).
-- Sharing or copying any GPLv3 source code from `peetzweg/opendisplay` into the iPadOS app.
-- Replacing Wayland capture/encode architecture on Linux (existing `ext_image_copy_capture` + FFmpeg NVENC/x264 pipeline stays intact).
-- Audio streaming, QUIC transport, clipboard sync, or virtual keyboard injection in Phase 1 (explicitly scoped to Phases 2–3).
+- Supporting plaintext Wi-Fi to stock OpenDisplay receivers (explicitly forbidden).
+- Opening any listening network socket on the Linux host (neither for streaming nor for pairing).
+- Unreviewed or 6-digit plain `TLS-Exporter` SAS pairing (explicitly removed from Phase 1; see §2.3).
+- Separate `cursorImg` sprite streaming (Phase 1 uses the embedded compositor cursor already produced by `src/runtime.rs:484`; deferred to Phase 2).
+- HEVC (H.265), ProMotion 120 Hz, USB-assisted Wi-Fi pairing, Opus audio, QUIC, clipboard sync, or virtual keyboard injection in Phase 1 (scoped to Phases 2–3).
 
-### 1.4 Clean-Room Licensing & Distribution Boundary
+### 1.4 Licensing, Trademark, and Independent-Implementation Provenance
 
 | Boundary | Policy |
 |---|---|
-| **Repository separation** | New dedicated repository (recommended: `shuv1337/sidecarchy-ipad`) strictly isolated from `shuv1337/sidecarchy` (`GPL-3.0-only`). |
-| **Clean-room implementation rule** | Zero code copied, translated, or adapted from `peetzweg/opendisplay` (`iOS/`, `Shared/`, `Mac/`). Implement exclusively from documented wire-protocol framing/JSON specs (mirrored in our own `src/wire/` Rust types) and Apple public SDK documentation (`Network`, `CryptoKit`, `Security`, `VideoToolbox`, `Metal`, `SwiftUI`, `UIKit`, `VisionKit`). |
-| **Copyright & App Store eligibility** | Project owner retains 100% copyright of `sidecarchy-ipad` (permissive license such as MIT/Apache-2.0 or proprietary/all-rights-reserved). This avoids the GPLv3-vs-Apple-App-Store-DRM conflict that restricts third-party forks of GPLv3 apps from App Store distribution. |
-| **Sender / plugin license** | `shuv1337/sidecarchy` (`opendisplay-hypr` + `dev.shuv.sidecarchy`) remains `GPL-3.0-only`. The two codebases interact strictly over the documented TCP/TLS wire protocol, preserving a clean network-protocol boundary. |
-| **Third-party iOS dependencies** | **Zero** required third-party Swift packages for Phase 1. Every cryptographic, networking, camera/QR, decode, and rendering primitive ships in Apple system frameworks. |
+| **Repository separation** | Dedicated repository (recommended: `shuv1337/sidecarchy-ipad`) strictly separate from `shuv1337/sidecarchy` (`GPL-3.0-only`). |
+| **Independent-implementation provenance** | Implement all Swift/Metal/UIKit code independently from an **owner-authored, facts-only, permissively licensed `WIRE-PROTOCOL.md`** (derived from our own `src/wire/` framing/message definitions) plus Apple public SDK docs. Maintain a `PROVENANCE.md` log in the iPad repo. **Hard engineering rule:** contributors and AI agents working on the iPad repository MUST NOT open, read, copy, or adapt `peetzweg/opendisplay`'s `iOS/`, `Shared/`, or `Mac/` source files. |
+| **Copyright & App Store eligibility** | Project owner retains 100% copyright of `sidecarchy-ipad` (permissive MIT/Apache-2.0 or proprietary), avoiding the GPLv3-vs-App-Store-DRM restriction that blocks third-party GPLv3 forks from App Store distribution. |
+| **Apple `Sidecar®` trademark** | **"Sidecar®"** is an Apple registered trademark (US Reg. 7287273). The **App Store display name MUST NOT contain "Sidecar"** (see Open Decision **D0** in §6.3; e.g., `OmaPad`, `HyprPad`, or `DeskPane`). Internal service identifiers (`_sidecarchy._tcp`, `_sidecarchy-pair._tcp`) and the Omarchy plugin ID (`dev.shuv.sidecarchy`) remain unaffected. |
+| **Zero third-party iPadOS packages** | Phase 1 uses only Apple system frameworks (`Network`, `Security`, `CryptoKit`, `VideoToolbox`, `CoreMedia`, `CoreVideo`, `Metal`, `QuartzCore`, `SwiftUI`, `UIKit`, `VisionKit`). |
 
 ### 1.5 Dual-Mode Transport Compatibility Contract
 
-| Transport | Stock OpenDisplay iPad | Sidecarchy for iPad | Security Model |
+| Transport | Stock OpenDisplay iPad | Our iPad Receiver | Security & Isolation Model |
 |---|---|---|---|
-| **USB-C (`usbmuxd`, port `9000`)** | Supported (default) | Supported (default) | Physical USB cable + iOS `lockdownd` host trust; Sidecarchy iPad binds port `9000` **strictly to loopback (`127.0.0.1` / `::1`)** so `usbmuxd` tunnels work while LAN/Wi-Fi interfaces can never reach port `9000`. |
-| **Wi-Fi (TCP port `9443`)** | **Rejected / Not discovered** | **Supported (explicit opt-in)** | Mandatory TLS 1.3 mTLS with pinned device SPKI fingerprints, protocol ALPN, disabled resumption, no plaintext listener, no UDP side-channel. |
+| **USB-C (`usbmuxd`, port `9000`)** | Supported (default) | Supported (default) | Physical USB cable + iOS `lockdownd` host trust. Our iPad receiver binds port `9000` strictly to **loopback (`127.0.0.1:9000`, `requiredInterfaceType = .loopback`)**, fails closed on bind conflict (e.g., if stock OpenDisplay is open), and never advertises port `9000` over Bonjour. |
+| **Wi-Fi (TCP port `9443`)** | **Rejected / Not discovered** | **Supported (explicit opt-in)** | Mandatory TLS 1.3 mTLS with exact leaf SPKI pinning, ALPN `sidecarchy-od/3`, disabled resumption, zero plaintext Wi-Fi listener, zero UDP side-channel. Default-off Wi-Fi receive toggle on iPad until paired and enabled. |
 
 ---
 
-## 2. Wi-Fi Transport Security and Pairing Protocol
+## 2. Wi-Fi Transport Security, Pairing Protocol, and Trust Store
 
 ### 2.1 Transport Protocol Comparison
 
-We evaluated three candidate transports for carrying 8–50 Mbps real-time H.264/HEVC video and interactive touch/Pencil control between Linux (`opendisplay-hypr`) and iPadOS (`Sidecarchy for iPad`):
-
-| Criterion | Option A: TLS 1.3 mTLS over TCP (`Network.framework` + `rustls`) **[Recommended]** | Option B: Noise (`Noise_IK`/`Noise_XX`) + AEAD over TCP | Option C: QUIC (`NWProtocolQUIC` + `quinn`) |
+| Criterion | Option A: TLS 1.3 mTLS over TCP (`Network.framework` + `tokio-rustls`) **[Recommended]** | Option B: Noise (`Noise_IK`/`Noise_XX`) + AEAD over TCP | Option C: QUIC (`NWProtocolQUIC` + `quinn`) |
 |---|---|---|---|
-| **iPadOS native support** | First-class (`NWProtocolTLS`, BoringSSL, hardware AES-GCM / ChaCha20-Poly1305, Keychain/Secure Enclave P-256 `SecIdentity`) | Requires custom framing/rekey/handshake state machine over `CryptoKit` | First-class (`NWProtocolQUIC`), but newer API surface & more edge cases |
-| **Linux Rust support** | Mature (`tokio-rustls` + `ring` / `aws-lc-rs`); **already prototyped in PR #9** (`src/transport/tls.rs`) | Mature (`snow`), zero X.509 boilerplate | Mature (`quinn`), heavier dependency footprint |
-| **High-bitrate CPU/latency overhead** | ~1–2% CPU at 20–50 Mbps (ARMv8 Crypto / AES-NI); 1-RTT TLS 1.3 handshake | Comparable AEAD cost; 1-RTT IK | Slightly higher userspace UDP/congestion CPU; 0/1-RTT |
-| **Head-of-line blocking** | Single TCP stream (matches OpenDisplay framing directly; low queue cap + drop-to-IDR mitigates stall) | Same as TCP | Eliminates HoL blocking via separate control & video streams |
-| **LAN / enterprise Wi-Fi compatibility** | TCP works everywhere (home Wi-Fi, hotspot, Tailscale, campus/hotel Wi-Fi) | TCP works everywhere | UDP sometimes blocked/throttled on restricted Wi-Fi |
-| **Marketplace auditability** | **Highest** — standard RFC 8446 TLS 1.3 mTLS; reviewers verify immediately | Custom crypto transport requires deeper manual audit | Good (TLS 1.3 inside QUIC), larger protocol delta |
-| **Verdict** | **Phase 1 choice** | Reject (unnecessary custom crypto surface) | **Defer to Phase 3 (`pv = 4`)** |
+| **iPadOS native support** | First-class (`NWProtocolTLS`, BoringSSL, hardware AES-GCM / ChaCha20-Poly1305, Keychain/Secure Enclave P-256 `SecIdentity`) | Requires custom framing, nonce/rekey, and handshake state machine over `CryptoKit` | Native (`NWProtocolQUIC`), larger edge-case surface |
+| **Linux Rust support** | Mature (`tokio-rustls` + `ring` / `aws-lc-rs`), directly builds on PR #9 | Mature (`snow`), custom wire framing | Mature (`quinn`), heavier crate graph |
+| **High-bitrate CPU/latency overhead** | ~1–2% CPU at 18–50 Mbps (ARMv8 Crypto / AES-NI); 1-RTT TLS 1.3 handshake | Comparable AEAD cost | Slightly higher userspace UDP/CC CPU |
+| **LAN / hotspot / Tailscale reliability** | TCP works everywhere | TCP works everywhere | UDP occasionally throttled or blocked on restricted Wi-Fi |
+| **Marketplace auditability** | **Highest** — standard RFC 8446 TLS 1.3 mTLS | Custom crypto transport raises review friction | Good, larger protocol delta |
+| **Verdict** | **Phase 1 choice** | Reject | **Defer to Phase 3 (`pv = 4`)** |
 
-**Recommendation:** **Option A — TLS 1.3 mTLS over TCP**, evolving PR #9's `src/transport/tls.rs` from manual per-pairing CA + IP-SAN PEM files to **pinned P-256 self-signed device certificates verified by exact SHA-256 SPKI fingerprint**.
+### 2.2 Cryptographic Identity, Exact Certificate Profile, and TLS 1.3 Parameters
 
-### 2.2 Cryptographic Identity & TLS 1.3 Parameters
+#### Exact SPKI Fingerprint Definition
 
-#### Why P-256 (`secp256r1`) X.509 + SPKI Pinning (Important iPadOS Constraint)
+Both endpoints identify peers exclusively by the **SHA-256 digest of the complete ASN.1 DER `SubjectPublicKeyInfo` (`SPKI`)** of the peer's P-256 leaf certificate:
 
-Apple's `NWProtocolTLS` (`sec_protocol_options_set_local_identity`) requires a `SecIdentity` backed by `Security.framework` Keychain keys. While `CryptoKit` supports Ed25519 signing, `Security.framework` / `SecIdentity` on iPadOS natively supports **ECDSA P-256 (`kSecAttrKeyTypeECSECPrimeRandom`, 256-bit)** — including hardware **Secure Enclave** backing (`kSecAttrTokenIDSecureEnclave`) where the private key can never be exported from the iPad.
+- For NIST P-256 (`secp256r1` / `prime256v1`) uncompressed public keys (`0x04 || X(32) || Y(32)`), DER `SubjectPublicKeyInfo` is always **91 bytes**: a fixed 26-byte ASN.1 prefix `3059301306072a8648ce3d020106082a8648ce3d030107034200` followed by the 65-byte uncompressed SEC1 public key point.
+- `spki_sha256 = SHA-256(spki_der_91_bytes)` (32 bytes, serialized as unpadded `base64url` in JSON/QR and formatted as uppercase hex chunks `ABCD-EF01-...` for human verification).
+- Phase 0 publishes cross-language test vectors confirming identical `spki_sha256` output from Swift (`Security` + `CryptoKit`) and Rust (`x509-parser` + `sha2`).
 
-Furthermore, pinning the peer's **SHA-256 SubjectPublicKeyInfo (`SPKI`) fingerprint** instead of verifying IP/DNS SANs against a CA solves a major practical flaw of PR #9's manual PEM workflow: **iPad DHCP IP addresses change frequently on Wi-Fi, and users also connect over IPv6 or Tailscale (`100.x.y.z`)**. With SPKI pinning, identity is bound cryptographically to the device's hardware keypair regardless of IP churn.
+#### Strict Self-Signed X.509 v3 Certificate Profile
 
-#### Device Identity Generation (Once per Install)
+To ensure 100% interoperability between Apple `Network.framework` (`SecIdentity` / BoringSSL) and `rustls` / `rustls-webpki`:
 
-- **iPad receiver (`Sidecarchy for iPad`):**
-  1. Generates a random UUIDv4 `receiver_id` (also used as OpenDisplay `hello.id` and mDNS TXT `id`).
-  2. Generates a P-256 private key in iOS Keychain (`kSecAttrTokenIDSecureEnclave` with fallback to Keychain `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` on simulator/unsupported hardware; never synced to iCloud Keychain).
-  3. Generates a self-signed X.509 v3 certificate (ASN.1 DER, ECDSA-SHA256, 10-year validity, `BasicConstraints: CA=FALSE`, `ExtendedKeyUsage: serverAuth, clientAuth`, `SAN: DNS:<receiver_id>.sidecarchy.local`).
-  4. Computes `receiver_fp = SHA-256(DER(SPKI))` (32 bytes).
-- **Linux sender (`opendisplay-hypr`):**
-  1. On first `pair` run, creates `$XDG_CONFIG_HOME/sidecarchy/identity/` (`0700`) with a random UUIDv4 `sender_id`, P-256 private key (`key.pem`, mode `0600`), and matching self-signed X.509 v3 cert (`cert.pem`, `0644`, `SAN: DNS:<sender_id>.sidecarchy.local`).
-  2. Computes `sender_fp = SHA-256(DER(SPKI))`.
-  3. Private key is always opened with `O_NOFOLLOW | O_NONBLOCK` and checked for regular file, `uid == geteuid()`, `mode & 0o077 == 0`, and size `<= 64 KiB` (matching PR #9's `read_private_key`).
+- **Key algorithm:** ECDSA P-256 (`kSecAttrKeyTypeECSECPrimeRandom` 256-bit on iPadOS; P-256 PKCS#8 on Linux). `SecIdentity` on iPadOS supports P-256 natively (and Secure Enclave where available), whereas Ed25519 X.509 is not supported by `SecIdentity`.
+- **X.509 v3 fields (strict `rustls-webpki` profile):**
+  - `version`: v3 (`2`)
+  - `serialNumber`: random positive 16-byte integer (MSB cleared, non-zero)
+  - `signatureAlgorithm`: `ecdsa-with-SHA256` (`1.2.840.10045.4.3.2`)
+  - `validity`: `notBefore = 20250101000000Z`, `notAfter = 99991231235959Z` (RFC 5280 no-expiration GeneralizedTime sentinel — paired keys never silently expire)
+  - `BasicConstraints`: `CA = FALSE` (critical)
+  - `KeyUsage`: `digitalSignature` (critical)
+  - `ExtendedKeyUsage`: `serverAuth`, `clientAuth`
+  - `SubjectAltName`: `DNS:<device_id>.sidecarchy.local`
+- **No chain / date evaluation:** Neither endpoint ever calls `SecTrustEvaluate*`, loads system/public CAs, or checks certificate validity dates. Authentication consists strictly of:
+  1. Verifying exact leaf `SHA-256(DER(SPKI)) == expected_pin` in constant time, and
+  2. Completing TLS 1.3 `CertificateVerify` signature verification (proving possession of the pinned P-256 private key).
+- **Device ID binding:** Derive `device_id` deterministically from `SPKI` (`UUID` formatted from `SHA-256("sidecarchy-id-v1" || spki_der)[0..16]`) or store `device_id` atomically in Keychain alongside the keypair. **Recommended:** deterministic derivation from `SPKI` so an app reinstall or `UserDefaults` reset can never desync `receiver_id` from the Keychain keypair!
+- **iPad Keychain & Secure Enclave fallback:** Attempt Secure Enclave P-256 key creation (`kSecAttrTokenIDSecureEnclave`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) + `kSecClassIdentity` binding first; if Secure Enclave `SecIdentity` lookup fails on a device/OS version (tested in the Phase 0 physical-iPad spike), fall back cleanly to a non-exportable software Keychain P-256 key (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, never synced to iCloud Keychain).
 
-#### Mandatory TLS 1.3 Session Parameters
+#### Mandatory TLS 1.3 Session Parameters (Streaming & Pairing)
 
-| Parameter | Linux Sender (`rustls`) | iPad Receiver (`NWProtocolTLS`) |
+| Parameter | Linux Sender (`tokio-rustls`) | iPad Receiver (`NWProtocolTLS`) |
 |---|---|---|
-| **TLS version** | TLS 1.3 ONLY (`&[&rustls::version::TLS13]`) | `min = .TLSv13`, `max = .TLSv13` |
+| **TLS version** | TLS 1.3 ONLY (`&[&rustls::version::TLS13]`); `verify_tls12_signature` unconditionally returns `Err` | `min = .TLSv13`, `max = .TLSv13` |
 | **Cipher suites** | TLS 1.3 defaults (`AES_256_GCM_SHA384`, `AES_128_GCM_SHA256`, `CHACHA20_POLY1305_SHA256`) | BoringSSL TLS 1.3 defaults |
-| **ALPN** | `sidecarchy-od/3` (exact match required post-handshake) | `sidecarchy-od/3` (added via `sec_protocol_options_add_tls_application_protocol`) |
-| **SNI (`ServerName`)** | `<receiver_id>.sidecarchy.local` (logical identity, never raw IP) | Checked optionally; auth is bound to pinned SPKI |
-| **Server authentication** | Custom `ServerCertVerifier`: verifies TLS 1.3 cert signature & handshake transcript + exact constant-time match of leaf `SHA-256(SPKI) == paired.receiver_fp`. **Zero system/public CAs loaded.** | Presents Keychain `SecIdentity` |
-| **Client authentication** | Mandatory: presents sender `CertifiedKey`; `RequiredClientAuth` wrapper aborts if server did not request client auth | `sec_protocol_options_set_peer_authentication_required(true)` + `sec_protocol_options_set_verify_block` verifying client cert chain signature & exact constant-time match of leaf `SHA-256(SPKI)` in `IdentityStore` paired-senders map |
-| **Session resumption / 0-RTT** | Disabled (`Resumption::disabled()`) | Disabled (`sec_protocol_options_set_tls_resumption_enabled(false)`, `sec_protocol_options_set_tls_tickets_enabled(false)`) |
-| **Wi-Fi listening port** | Dials resolved port (default `9443`) | Listens on TCP `9443` (configurable; distinct from USB `9000`) |
+| **Signature scheme** | Restricted strictly to `SignatureScheme::ECDSA_NISTP256_SHA256` | ECDSA P-256 SHA-256 |
+| **SNI (`ServerName`)** | **`config.enable_sni = false`** (never leaks device ID in cleartext `ClientHello` SNI on Wi-Fi) | Ignored; auth is bound strictly to pinned SPKI |
+| **ALPN (mandatory on BOTH sides)** | Streaming: `sidecarchy-od/3`; Pairing: `sidecarchy-pair/1`. Post-handshake MUST check `alpn_protocol() == Some(expected)` | Streaming: `sidecarchy-od/3`; Pairing: `sidecarchy-pair/1`. Post-handshake MUST check `sec_protocol_metadata_get_negotiated_protocol(meta) == expected`; **absent or mismatched ALPN MUST close immediately!** |
+| **Server authentication** | `dangerous().with_custom_certificate_verifier(PinnedSpkiVerifier)`: checks exact `SHA-256(spki_der)` in constant time (`subtle::ConstantTimeEq`) and delegates TLS 1.3 signature check to `rustls::crypto::verify_tls13_signature`. Zero CA trust store. | Presents Keychain `SecIdentity` |
+| **Client authentication** | Mandatory: presents sender `CertifiedKey`; `RequiredClientAuth` aborts if server did not request client auth | `sec_protocol_options_set_peer_authentication_required(true)` + `sec_protocol_options_set_verify_block` verifying exact leaf `SHA-256(spki_der)` against `IdentityStore` (streaming) or `QR.sfp` (pairing) |
+| **Resumption / 0-RTT** | Disabled (`Resumption::disabled()`) | Disabled (`tls_resumption_enabled(false)`, `tls_tickets_enabled(false)`) |
 
-### 2.3 First-Time Pairing & Trust Model
+### 2.3 First-Time Pairing Protocol (Outbound-Only Linux QR Ceremony)
 
-All pairing methods produce the exact same trust record on both devices: `(peer_id, spki_sha256, display_name, paired_at, last_known_endpoints)`.
+#### Why Linux Never Listens on the Network
 
-#### Primary Ceremony: QR Code Scan (iPad Camera → Omarchy Panel)
+Stock Omarchy enforces **`ufw default deny incoming`** (allowing only LocalSend `53317` and mDNS `5353`). If Linux opened a pairing listener, iPad→Linux pairing connections would silently time out unless users manually punched firewall holes.
 
-Because an iPad has a rear camera and the Omarchy host has a screen, **the Omarchy host displays a short-lived QR code and the iPad scans it**.
+Instead, **Linux displays the QR code, the iPad opens a short-lived pairing listener on a separate ephemeral port, and Linux dials OUT**. This works through stock `ufw` with zero firewall changes and gives Omarchy Marketplace reviewers one simple invariant: **Linux only ever initiates outbound connections.**
+
+#### Why 6-Digit Plain `TLS-Exporter` SAS Is Removed from Phase 1
+
+Plain 6-digit truncation of `TLS-Exporter` has no commit-before-reveal binding: an active LAN MITM can brute-force 10⁶ `ServerHello.random` values offline in seconds to match the displayed 6-digit code. It also risked reusing port `:9443` (violating S4). Because Omarchy hosts always have a display (showing a QR code) and camera-less iPads are covered in Phase 2 by USB-assisted pairing, **SAS is dropped from Phase 1 completely**. Any future Phase 3 SAS/PAKE fallback MUST use a reviewed PAKE (e.g., SPAKE2+) or commit-before-disclose SAS with `sec_protocol_metadata_create_secret_with_context` and label `EXPERIMENTAL-sidecarchy-pair-v1` on a dedicated pairing port.
+
+#### Outbound-Only QR Enrollment Sequence
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant User
-    participant Omarchy as Omarchy Panel + opendisplay-hypr
-    participant iPad as Sidecarchy for iPad
+    participant Linux as Omarchy Panel + opendisplay-hypr pair
+    participant iPad as iPad Receiver App
 
-    User->>Omarchy: Click "Pair Wi-Fi iPad"
-    Omarchy->>Omarchy: Bind ephemeral TLS 1.3 pairing port (TTL 120 s)<br/>Generate 128-bit single-use token (tok)
-    Omarchy-->>User: Display QR code (sfp, sid, tok, host addrs, port, exp)
+    User->>Linux: Click "Pair Wi-Fi iPad"
+    Linux->>Linux: Generate tx_id + 128-bit single-use tok<br/>Start 120 s monotonic host deadline
+    Linux-->>User: Render QR { v:1, sid, sfp, tok } in panel Canvas
     User->>iPad: Scan QR code with iPad camera
-    iPad->>Omarchy: TLS 1.3 mTLS dial (pins sfp from QR; presents iPad cert)
-    Note over iPad,Omarchy: Active LAN MITM cannot impersonate host (sfp pinned in QR)<br/>or steal tok (sent only inside verified TLS 1.3)
-    iPad->>Omarchy: pairCommit { tok, receiver_id, name, stream_port: 9443 }
-    Omarchy->>Omarchy: Constant-time verify tok + TTL + single-use<br/>Extract receiver_fp from verified TLS client cert
-    Omarchy-->>User: Show short SAS / fingerprint & iPad name for confirmation
-    User->>Omarchy: Confirm pairing
-    Omarchy->>iPad: pairAck { status: "ok", host_name, sender_id }
-    Omarchy->>Omarchy: Save receiver_fp to paired.json (0600)<br/>Close ephemeral pairing listener
-    iPad->>iPad: Save sender_fp to Keychain trust store
+    iPad->>iPad: Start 120 s ephemeral NWListener on dynamic port<br/>ALPN sidecarchy-pair/1, pin client SPKI == QR.sfp<br/>Advertise _sidecarchy-pair._tcp TXT pair=SHA256(tok)[0..8]
+    Note over Linux,iPad: Or user enters manual/Tailscale ip:port in Omarchy panel
+    Linux->>iPad: Outbound TLS 1.3 dial (ALPN sidecarchy-pair/1,<br/>presents Linux client cert sfp; captures iPad leaf SPKI)
+    iPad->>iPad: TLS verify_block checks client SPKI == QR.sfp<br/>+ negotiated ALPN == sidecarchy-pair/1
+    Note over Linux,iPad: Attacker on Wi-Fi lacks private key for QR.sfp -> rejected at TLS handshake
+    iPad->>Linux: pairCommit { tok, receiver_id, name, stream_port: 9443 }
+    Linux->>Linux: Constant-time check tok + monotonic deadline<br/>Reserve tok atomically to tx_id (single-use)<br/>Check existing receiver_id pin conflict rule
+    Linux-->>User: Show candidate (name + short iPad SPKI fp) for confirmation
+    User->>Linux: Click Confirm (confirm tx_id)
+    Linux->>Linux: Persist (receiver_id, verified_iPad_SPKI) to paired.json (0600, fsync)
+    Linux->>iPad: pairAck { status: "ok", sender_id, host_name }
+    iPad->>iPad: Verify pairAck.sender_id == QR.sid<br/>Persist (sender_id, QR.sfp) to Keychain<br/>Close ephemeral pairing listener immediately
 ```
 
-**QR URI Payload Format (`sidecarchy://pair?...`):**
+#### QR URI Payload Format (`sidecarchy://pair?...`)
 
 ```text
-sidecarchy://pair?v=1&sid=<sender_uuid>&sfp=<base64url_32B_spki_sha256>&tok=<base64url_16B_random>&a=<ip1:port>,<ip2:port>&exp=<unix_seconds>
+sidecarchy://pair?v=1&sid=<sender_uuid>&sfp=<base64url_32B_spki_sha256>&tok=<base64url_16B_random>
 ```
 
-- **Expiry:** 120 seconds max; pairing listener auto-shuts down on expiry, cancel, or first completed pairing.
-- **Single-use & rate-limited:** Token invalidated immediately after one valid attempt; after 3 invalid token attempts, pairing session aborts and must be restarted.
-- **ALPN isolation:** Ephemeral pairing listener uses ALPN `sidecarchy-pair/1` (separate from streaming ALPN `sidecarchy-od/3`).
-- **Mutual MITM proof:**
-  1. The iPad pins `sfp` out-of-band via the QR code *before* sending `tok` → an attacker on Wi-Fi cannot impersonate the Linux host or capture `tok`.
-  2. The Linux host receives `tok` *inside* a TLS 1.3 session authenticated by the iPad's client cert (`receiver_fp`) → an attacker who cannot see the Linux screen cannot pair.
-  3. Both devices confirm peer name + 8-character human-readable fingerprint digest (e.g. `A4F2-9C1B`) before persisting trust.
+- **No host IP/port in QR** (Linux never listens).
+- **No wall-clock `exp` enforced on iPad:** Linux enforces a **120 s monotonic host deadline** (`Instant::now() + 120s`); iPad runs its own independent **120 s monotonic listener timer** after scanning, preventing clock-skew failures.
+- **Secret hygiene:** `tok` MUST NEVER appear in CLI argv, logs, crash dumps, clipboard, or `settings.json`; it flows strictly between `opendisplay-hypr pair` stdout NDJSON (`ready` event) and QML in-memory Canvas rendering.
 
-#### Fallback Ceremony: 6-Digit SAS Code (No Camera / CLI / Headless)
+#### Exact Enrollment State Machine, Wire Framing & Authorization Binding
 
-For setups where QR scanning is inconvenient (e.g., iPad mounted on a stand or CLI-only pairing):
-
-1. User taps **"Pair New Computer"** on the iPad (enables a 120-second pairing window on ALPN `sidecarchy-pair/1`).
-2. User runs `opendisplay-hypr pair --sas <host-or-discovered-id>` (or clicks **"Pair…"** on a discovered unpaired `_sidecarchy._tcp` iPad in the Omarchy panel).
-3. Both endpoints establish an ephemeral TLS 1.3 handshake exchanging their real device certificates (temporarily accepting the unknown cert ONLY on ALPN `sidecarchy-pair/1`, NEVER on `sidecarchy-od/3`).
-4. Both endpoints derive a 6-digit Short Authentication String (SAS) using RFC 8446 TLS key material export:
-   ```text
-   sas_bytes = TLS-Exporter("EXPORTER-sidecarchy-pair-v1", sender_fp || receiver_fp, 32)
-   sas_code  = (u32_be(sas_bytes[0..4]) % 1_000_000) formatted as "DDD DDD"
-   ```
-5. Both screens display the exact 6-digit code. Only after the user explicitly confirms match on **both** the iPad and the Omarchy host do both sides persist each other's `spki_sha256` and close the pairing connection.
+- **Pairing wire framing (`sidecarchy-pair/1`):** `[u32 BE payload_len][UTF-8 JSON]`, strict payload cap `1 ..= 8192` bytes, `5 s` TLS handshake timeout, `5 s` first-frame (`pairCommit`) timeout, `120 s` total transaction deadline.
+- **Pairing-only server cert capture (`sidecarchy-pair/1` ONLY) & MITM proof:** On `sidecarchy-pair/1` (and **never** on `sidecarchy-od/3`), Linux uses a dedicated `PairingCertVerifier` that enforces TLS 1.3 + `ECDSA_NISTP256_SHA256` + `rustls::crypto::verify_tls13_signature` and captures the peer's verified 91-byte DER `SPKI` (`verified_leaf_SPKI`). It does **not** trust that `SPKI` until `pairCommit.tok` matches `tok` in constant time. Because the iPad's TLS `verify_block` refuses to send `pairCommit` to any client that does not prove private-key possession of `QR.sfp`, an active LAN attacker cannot obtain `tok` from the iPad and cannot spoof `pairCommit` toward Linux; relaying raw TCP passes the real iPad's TLS 1.3 transcript and `verified_leaf_SPKI` untouched.
+- **Discovery token blinding:** iPad's ephemeral `_sidecarchy-pair._tcp` Bonjour TXT advertises ONLY `v=1` and `pair=<hex(SHA-256("sidecarchy-pair-tag-v1" || tok)[0..8])>`. Raw `tok` NEVER appears in mDNS TXT; an eavesdropper sees only an 8-byte one-way hash tag and still cannot connect to the iPad because the iPad's TLS `verify_block` requires proof of possession of `QR.sfp`.
+- **Single-use atomic reservation:**
+  - When Linux receives a valid `pairCommit` matching `tok` (constant-time comparison), it atomically reserves `tok` to that exact `tx_id` and freezes dialing for that transaction.
+  - Any second/concurrent connection attempting to use `tok` is rejected while `tx_id` is pending.
+  - `tok` is permanently invalidated upon confirmation, explicit cancellation, conflict error, or deadline expiry.
+  - **DoS resilience:** An invalid/garbled `pairCommit` or failed TLS dial on a spoofed `_sidecarchy-pair._tcp` advertisement drops ONLY that single connection; it MUST NOT burn `tok` or cancel the legitimate 120 s QR pairing window!
+- **Strict authorization binding:** Confirmation (`confirm <tx_id>`) is bound strictly to the immutable 4-tuple `(tx_id, verified_leaf_SPKI, receiver_id, sender_id)` captured from the live verified TLS connection. If the connection drops before `pairAck` is flushed, or any tuple field mismatches, confirmation fails closed without persisting.
+- **Existing-ID pin conflict vs. idempotent `pairAck`-loss recovery:**
+  - If `receiver_id` already exists in `paired.json` with a **different** `spki_sha256` (or `sender_id` already exists in iPad Keychain with a **different** `spki_sha256`), pairing MUST **reject** with `id_pin_conflict` — silent key replacement is forbidden; the user must explicitly unpair/revoke first.
+  - **Idempotent recovery:** If `pairAck` was lost in transit after Linux already persisted `(receiver_id, spki_sha256)`, re-running QR pairing where `(receiver_id, spki_sha256)` **matches** the stored record is allowed as an idempotent metadata refresh so the iPad receives `pairAck` and completes pairing cleanly.
+- **Persistence order:**
+  - Linux atomically writes and `fsync`s `paired.json` BEFORE sending `pairAck` and emitting `terminal: paired`.
+  - iPad verifies `pairAck.sender_id == QR.sid` (exact match) AND `verified_peer_SPKI == QR.sfp` BEFORE writing to Keychain, then immediately shuts down the ephemeral pairing listener.
+- **Manual / Tailscale pairing:** While the QR pairing sheet is open, the Omarchy panel offers an optional **"Enter iPad pairing address (for Tailscale/routed networks)"** field. The iPad displays its ephemeral `ip:port` on screen while waiting; submitting it sends `dial_manual` over the pairing child stdin so Linux dials that exact address with identical mTLS + `tok` verification.
 
 #### Phase 2 Ceremony: One-Tap USB-Assisted Wi-Fi Pairing
 
-When the iPad is already connected over USB-C (`usbmuxd`), physical possession and iOS Lockdown pairing are already proven. Adding a `"pairWifi"` control exchange over USB (with an explicit confirmation sheet on iPad: *"Allow `<hostname>` to also connect over encrypted Wi-Fi?"*) lets USB users enable encrypted Wi-Fi in one tap without scanning a QR code.
+Because loopback `127.0.0.1:9000` on iPadOS is reachable by other local apps on the same iPad (loopback alone is NOT cryptographic authentication), Phase 2 USB-assisted Wi-Fi pairing MUST:
+1. Exchange `(sender_id, sender_fp)` and `(receiver_id, receiver_fp)` over the active USB session,
+2. Present an **explicit interactive confirmation modal on the iPad screen** displaying the Linux host name and short `sender_fp` digest (*"Allow `macbook-omarchy` (FP: `A4F2-9C1B`) to connect over encrypted Wi-Fi?"*), and
+3. Persist trust only after explicit user confirmation on both devices.
 
-#### Trust Storage & Revocation
+### 2.4 Linux & iPad Trust Store, Serialization, Revocation, and DoS Bounds
 
-- **Linux (`opendisplay-hypr`):**
-  - Identity dir: `$XDG_CONFIG_HOME/sidecarchy/identity/` (`0700`), `key.pem` (`0600`), `cert.pem` (`0644`).
-  - Paired receivers store: `$XDG_CONFIG_HOME/sidecarchy/paired.json` (`0600`, atomic temp-file + `fsync` + `rename` writes). Schema:
+- **Linux storage path (moved out of `~/.config` so dotfiles repos never commit private keys!):**
+  - Base directory: **`$XDG_DATA_HOME/opendisplay-hypr/`** (default `~/.local/share/opendisplay-hypr/`), mode `0700`.
+  - Identity files: `$XDG_DATA_HOME/opendisplay-hypr/identity/key.pem` (`0600`) and `cert.pem` (`0644`).
+  - Paired store: `$XDG_DATA_HOME/opendisplay-hypr/paired.json` (`0600`).
+  - **Safe serialized I/O:** Reuse the exact `src/control.rs:729` (`open_marker_dir_existing` / `ensure_marker_dir`) directory-relative `openat(..., O_NOFOLLOW | O_CLOEXEC)` + owner/mode (`uid == getuid()`, `mode & 0o077 == 0`) verification pattern, serialized with `flock(LOCK_EX)` on `$XDG_DATA_HOME/opendisplay-hypr/paired.lock`, writing temp files + `fsync` + atomic `renameat` + dir `fsync`.
+  - Schema (`paired.json`):
     ```json
     {
       "schema": 1,
@@ -190,7 +211,7 @@ When the iPad is already connected over USB-C (`usbmuxd`), physical possession a
       "receivers": [
         {
           "id": "e91b42a0-...",
-          "name": "iPad Pro",
+          "name": "Sidecarchy iPad",
           "spki_sha256": "base64url...",
           "port": 9443,
           "last_addresses": ["192.0.2.42", "198.51.100.12"],
@@ -200,120 +221,80 @@ When the iPad is already connected over USB-C (`usbmuxd`), physical possession a
       ]
     }
     ```
-  - **Revoke:** `opendisplay-hypr pair --revoke <receiver_id>` (or **"Unpair"** in the Omarchy panel) deletes the record from `paired.json` and stops any active session to that receiver.
-- **iPad (`Sidecarchy for iPad`):**
-  - Paired senders stored in iOS Keychain (`kSecClassGenericPassword`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) keyed by `sender_id` → `{ spki_sha256, display_name, paired_at }`.
-  - **Revoke:** Swiping to unpair a computer in iPad Settings deletes the Keychain record and immediately terminates any active `NWConnection` from that `sender_id`. Because TLS session resumption is disabled, any reconnect attempt fails during the TLS 1.3 handshake.
+  - **Reload per dial:** `opendisplay-hypr` reloads `paired.json` before every dial and every reconnect attempt.
+  - **Immediate revoke:** `opendisplay-hypr pair --revoke <receiver_id>` removes the entry atomically and signals any active/pending `sidecarchy-session` targeting that receiver to stop immediately.
+- **iPad storage, default-off Wi-Fi, revocation & multi-host policy:**
+  - **Default-off Wi-Fi listener:** Fresh installs do NOT bind `:9443` or advertise `_sidecarchy._tcp`. The listener runs ONLY when at least one paired computer exists AND the user has enabled **"Encrypted Wi-Fi Receive"** (enabled automatically upon completing the user's first Wi-Fi pairing, toggleable off anytime).
+  - **Active sessions keyed by verified SPKI:** All active Wi-Fi connections are keyed by `sender_spki_sha256` (never IP or display name). Unpairing a computer deletes its Keychain entry and immediately cancels any active `NWConnection` with that `sender_spki_sha256`.
+  - **Multi-host busy vs. reconnect policy:**
+    - If paired Host B dials while paired Host A is actively streaming, the iPad **does NOT hijack Host A**: it completes mTLS, sends `{"type":"busy","activeHost":"<Host A display name>"}` (or closes cleanly if pre-`hello`), and closes Host B's connection.
+    - If **same paired Host A** (`sender_spki_sha256 == active_spki`) dials again (e.g., after a dropped Wi-Fi packet or sleep wake), the iPad replaces the stale connection cleanly.
+  - **Listener DoS bounds:** Cap concurrent pending handshakes at **`4`** on `:9443` and **`4`** on the ephemeral pairing listener; enforce **`5 s` TLS handshake timeout** and **`5 s` first-`hello`/`pairCommit` timeout** before dropping idle sockets.
 
-### 2.4 Security Invariants (Mapped to Marketplace Review `#16510` & Issue `#6`)
+### 2.5 Security Invariants (Mapped to Marketplace Review `#16510` & Issue `#6`)
 
 | # | Invariant | Enforcement Point |
 |---|---|---|
-| **S1** | **USB is always the default transport; zero automatic USB→Wi-Fi fallback.** | `opendisplay-hypr` CLI/session + `lib/Model.js` `buildLaunchArgv` |
-| **S2** | **Wi-Fi requires explicit user selection of a paired receiver.** | `opendisplay-hypr` refuses `--transport=wifi` unless `--paired-id` resolves to a valid pinned entry in `paired.json` (or explicit pinned CLI test credentials); `dev.shuv.sidecarchy` never exposes a Connect action for unpaired Wi-Fi rows |
-| **S3** | **Zero plaintext Wi-Fi listener on the iPad.** | Sidecarchy iPad binds USB port `9000` strictly to loopback (`127.0.0.1` / `::1`) and binds Wi-Fi port `9443` strictly with mandatory `NWProtocolTLS` + `peer_authentication_required(true)` |
-| **S4** | **Fail-closed on every TLS, pin, ALPN, or downgrade error.** | No plaintext retry, no TLS < 1.3, no public CA fallback, no unauthenticated client cert, no `sidecarchy-pair/1` acceptance on streaming port |
-| **S5** | **Re-authenticate on every reconnect.** | TLS resumption & session tickets disabled on both endpoints; every reconnect executes a full TLS 1.3 mTLS handshake against the pinned SPKI |
-| **S6** | **No unencrypted auxiliary channels on Wi-Fi.** | `cursorPort` UDP channel is omitted by Sidecarchy iPad on Wi-Fi and ignored by `opendisplay-hypr` on Wi-Fi; video, cursor, touch, Pencil, and control all stay inside the single TLS 1.3 stream |
-| **S7** | **Never trust mDNS for authentication.** | mDNS TXT (`id`, `fp` prefix, IP addresses) is strictly a discovery/routing hint; identity is established solely by the TLS 1.3 SPKI pin + post-TLS `hello.id == paired.id` check |
+| **S1** | **USB is default; zero automatic USB→Wi-Fi fallback.** | `opendisplay-hypr` CLI/session + `lib/Model.js` `buildLaunchArgv` |
+| **S2** | **Linux only ever dials out (zero Linux network listeners).** | Both pairing (`sidecarchy-pair/1`) and streaming (`sidecarchy-od/3`) initiate outbound TCP+TLS from Linux |
+| **S3** | **One streaming Wi-Fi trust policy: paired ID + exact leaf SPKI pin.** | Zero CA or manual PEM credential fallback in shipped production binary; `--usb-only` mutually exclusive with Wi-Fi |
+| **S4** | **Zero plaintext Wi-Fi listener on the iPad.** | USB `:9000` bound strictly to `127.0.0.1:9000` (`.loopback`, fails closed on bind conflict); Wi-Fi `:9443` mandatory TLS 1.3 mTLS + `peer_authentication_required(true)` |
+| **S5** | **Fail-closed on every TLS, pin, ALPN, or downgrade error (terminal, no retry loop).** | Both sides verify negotiated ALPN (`sidecarchy-od/3`), TLS 1.3 only, `ECDSA_NISTP256_SHA256` only, `enable_sni = false`, no public CAs; auth/pin/ALPN failures exit immediately with terminal reason |
+| **S6** | **Fresh authenticated handshake on every reconnect.** | TLS resumption & session tickets disabled on both sides; `paired.json` reloaded per dial |
+| **S7** | **No unencrypted auxiliary channels on Wi-Fi.** | `cursorPort` omitted on Wi-Fi by iPad and ignored by `opendisplay-hypr` on Wi-Fi; all video, touch, Pencil, and control stay inside TLS 1.3 |
+| **S8** | **Never trust mDNS for authentication or UI lock badges.** | mDNS TXT (`_sidecarchy._tcp`) carries no public `fp` tracking beacon and is purely a routing hint; lock badge & verified peer fingerprint render ONLY after live TLS 1.3 + `hello` admission |
 
-### 2.5 Discovery (`_sidecarchy._tcp`) and Tailscale / Direct IP Support
+### 2.6 Discovery (`_sidecarchy._tcp`) and Privacy Scope
 
-- **Service type:** `_sidecarchy._tcp` (distinct from stock OpenDisplay's plaintext `_opensidecar._tcp`).
-  - Prevents Sidecarchy from discovering or displaying unencrypted OpenDisplay LAN receivers.
-  - Prevents stock OpenDisplay senders from dialing Sidecarchy's TLS port and failing with confusing framing errors.
-- **Privacy-preserving TXT record (zero host PII leakage):**
+- **Streaming service type:** `_sidecarchy._tcp` (never `_opensidecar._tcp`!).
+- **Minimal, non-tracking TXT record:**
   - `v=1` — Sidecarchy transport profile version
   - `pv=3` — OpenDisplay wire protocol version
   - `tls=1` — Explicit TLS 1.3 mTLS indicator
-  - `id=<receiver_uuid>` — Random per-install UUIDv4
-  - `fp=<first 12 chars of base64url(receiver_fp)>` — Fast local matching hint against `paired.json` (never trusted for auth; full 32-byte `spki_sha256` is verified during TLS 1.3)
-  - **Explicitly excluded from TXT:** iOS version, Apple ID, serial number, hardware UDID, owner full name, or extra address lists.
-  - **Default Bonjour instance name:** Generic `"Sidecarchy iPad"` (user can customize in app settings if desired, avoiding leaking personal device names on shared Wi-Fi).
-- **Tailscale / WireGuard / Direct IP support:**
-  - Because authentication verifies pinned `spki_sha256` rather than IP SANs, a paired iPad can be dialed by:
-    1. mDNS-resolved LAN IPv4/IPv6 (automatic refresh on DHCP IP change), OR
-    2. User-configured `manual_host` (e.g., a Tailscale `100.x.y.z` IP, MagicDNS hostname, or static LAN IP) stored per paired receiver in `paired.json`.
-  - Even over Tailscale/WireGuard, full TLS 1.3 mTLS remains mandatory end-to-end so Sidecarchy's security guarantee never depends on VPN configuration.
+  - `id=<receiver_id>` — Opaque receiver ID (matched locally against `paired.json`)
+  - **Explicitly excluded:** NO `fp` prefix (avoids an extra public tracking beacon), NO iOS version, NO owner name, NO hardware UDID, NO address lists. Default Bonjour instance name is generic `"Sidecarchy iPad"` (user-editable).
+- **Bounded mDNS/Avahi parsing:** Both `mdns-sd` and `avahi-browse` fallback parsers enforce strict bounds (`<= 64` discovered services, `<= 16` TXT keys per service, `<= 256` B per TXT value, `<= 8` addresses per service, strict UTF-8 / token allowlist sanitization).
+- **Explicit privacy scope:** TLS 1.3 mTLS protects **display video frames, touch/scroll/Pencil input, and all control messages** against LAN eavesdropping and tampering. As with any Bonjour-discoverable LAN service, mDNS broadcast presence, IP addresses, and packet-timing metadata remain visible on the local network; users on untrusted Wi-Fi can disable Bonjour advertisement and connect via a saved manual/Tailscale `manual_host`.
 
 ---
 
-## 3. Wire Protocol Compatibility and Targeted Extensions
+## 3. Wire Protocol Compatibility, Color/Cursor Contract, and Extensions
 
 ### 3.1 Baseline Wire Format (OpenDisplay `pv = 3`)
 
-Sidecarchy for iPad speaks the exact OpenDisplay `pv = 3` wire format implemented in `src/wire/` (`frame.rs`, `demux.rs`, `annexb.rs`, `msg.rs`, `session.rs`):
-
-- **Framing (`src/wire/frame.rs`):** Every message is `[u32 BE payload_len][payload]`.
-  - Receiver → Sender limits: `1 ..= 1_048_575` bytes (`(1 << 20) - 1`).
-  - Sender → Receiver limits: `1 ..= 16_777_216` bytes (`16 MiB`).
+- **Framing (`src/wire/frame.rs`):** `[u32 BE payload_len][payload]`.
+  - Receiver → Sender: `1 ..= 1_048_575` bytes (`(1 << 20) - 1`).
+  - Sender → Receiver: `1 ..= 16_777_216` bytes (`16 MiB`).
 - **Sender → Receiver Demux (`src/wire/demux.rs`):**
-  - Payload is **JSON control** iff `len < 32_768 && payload[0] == '{' && !payload.contains(0x00)`.
-  - Otherwise payload is **video**: optional UTF-8 JSON telemetry prefix `{"cap":<f64>,"snd":<f64>}` immediately followed by H.264 Annex B NAL units with 4-byte start codes (`00 00 00 01`), AUD and filler stripped, and `SPS, PPS, IDR` guaranteed on every keyframe.
-- **Receiver → Sender:** Always UTF-8 JSON control messages.
-- **Session Lifecycle & Timers (`src/session.rs`):**
-  - Upon TCP/TLS connect, receiver sends `hello`; sender verifies protocol version (`1..=3`) and `hello.id` (must match `paired.id` on Wi-Fi!), replies with `welcome`, creates the Hyprland headless display, and sends an initial IDR keyframe.
-  - Sender sends `ping` health telemetry every `2 s`; watchdog disconnects after `5 s` of silence.
-  - Receiver sends `ping` (`{type:"ping", t}`) for RTT measurement; sender replies with `pong` (`{type:"pong", t, mt}`).
-  - Display dimension changes (`hello` re-sent on rotation / Stage Manager resize) are debounced for `300 ms` on the sender before rebuilding the Hyprland output.
-  - Disconnect grace is `10 s`; `sleeping` snapshots Hyprland workspaces and tears down the virtual display until wake; `closing` ends the session cleanly.
+  - Payload is JSON control iff `len < 32_768 && payload[0] == '{' && !payload.contains(0x00)`.
+  - Otherwise payload is one complete H.264 Annex B access unit (optional JSON telemetry prefix `{"cap":<f64>,"snd":<f64>}` + 4-byte start codes `00 00 00 01`, AUD/filler stripped, `SPS, PPS, IDR` guaranteed on every keyframe).
+- **Wi-Fi Strict `hello` Admission Gate (`src/session.rs`):**
+  - Separate from legacy USB `hello` handling: on Wi-Fi, **every** initial connection AND **every** re-`hello` MUST pass strict admission before creating/rebuilding any output or accepting any input:
+    1. First receiver frame MUST be `hello` within `5 s` (any pre-`hello` `touch`/`scroll`/`pencil`/`proximity`/`kf`/`stats` closes the connection immediately).
+    2. `hello.id` MUST be present and equal `paired.id` exactly (missing or mismatched `id` terminates immediately with `identity_mismatch` — no "unverified identity" warning bypass on Wi-Fi!).
+    3. `hello.pv` MUST equal `3` (`pixelsWide`, `pixelsHigh`, `scale` within sane bounds).
+    4. `hello.cursor_port` is strictly ignored on Wi-Fi.
 
-### 3.2 Control Message Matrix
+### 3.2 Color Space & Cursor Contract (Verified Against Current Sender)
 
-| Direction | Message `type` | Phase 1 Support | Notes |
+- **Color matrix & range (`src/encode/ffmpeg.rs`):**
+  - `BandedScaler` currently runs `sws_getContext(Pixel::BGRA -> Pixel::NV12)` without explicit `sws_setColorspaceDetails`, which outputs **BT.601 limited range** (`Y: 16–235, CbCr: 16–240`).
+  - **Phase 1 contract:** VideoToolbox decodes to `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange` (limited range) when VUI tags are absent or limited, and the Metal fragment shader reads `CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey)` (and range) dynamically, defaulting to **BT.601 limited range** rather than hardcoding BT.709!
+  - If we later upgrade `src/encode/ffmpeg.rs` to tag & convert **BT.709** (`SWS_CS_ITU709` + H.264 VUI `colour_primaries=1, transfer_characteristics=1, matrix_coeffs=1`), the dynamic attachment reader on iPad switches to BT.709 automatically with zero color shift.
+- **Embedded compositor cursor in Phase 1 (`src/runtime.rs:484`):**
+  - `opendisplay-hypr` already embeds the Hyprland cursor directly into captured video frames (`capture_config.show_cursor = !self.config.hidden_cursor`) and treats `cursorAck` as a no-op.
+  - **Phase 1 MVP** uses this embedded compositor cursor (zero extra cursor-sprite transport code required). Separate hardware cursor sprite overlay (`cursor`/`cursorImg`, strictly capped `< 32,768` B to respect `pv = 3` demux) is deferred to **Phase 2**.
+- **H.264 zero-reorder latency check:** Ensure FFmpeg encoder VUI / baseline/constrained settings emit zero B-frames and `max_num_reorder_frames = 0` (verified in Phase 1 glass-to-glass latency check) so VideoToolbox delivers decoded pictures with 0-frame reorder buffering.
+
+### 3.3 Control Message Matrix & Targeted Extensions
+
+| Direction | Message `type` | Phase 1 | Notes |
 |---|---|---|---|
-| **R → S** | `hello` | **Required** | `pixelsWide`, `pixelsHigh`, `scale`, `device`, `id`, `pv: 3`, optional `maxEncodeWide`/`maxEncodeHigh`, plus Sidecarchy optional capability fields (§3.3). **Omits `cursorPort` on Wi-Fi.** |
-| **R → S** | `ping` | **Required** | `{type:"ping", t}` for receiver-side RTT/latency HUD |
-| **R → S** | `touch` | **Required** | `phase` (`began`/`moved`/`ended`/`cancelled`), normalized `x`, `y` (`0..1`), optional `t` |
-| **R → S** | `scroll` | **Required** | Two-finger pan deltas `dx`, `dy` in video pixels (natural-scrolling sign) |
-| **R → S** | `pencil` | **Required** | `phase` (`down`/`move`/`up`/`hover`), `x`, `y`, `pressure`, `azimuth`, `altitude`, `rotation`, optional `t` (`src/input/mod.rs` already consumes `pencil` at `pv = 3`) |
-| **R → S** | `proximity` | **Required** | `entering` (`bool`), `x`, `y` |
-| **R → S** | `kf` | **Required** | Request immediate IDR keyframe (on decode error, foreground resume, or stream start) |
-| **R → S** | `stats` | **Required** | Periodic receiver telemetry (`fps`, optional decode/render ms) surfaced in Omarchy panel |
-| **R → S** | `sleeping` | **Required** | Sent on screen lock / app background so Hyprland parks workspaces cleanly |
-| **R → S** | `closing` | **Required** | Sent on user-initiated disconnect inside iPad app |
-| **R → S** | `cursorAck` | **Required** | Acknowledges `cursorImg` updates |
-| **S → R** | `welcome` | **Required** | `{type:"welcome", pv:3, min:1}` + optional Sidecarchy negotiation fields (§3.3) |
-| **S → R** | `updateRequired` | **Required** | Displays clear update prompt if protocol floor ever rises |
-| **S → R** | `pong` | **Required** | `{type:"pong", t, mt}` |
-| **S → R** | `ping` | **Required** | Health metrics (`drops`, `encDrops`, `netDrops`, `pending`, `inp50`, `inp95`, `capFps`) |
-| **S → R** | `cursor` | **Required** | Hardware cursor coordinates & visibility (`x`, `y`, `v`, `s`) over the encrypted stream |
-| **S → R** | `cursorImg` | **Required** | Cursor sprite (`nw`, `nh`, `ax`, `ay`, base64 `png`) over the encrypted stream |
-
-### 3.3 Backward-Compatible Sidecarchy Extensions (Within `pv = 3`)
-
-OpenDisplay `pv = 3` specifies that **unknown fields on known JSON messages MUST be ignored** (`src/wire/msg.rs:3`). This lets Sidecarchy negotiate extra capabilities cleanly without breaking USB compatibility with stock OpenDisplay:
-
-- **Optional `hello` fields (Sidecarchy iPad → `opendisplay-hypr`):**
-  ```json
-  {
-    "type": "hello",
-    "pixelsWide": 2732,
-    "pixelsHigh": 2048,
-    "scale": 2.0,
-    "device": "iPad",
-    "id": "e91b42a0-...",
-    "pv": 3,
-    "app": "sidecarchy-ipad",
-    "appVersion": "0.1.0",
-    "codecs": ["h264"],
-    "maxFps": 60
-  }
-  ```
-  - Phase 2 adds `"hevc"` to `codecs` and `maxFps: 120` on ProMotion iPads.
-  - `cursorPort` is **never** sent on TLS sessions.
-- **Optional `welcome` fields (`opendisplay-hypr` → Sidecarchy iPad):**
-  ```json
-  {
-    "type": "welcome",
-    "pv": 3,
-    "min": 1,
-    "codec": "h264",
-    "senderId": "7f3a1c8e-..."
-  }
-  ```
-- **Future `pv = 4` evolution (Phase 3, out of scope for Phase 1):**
-  - Replace the `pv = 3` heuristic demux (`src/wire/demux.rs`) with an explicit 1-byte channel prefix (`0x01` JSON control, `0x02` H.264, `0x03` HEVC, `0x04` Opus audio). `src/wire/mod.rs` already isolates `classify()` for this transition.
+| **R → S** | `hello` | **Required** | `pixelsWide`, `pixelsHigh`, `scale`, `device`, `id` (mandatory on Wi-Fi), `pv: 3`, optional `maxEncodeWide`/`maxEncodeHigh`, plus optional `app`, `appVersion`, `codecs: ["h264"]`, `maxFps: 60`. **Never sends `cursorPort` on Wi-Fi.** |
+| **R → S** | `ping`, `touch`, `scroll`, `pencil`, `proximity`, `kf`, `stats`, `sleeping`, `closing` | **Required** | Identical to `src/wire/msg.rs` & `src/input/mod.rs`. Rejected before `hello` on Wi-Fi. |
+| **R → S** | `busy` | **New (optional)** | `{"type":"busy","activeHost":"..."}` sent when a second paired host dials while another paired host is actively streaming. |
+| **S → R** | `welcome`, `updateRequired`, `pong`, `ping` | **Required** | `welcome` may include optional `codec: "h264"` and `senderId` (ignored by unknown-field rule on legacy peers). |
+| **S → R** | `cursor`, `cursorImg` | **Phase 2** | In-band over TLS only, strictly `< 32,768` B. |
 
 ---
 
@@ -324,23 +305,23 @@ OpenDisplay `pv = 3` specifies that **unknown fields on known JSON messages MUST
 ```mermaid
 flowchart LR
     subgraph Net["Transport & Security Layer"]
-        WIFI["NWListener :9443<br/>TLS 1.3 mTLS + ALPN<br/>_sidecarchy._tcp"]
-        USB["NWListener 127.0.0.1:9000<br/>Loopback-only usbmuxd<br/>(No Bonjour)"]
-        PAIR["PairingService<br/>QR Camera / 6-digit SAS<br/>ALPN sidecarchy-pair/1"]
-        KEY["IdentityStore<br/>Keychain P-256 + Secure Enclave<br/>Paired SPKI Pins"]
+        WIFI["NWListener :9443<br/>TLS 1.3 mTLS + ALPN<br/>_sidecarchy._tcp (default off)"]
+        PAIR["Ephemeral Pairing Listener<br/>Dynamic port, ALPN sidecarchy-pair/1<br/>_sidecarchy-pair._tcp (120 s TTL)"]
+        USB["NWListener 127.0.0.1:9000<br/>Loopback-only usbmuxd<br/>(No Bonjour, fail-closed on conflict)"]
+        KEY["IdentityStore<br/>Keychain P-256 (SE + SW fallback)<br/>Paired SPKI Pins"]
     end
 
     subgraph Core["Session & Media Pipeline"]
         FRAME["WireFramer<br/>u32 BE framing + pv-3 demux"]
-        SESS["SessionController<br/>hello/welcome, ping, kf, sleep"]
-        DEC["VideoDecoder<br/>VideoToolbox H.264 (Phase 2: HEVC)<br/>RealTime + IOSurface"]
-        MAIL["Latest-Frame Mailbox<br/>(1-slot drop-stale)"]
+        SESS["SessionController<br/>hello/welcome, ping, kf, sleep, busy"]
+        DEC["VideoDecoder<br/>VideoToolbox H.264 (1 AU / sample)<br/>RealTime + IOSurface"]
+        MAIL["Latest-Decoded-Frame Mailbox<br/>(1-slot drop-stale decoded pixels)"]
     end
 
     subgraph UI["Presentation & Input"]
-        METAL["MetalDisplayView<br/>CAMetalLayer YCbCr->RGB<br/>+ Hardware Cursor Composite"]
+        METAL["MetalDisplayView<br/>CAMetalLayer CVMetalTextureCache<br/>Dynamic BT.601/709 YCbCr->RGB"]
         INPUT["InputCaptureView<br/>Touch, 2-Finger Scroll,<br/>Apple Pencil + Hover"]
-        HUD["SwiftUI Shell & HUD<br/>Pairing Sheet, Paired Hosts,<br/>TLS Lock & Telemetry Overlay"]
+        HUD["SwiftUI Shell & Corner Pill<br/>QR Scanner, Paired Hosts,<br/>TLS Lock & Telemetry"]
     end
 
     KEY <--> WIFI
@@ -350,41 +331,36 @@ flowchart LR
     FRAME --> SESS
     FRAME --> DEC
     DEC --> MAIL --> METAL
-    SESS <--> METAL
     INPUT --> SESS
     SESS --> FRAME
     SESS --> HUD
     PAIR --> HUD
 ```
 
-### 4.2 Core Modules (Swift 6, iPadOS 17.0+, Zero Third-Party Dependencies)
+### 4.2 Core Modules (Swift 6, iPadOS 17.0+, Zero Third-Party Packages)
 
 | Module | Apple Frameworks | Responsibilities |
 |---|---|---|
-| `IdentityStore` | `Security`, `CryptoKit` | Creates/loads non-exportable P-256 private key (Secure Enclave when available), generates self-signed X.509 DER cert (`SecIdentity`), computes SHA-256 SPKI fingerprints, manages Keychain CRUD for paired Linux senders. |
-| `PairingService` | `Network`, `VisionKit` (`DataScannerViewController`), `CryptoKit` | Scans `sidecarchy://pair?...` QR codes, opens ephemeral TLS 1.3 client to host pinning `sfp` from QR, sends `pairCommit`, handles 6-digit SAS fallback (`TLS-Exporter` / `sec_protocol_metadata_create_secret`), surfaces confirmation UI. |
-| `TransportServer` | `Network` | Manages two strictly isolated `NWListener` instances: (1) **Wi-Fi TLS listener** on `:9443` with `TLSv13`, ALPN `sidecarchy-od/3`, `peer_authentication_required(true)`, `verify_block` enforcing exact SPKI pin match, advertising `_sidecarchy._tcp`; (2) **USB loopback listener** bound strictly to `127.0.0.1:9000` (and `::1:9000` if needed) with **no Bonjour service** and **no LAN reachability**. Enforces single active streaming session (cleanly closes stale connection if same paired sender reconnects). |
-| `WireFramer` | `Foundation`, `Network` | Incremental length-prefixed reader/writer (`[u32 BE][payload]`), enforces `1..=16 MiB` inbound / `1..=1 MiB - 1` outbound caps, classifies JSON control vs video per §3.1, strips optional `{"cap","snd"}` telemetry prefix. |
-| `SessionController` | `Foundation`, `Combine` / `@Observable` | Drives `hello`/`welcome`, 2 s `ping`/RTT clock, 1 Hz `stats` emission, 300 ms debounced resize/rotation re-`hello`, automatic `kf` request on decode error or discontinuity, and `sleeping`/`closing` transitions. |
-| `VideoDecoder` | `VideoToolbox`, `CoreMedia`, `CoreVideo` | Splits Annex B NALUs, caches `SPS`/`PPS` into `CMVideoFormatDescriptionCreateFromH264ParameterSets`, converts NALUs to 4-byte AVCC length-prefixed `CMBlockBuffer`, decodes via `VTDecompressionSession` with `RealTime = true` into `IOSurface`-backed `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` (or `VideoRange` matching VUI color range) Metal-compatible `CVPixelBuffer`s. On decode error, drops frames until next IDR and requests `kf`. |
-| `MetalDisplayView` | `Metal`, `MetalKit`, `QuartzCore`, `CoreVideo` | `CAMetalLayer` backed by `CVMetalTextureCache` (zero-copy `r8Unorm` Y + `rg8Unorm` CbCr textures). Single-slot latest-frame mailbox prevents decoder/queue lag buildup. Fragment shader performs BT.709 YCbCr→RGB conversion and composites the hardware cursor sprite (`cursor`/`cursorImg`) directly on GPU so cursor motion stays crisp between video frames. |
-| `InputCaptureView` | `UIKit` | Captures direct finger touches (`began`/`moved`/`ended`/`cancelled`), two-finger pan (`scroll` with video-pixel deltas), and Apple Pencil (`down`/`move`/`up`/`hover` + `proximity`, including `force`, `azimuthAngle`, `altitudeAngle`). Projects touch coordinates through the exact Metal viewport aspect-fit rect into normalized `[0..1]` video coordinates. |
-| `AppShell & DiagnosticsHUD` | `SwiftUI` | Idle screen (USB ready + Wi-Fi encrypted ready status + "Scan QR to Pair Computer" button + paired computers list with unpair), full-screen live canvas, and toggleable diagnostics pill (3-finger tap) displaying `Wi-Fi · TLS 1.3` lock badge vs `USB-C`, host name + short fingerprint, resolution/scale, decode FPS, RTT ms, and drop counters. |
+| `IdentityStore` | `Security`, `CryptoKit` | Generates/loads non-exportable P-256 keypair (Secure Enclave primary, software Keychain fallback), builds strict `rustls-webpki`-compatible DER X.509 v3 cert (`99991231235959Z`), derives deterministic `receiver_id` from SPKI, computes 91-byte DER `spki_sha256`, manages Keychain CRUD for paired Linux senders. |
+| `PairingService` | `Network`, `VisionKit`, `CryptoKit` | Scans `sidecarchy://pair?...` QR via `DataScannerViewController`, spins up ephemeral `NWListener` (dynamic port, ALPN `sidecarchy-pair/1`, `verify_block` pinning `QR.sfp`, negotiated-ALPN check, `_sidecarchy-pair._tcp` with blinded `pair` tag, displays manual `ip:port` for Tailscale), sends `pairCommit`, verifies `pairAck.sender_id == QR.sid`, persists to Keychain, shuts down listener immediately. |
+| `TransportServer` | `Network` | Manages isolated listeners: (1) **Wi-Fi TLS `:9443`** (off by default until paired + enabled; TLS 1.3 only, ALPN `sidecarchy-od/3` verified via `sec_protocol_metadata_get_negotiated_protocol`, `peer_authentication_required(true)`, SPKI pin check, max 4 pending handshakes, 5 s handshake/hello timeouts, busy-reject vs same-SPKI reconnect); (2) **USB loopback `127.0.0.1:9000`** (`requiredInterfaceType = .loopback`, no Bonjour, fails closed with clear UI warning on port conflict). |
+| `WireFramer` & `SessionController` | `Foundation`, `Network` | Bounded `[u32 BE][payload]` framing (`1..=16 MiB` inbound / `1..=1 MiB - 1` outbound), `pv = 3` control/video demux, telemetry prefix strip, `hello`/`welcome`, 2 s `ping`/RTT, 1 Hz `stats`, 300 ms debounced resize re-`hello`, automatic `kf` on decode error, `sleeping`/`closing`/`busy`. |
+| `VideoDecoder` | `VideoToolbox`, `CoreMedia`, `CoreVideo` | Assembles **one complete H.264 access unit per `CMSampleBuffer`** (handling SEI NALUs, multi-slice pictures, and mid-stream `SPS`/`PPS` updates by recreating `CMVideoFormatDescription` + `VTDecompressionSession` cleanly). Converts Annex B NALUs to 4-byte AVCC `CMBlockBuffer`, decodes via `VTDecompressionSession` (`RealTime = true`, `IOSurface` + Metal-compatible `CVPixelBuffer`). **Never drops compressed inter-frames before decoding** — drops only stale **decoded** `CVPixelBuffer`s in the 1-slot mailbox; on any decode error, discards until next IDR and sends `kf`. |
+| `MetalDisplayView` | `Metal`, `QuartzCore`, `CoreVideo` | `CAMetalLayer` + `CVMetalTextureCache` zero-copy Y (`r8Unorm`) + CbCr (`rg8Unorm`) fragment shader reading `kCVImageBufferYCbCrMatrixKey` and range attachments (defaulting to BT.601 limited range). **Texture lifetime rule:** retain both the `CVMetalTexture` wrappers and backing `CVPixelBuffer` inside `MTLCommandBuffer.addCompletedHandler` until GPU completion so textures are never recycled mid-draw. |
+| `InputCaptureView` | `UIKit` | Maps finger touches (`began`/`moved`/`ended`/`cancelled`), two-finger pan (`scroll`), and Apple Pencil (`down`/`move`/`up`/`hover` + `proximity`, `force`, `azimuthAngle`, `altitudeAngle`) through the exact Metal aspect-fit viewport into `[0..1]` normalized video coordinates. |
+| `AppShell & CornerPill` | `SwiftUI` | Idle screen (USB ready + default-off Encrypted Wi-Fi toggle + "Scan QR to Pair Computer" + paired hosts list with Unpair), full-screen live canvas, and a **subtle auto-hiding corner status pill** (plus `Cmd+Opt+D` / 4-finger tap — avoiding 3-finger tap which collides with iPadOS system Undo/Zoom!) showing `Wi-Fi · TLS 1.3` vs `USB-C`, verified host name + short fingerprint, resolution/scale, decode FPS, RTT ms, and drop counters. |
 
-### 4.3 iPadOS Lifecycle, Full-Screen Behavior, and Platform Constraints
+### 4.3 iPadOS Lifecycle, Backgrounding, and App Store Operations
 
-- **Edge-to-edge display:** `prefersStatusBarHidden = true`, `prefersHomeIndicatorAutoHidden = true`, `preferredScreenEdgesDeferringSystemGestures = .all`, and `UIApplication.shared.isIdleTimerDisabled = true` while streaming.
-- **Orientation, Split View, & Stage Manager:** Observes `UIView.layoutSubviews` / `traitCollection` pixel dimensions (`bounds.size * displayScale`), debounces `300 ms`, and sends a new `hello` with updated `pixelsWide`, `pixelsHigh`, and `scale`. Hyprland resizes the virtual output cleanly in place.
-- **Backgrounding & Lock Screen Recovery:**
-  - iPadOS suspends listening sockets shortly after backgrounding or locking the screen.
-  - On `sceneWillResignActive` / `sceneDidEnterBackground`: immediately sends `{"type":"sleeping"}` (so `opendisplay-hypr` parks Hyprland workspaces and removes the headless output instead of stranding windows on a dead monitor) and pauses Metal rendering.
-  - On `sceneDidBecomeActive`: restarts `NWListener` if suspended, resets the `VTDecompressionSession` cleanly, accepts the sender's fresh mTLS reconnect handshake, sends `hello` + `kf`, and Hyprland restores parked workspaces onto the iPad automatically.
-- **Required iPadOS `Info.plist` & Entitlements:**
-  - `NSLocalNetworkUsageDescription` — explains encrypted LAN display discovery (`_sidecarchy._tcp`).
-  - `NSBonjourServices` — `["_sidecarchy._tcp"]`.
-  - `NSCameraUsageDescription` — explains QR code scanning for pairing with an Omarchy/Hyprland computer.
-  - `UIApplicationSupportsIndirectInputEvents` — supports trackpad/mouse passthrough if needed later.
-  - Note: Does **not** require private entitlements or MFi certification (`usbmuxd` connects to loopback port `9000` over standard iOS USB tunneling, identical to existing App Store USB display apps).
+- **Edge-to-edge display:** `prefersStatusBarHidden = true`, `prefersHomeIndicatorAutoHidden = true`, `preferredScreenEdgesDeferringSystemGestures = .all`, `UIApplication.shared.isIdleTimerDisabled = true` while streaming.
+- **Stage Manager / Split View / Rotation:** Observe `bounds * displayScale` changes, debounce `300 ms`, send updated `hello`.
+- **Backgrounding & Lock Screen (critical UIKit detail):**
+  - Send `{"type":"sleeping"}` on **`sceneDidEnterBackground`** inside a short `UIApplication.beginBackgroundTask` flush window — **NOT on `sceneWillResignActive`** (which fires whenever the user opens Control Center, Notification Center, alerts, or shifts Stage Manager focus and would prematurely tear down the display!).
+  - On `sceneDidBecomeActive`: check `NWListener` state and **recreate cancelled/failed listeners cleanly** before resuming; reset `VTDecompressionSession`, accept the sender's fresh mTLS reconnect, and send `hello` + `kf`.
+- **App Store & TestFlight operational notes:**
+  - `Info.plist`: `NSLocalNetworkUsageDescription`, `NSBonjourServices` (`["_sidecarchy._tcp", "_sidecarchy-pair._tcp"]`), `NSCameraUsageDescription`, `ITSAppUsesNonExemptEncryption = false` (standard TLS 1.3 transport encryption qualifies for exemption; confirm during App Store Connect compliance flow).
+  - **App Review preparation:** Include a short demo video showing QR pairing and streaming from an Omarchy Linux laptop to an iPad (App Review reviewers will not have an Omarchy host on hand) and keep USB-C loopback + idle/pairing UX clear without requiring a live host to launch.
+  - **TestFlight cadence:** Plan around TestFlight's 90-day build expiry during Phase 1/2 testing before public App Store launch.
 
 ---
 
@@ -394,70 +370,72 @@ flowchart LR
 
 | Area / File | Change |
 |---|---|
-| **`src/transport/tls.rs`** (evolve from PR #9) | Upgrade from single-CA + IP-SAN verification to a custom `rustls::client::danger::ServerCertVerifier` verifying TLS 1.3 handshake signature + exact 32-byte `SHA-256(SPKI)` pin loaded from `paired.json` (while optionally retaining `--wifi-ca` / PEM flags for advanced/CI workflows). Switch ALPN to `sidecarchy-od/3` (pending Decision #3). Keep `TLS13` only, `Resumption::disabled()`, `RequiredClientAuth`, `O_NOFOLLOW \| O_NONBLOCK`, `chmod 600` + UID checks. |
-| **New `src/pairing/` module** | Manage `$XDG_CONFIG_HOME/sidecarchy/identity/` (`0700`, `key.pem` `0600`) and `paired.json` (`0600`, atomic writes). Implement CLI subcommands: `opendisplay-hypr pair --qr --json` (120 s ephemeral TLS pairing listener on `sidecarchy-pair/1`, emits QR URI + matrix/code + fingerprint JSON, awaits approval), `pair --sas <target> --json`, `pair --list --json`, `pair --revoke <receiver_id> --json`, `pair --set-host <receiver_id> <ip-or-host>`. |
-| **`src/transport/mdns.rs` & `--list --json`** | Browse **`_sidecarchy._tcp` ONLY** (never `_opensidecar._tcp`!). Join discovered entries against `paired.json` by `id` / `fp` prefix and emit Wi-Fi rows with `{ paired: bool, encrypted: true, fp_prefix, addresses, port }`. Also include offline/Tailscale paired devices that have a configured `manual_host`. Never emit an unencrypted Wi-Fi row. |
-| **`src/control.rs` & `docs/CONTROL-PROTOCOL.md`** | Advertise `features: ["usb", "wifi-mtls"]` (intentionally **never** legacy `"wifi"` so older plugin versions cannot treat it as plaintext Wi-Fi and reviewers see an unambiguous encrypted-only contract). Add `receiver.security: { "mode": "tls13-mtls", "peer_fp": "sha256:..." }` (or `"mode": "usb-usbmuxd"` for USB) to `state`. Add terminal `ended` reasons: `tls_auth_failed`, `peer_not_paired`, `alpn_mismatch`. Keep `--usb-only` working cleanly. |
-| **`src/main.rs` & `src/session.rs`** | Accept `--transport=wifi --paired-id=<receiver_id> [--host=<ip>] [--port=<port>]`. Refuse launch immediately if `paired_id` is absent from `paired.json`. Enforce `hello.id == paired.id` post-TLS before creating any Hyprland output. Ignore `hello.cursor_port` on Wi-Fi sessions. Never fall back from USB to Wi-Fi or from TLS to plaintext on any error or reconnect. |
-| **`packaging/arch/PKGBUILD`** | Address `HANCORE-linux`'s non-blocking note from `#16510`: pin `source` to `#commit=<full_sha>` for release builds instead of mutable `#tag=`. |
+| **New Rust crates (`Cargo.toml`)** | `tokio-rustls`, `rustls` (with `ring`), `rcgen` (P-256 self-signed cert gen), `x509-parser` (DER SPKI extraction), `sha2`, `base64`, `subtle` (constant-time comparisons), `rand` (128-bit pairing token), `qrcode` (QR boolean matrix generation). All locked in `Cargo.lock`. |
+| **`src/transport/tls.rs`** (evolve from PR #9) | **Single production streaming trust policy:** remove `--wifi-ca` / `--wifi-client-cert` / `--wifi-client-key` manual credential fallback from shipped binary (keep CA/test helpers strictly under `#[cfg(test)]`). Implement `PinnedSpkiVerifier` (`dangerous().with_custom_certificate_verifier`) verifying exact 32-byte `SHA-256(spki_der)`, `ECDSA_NISTP256_SHA256` only via `rustls::crypto::verify_tls13_signature`, `verify_tls12_signature` fail-closed, `enable_sni = false`, `Resumption::disabled()`, `RequiredClientAuth`, and ALPN `sidecarchy-od/3`. |
+| **`src/transport/writer.rs`** | Replace `mpsc::unbounded_channel()` with a **bounded control queue** (e.g., max 64 messages / 512 KiB) AND **explicitly call `sink.flush().await` at batch/idle boundaries** (after draining queued control frames and after writing a video frame) so `tokio-rustls::TlsStream` never stalls buffered TLS records! |
+| **New `src/pairing/` module** | Store identity (`key.pem` `0600`, `cert.pem` `0644`) and `paired.json` (`0600`) in **`$XDG_DATA_HOME/opendisplay-hypr/`** using `src/control.rs:729`'s `openat(..., O_NOFOLLOW | O_CLOEXEC)` + `flock` + atomic `renameat` + `fsync`. Implement long-lived interactive `opendisplay-hypr pair --qr --json` (outbound-only dialer to `_sidecarchy-pair._tcp` or manual `ip:port`, ASCII-escaped NDJSON events `ready`/`candidate`/`terminal`, live stdin `confirm`/`cancel`/`dial_manual`, immediate teardown on EOF/SIGTERM) plus non-interactive `pair --list --json`, `pair --revoke <id> --json`, `pair --set-host <id> <addr> --json`. |
+| **`src/transport/mdns.rs` & `--list --json`** | Browse **`_sidecarchy._tcp` ONLY** (never `_opensidecar._tcp`!) when `--wifi-mtls` is passed, with strict record/field size caps. Join discovered entries with `paired.json` by `id` (never trust mDNS for auth); also list paired devices with configured `manual_host`. `--usb-only` and `--wifi-mtls` are **mutually exclusive** (rejected with exit code 2 before any networking). |
+| **`src/control.rs`, `src/main.rs`, `src/session.rs`** | Bump control protocol to **`proto: 2`**, advertising `features: ["usb", "wifi-mtls"]` (NEVER legacy `"wifi"`). Require legacy-unrecognized **`--wifi-mtls`** flag on Wi-Fi scan & launch (`--wifi-mtls --transport=wifi --paired-id=<id>`). Reload `paired.json` on every dial; enforce strict Wi-Fi `hello` admission gate (§3.1); treat TLS/pin/ALPN/unpaired errors as **terminal** (`tls_auth_failed`, `peer_not_paired`, `alpn_mismatch`, zero infinite retry); use exponential backoff / mDNS-triggered wake while iPad is `sleeping`; add `receiver.security: { "mode": "tls13-mtls", "peer_fp": "sha256:..." }` (or `"mode": "usb-usbmuxd"`) to `state` ONLY after live handshake + `hello`. |
+| **Packaging & installer pinning** | Pin `packaging/arch/PKGBUILD` `source` to `#commit=<full_40_char_sha>` + `--locked`, AND pin the clone/checkout recipe in `Service.qml:35-36` and `README.md` to the exact reviewed commit SHA (no floating mutable branch/tag). |
 
 ### 5.2 Omarchy Plugin Changes (`dev.shuv.sidecarchy`)
 
 | Area / File | Change |
 |---|---|
-| **`lib/Model.js`** | Update capability check: require `"usb"` and **still reject legacy `"wifi"`**; enable Wi-Fi UI **only** when `"wifi-mtls"` is present in `hello.features` and `--capabilities --json`. Update `parseList` to validate `paired` (`bool`) and `encrypted === true` on Wi-Fi rows (drop any Wi-Fi row without `encrypted === true`). Update `buildLaunchArgv`: for `transport === "wifi"`, require `row.paired === true && row.encrypted === true`, emit `--transport=wifi --paired-id=<id>` (plus validated `--host`/`--port`), and never pass plaintext options. Validate `receiver.security` in `sanitizeState`. |
-| **`Service.qml`** | Add pairing lifecycle helpers (`startQrPairing()`, `confirmPairing()`, `cancelPairing()`, `revokePairedReceiver(id)`, `setManualHost(id, host)`) talking to bounded one-shot `opendisplay-hypr pair ... --json` commands via `lib/OneShot.qml` (keeping strict UTF-8 line caps and `Text.PlainText` sanitization). |
-| **`ui/DeviceList.qml` & `ui/PanelContent.qml`** | Keep USB-C iPads listed first and default. Show paired Wi-Fi iPads with a clear **Encrypted Wi-Fi (`TLS 1.3`)** badge (`󰌾`) and short fingerprint tooltip; show discovered unpaired `_sidecarchy._tcp` iPads with a **"Pair…"** action only (never "Connect"). Show active session security badge (`USB-C` or `Wi-Fi · TLS 1.3`). Add **"Pair Wi-Fi iPad"** button and **"Unpair"** / **"Manual IP (Tailscale)"** controls. |
-| **New `ui/PairingSheet.qml`** | Renders QR code directly from the boolean matrix returned by `opendisplay-hypr pair --qr --json` using pure QML `Canvas` (zero external deps, respects Omarchy theme contrast), displays countdown timer, 8-char fingerprint / 6-digit SAS confirmation prompt, and Approve/Cancel buttons. |
-| **Static & UI tests (`tests/plugin/`)** | Add unit tests in `model.test.cjs` proving: legacy `"wifi"` capability is still rejected; unpaired or `encrypted !== true` Wi-Fi rows cannot build a launch argv; `buildLaunchArgv` never mixes USB fallback into Wi-Fi; `tls_auth_failed` / `peer_not_paired` produce clear end notices. Add UI tests in `run_ui.sh` and preview states for encrypted Wi-Fi & pairing sheet. |
-
-### 5.3 Omarchy Marketplace Re-Review Proof Matrix
-
-Before submitting a `[Verify]:` update to `omacom/omarchy-plugin-marketplace` to re-enable Wi-Fi on `dev.shuv.sidecarchy`, the PR must include automated test + physical QA evidence for every item below:
-
-1. **Automated Rust integration suite (`tests/tls_transport.rs`):**
-   - Paired mTLS H.264 + `hello`/`welcome` + `ping`/`pong` + `touch`/`pencil` end-to-end pass.
-   - Wrong SPKI pin rejected (`tls_auth_failed`).
-   - Missing client authentication request from peer rejected.
-   - Unpaired / revoked sender rejected by receiver.
-   - Wrong ALPN or missing ALPN rejected.
-   - TLS 1.2 downgrade attempt rejected.
-   - Plaintext TCP peer on initial connect AND on reconnect rejected (no fallback).
-   - Unpaired `--paired-id` rejected before any network dial (`peer_not_paired`).
-   - Sender private key with `chmod 0644` or symlink rejected (`O_NOFOLLOW`, mode check).
-   - `hello.cursor_port` ignored on Wi-Fi (zero UDP packets sent).
-2. **Automated plugin tests (`tests/plugin/`):**
-   - Legacy `"wifi"` feature rejected; `"wifi-mtls"` required.
-   - Unpaired or unencrypted Wi-Fi list rows cannot launch.
-   - Zero USB→Wi-Fi fallback path anywhere in `Service.qml` or `lib/Model.js`.
-3. **Physical hardware QA (MacBook running Omarchy + physical iPad):**
-   - Fresh QR pairing over LAN Wi-Fi + fingerprint verification.
-   - 60 fps H.264 streaming, touch, two-finger scroll, and Apple Pencil input over Wi-Fi.
-   - Lock/unlock sleep & wake reconnect (confirming fresh TLS 1.3 handshake in logs).
-   - Revoke/unpair on iPad → confirm immediate disconnect & handshake rejection on retry.
-   - Packet capture (`tcpdump` / `tshark`) spot-check confirming only TLS 1.3 application data on port `9443` and zero plaintext traffic on port `9000` over Wi-Fi.
+| **`lib/Model.js`** | Support `proto: 2` (accept `proto: 1` USB-only with `--usb-only`, enable Wi-Fi **only** when `proto === 2 && features.includes("wifi-mtls") && !features.includes("wifi")`). Reject legacy `"wifi"` unconditionally. Require `row.paired === true && row.encrypted === true` in `buildLaunchArgv` for Wi-Fi, emitting `--wifi-mtls --transport=wifi --paired-id=<id>` (and validated `--host`/`--port`). Validate `receiver.security` in `sanitizeState`; never display lock badge or peer fingerprint before live verified `state`. |
+| **New `lib/PairingSession.qml`** | Dedicated long-lived Quickshell `Process` (replacing `OneShot.qml` for interactive QR pairing) with bounded 64 KiB `SplitParser` stdout (`ready`, `candidate`, `terminal`) and writable stdin (`confirm`, `cancel`, `dial_manual`). Panel close, shell reload, stdin EOF, or child exit immediately cancels any pending approval and kills the child cleanly. Keep `lib/OneShot.qml` for non-interactive `pair --list`, `pair --revoke`, `pair --set-host`. |
+| **`Service.qml`, `ui/ReceiverRow.qml`, `ui/PanelContent.qml`, `ui/SessionBlock.qml`** | Keep USB-C iPads first and default. Show paired Wi-Fi rows as selectable encrypted targets (`Wi-Fi (paired)`); show the **`Wi-Fi · TLS 1.3` lock badge + short peer fingerprint** ONLY in `ui/SessionBlock.qml` once live TLS + `hello` verification succeeds. Never expose a "Connect" button for unpaired Wi-Fi rows. Add **"Pair Wi-Fi iPad"**, **"Unpair"**, and **"Manual IP (Tailscale)"** actions. |
+| **New `ui/PairingSheet.qml`** | Renders QR matrix from `ready.qr_matrix` using pure QML `Canvas` (zero external deps, theme-contrasted quiet zone), countdown timer, optional manual `ip:port` input, and `candidate` confirmation view showing receiver name + short SPKI fingerprint with **Confirm** / **Cancel** buttons. Never logs or copies `tok` to clipboard. |
+| **Tests (`tests/plugin/`)** | Extend `model.test.cjs`, `static.test.cjs`, and `run_ui.sh` to verify: `proto` 1 vs 2 version gating in all 4 old/new combinations; legacy `"wifi"` rejected; unpaired/unencrypted Wi-Fi rows rejected by `buildLaunchArgv`; `--usb-only` and `--wifi-mtls` never combined; `PairingSession.qml` panel-close cancellation; lock badge hidden prior to live verified `state`. |
 
 ---
 
-## 6. Phased Roadmap, Test Plan, and Open Decisions
+## 6. Phased Roadmap, Proof Matrix, and Open Decisions
 
 ### 6.1 Phased Roadmap
 
 | Phase | Scope | Exit Criteria |
 |---|---|---|
-| **Phase 0: Spec Sign-Off & Repo Bootstrap** | Resolve open decisions (§6.2), create `shuv1337/sidecarchy-ipad` repo, publish cross-language pairing & SPKI test vectors (JSON + DER certs). | Signed-off spec; empty XcodeGen/SwiftUI project builds cleanly on iPadOS 17+. |
-| **Phase 1: MVP — Encrypted Wi-Fi + USB Receiver & Updated Plugin** | Clean-room Sidecarchy iPad app (TLS 1.3 mTLS `:9443`, loopback USB `:9000`, `_sidecarchy._tcp`, QR + 6-digit SAS pairing, VideoToolbox H.264, Metal YCbCr + cursor, touch/scroll/Pencil, diagnostics HUD); `opendisplay-hypr` SPKI-pinned mTLS + `pair` CLI + `wifi-mtls`; `dev.shuv.sidecarchy` pairing UI + encrypted-only Wi-Fi gate; TestFlight build. | All automated tests + §5.3 Marketplace proof matrix + physical MacBook/iPad QA pass; `shuv1337/sidecarchy#6` closed; Omarchy Marketplace re-verified with encrypted Wi-Fi enabled. |
-| **Phase 2: Bandwidth, ProMotion & Convenience** | HEVC (H.265) hardware encode/decode (~35–45% lower Wi-Fi bitrate), ProMotion 120 Hz, 1-tap USB-assisted Wi-Fi pairing, polished Tailscale direct-IP UX, public App Store submission. | Verified HEVC + 120 Hz on iPad Pro; App Store release live. |
-| **Phase 3: Protocol v4 & Expanded Features** | Typed binary framing (`pv = 4`), optional QUIC (`NWProtocolQUIC` + `quinn`) for zero HoL blocking & roaming, low-latency Opus audio streaming, Wayland `zwp_tablet_v2` pressure/tilt, clipboard/keyboard sync. | `pv = 4` interop tests pass while keeping `pv = 3` USB compatibility. |
+| **Phase 0: Spec Sign-Off, Repo Bootstrap & Physical-iPad Crypto Spike** | Approve decisions **D0–D7**; create `shuv1337/sidecarchy-ipad` + owner-authored `WIRE-PROTOCOL.md` + `PROVENANCE.md`; publish cross-language 91-byte SPKI & cert test vectors; **run real physical-iPad ↔ Linux TLS 1.3 mTLS spike** (Secure Enclave + SW Keychain fallback, `rustls-webpki` DER cert `99991231235959Z`, `PinnedSpkiVerifier`, negotiated ALPN check on BOTH sides, `enable_sni = false`, negative wrong-private-key tests in both directions). | Physical iPad + Linux mTLS handshake passes positive and all negative crypto tests before any UI/video work begins. |
+| **Phase 1: MVP — Encrypted Wi-Fi + USB Receiver & Updated Plugin** | Complete iPad receiver (`TransportServer` `:9443` default-off + loopback `:9000`, outbound-only QR pairing, VideoToolbox H.264 with dynamic BT.601/709 shader & 1-slot decoded mailbox, touch/scroll/Pencil, `didEnterBackground` sleep/wake, corner pill HUD); `opendisplay-hypr` SPKI-pinned mTLS + `writer.rs` flush/bounds + `src/pairing/` + `proto: 2` + `--wifi-mtls`; `dev.shuv.sidecarchy` `PairingSession.qml` + `PairingSheet.qml`; TestFlight build; full §6.2 proof matrix + Marketplace re-review. | All §6.2 tests & physical QA pass; `shuv1337/sidecarchy#6` closed; Omarchy Marketplace re-verified with encrypted Wi-Fi enabled. |
+| **Phase 2: Bandwidth, ProMotion, Cursor & Convenience** | HEVC (H.265) hardware encode/decode, BT.709 end-to-end color upgrade, ProMotion 120 Hz, separate GPU hardware cursor sprite (`cursor`/`cursorImg` < 32 KiB), 1-tap USB-assisted Wi-Fi pairing (with explicit iPad confirmation modal), App Store public launch. | Verified HEVC + 120 Hz on iPad Pro; App Store release live. |
+| **Phase 3: Protocol v4 & Expanded Features** | Typed binary framing (`pv = 4`), optional QUIC (`NWProtocolQUIC` + `quinn`), Opus audio streaming, Wayland `zwp_tablet_v2` pressure/tilt, reviewed SPAKE2+ fallback (if needed), clipboard/keyboard. | `pv = 4` interop tests pass while preserving `pv = 3` USB compatibility. |
 
-### 6.2 Open Decisions for Approval Before Implementation
+### 6.2 Omarchy Marketplace Re-Review Proof Matrix
+
+Security acceptance and video-performance benchmarks are tracked separately (current measured baseline in `docs/VALIDATION.md:54` is `26.3 fps @ 2732×2048` capture + swscale, default `30 fps`):
+
+1. **Independent automated security tests (Rust + Swift + Node):**
+   - Paired TLS 1.3 mTLS end-to-end stream (`hello`/`welcome`, H.264, `ping`/`pong`, `touch`/`pencil`).
+   - **Wrong SPKI pin** rejected immediately (`tls_auth_failed`, no retry).
+   - **Valid pinned cert DER with wrong private key** rejected in **both** directions (`CertificateVerify` failure).
+   - **Missing client auth request** from server rejected (`RequiredClientAuth`).
+   - **Unpaired or revoked sender** rejected by iPad `verify_block`; active session terminated immediately on revoke.
+   - **Missing ALPN** AND **wrong ALPN** rejected on **both** Linux and iPad.
+   - **TLS 1.2 downgrade** rejected (`verify_tls12_signature` error).
+   - **TLS session resumption / ticket** refused on reconnect (fresh handshake verified).
+   - **Plaintext TCP peer** on initial connect AND on reconnect rejected (zero fallback).
+   - **`--usb-only` + `--wifi-mtls`** rejected with exit 2 before networking; old `v0.1.2` binary rejects `--wifi-mtls`; `proto` 1 vs 2 plugin/backend combinations fail closed.
+   - **Enrollment security:** `tok` single-use reservation, spoofed/bad `pairCommit` does not kill active QR window, `pairAck.sender_id != QR.sid` rejected, existing-ID different-SPKI pin conflict rejected, idempotent `pairAck`-loss re-pair succeeds, panel close cancels pending approval.
+   - **Local key hygiene:** symlink (`O_NOFOLLOW`) and `0644` key permissions rejected; `hello.cursor_port` ignored on Wi-Fi (zero UDP packets sent).
+2. **Physical hardware QA (MacBook on Omarchy + physical iPad):**
+   - Active LAN scan/connect to `<ipad_lan_ip>:9000` returns **`ECONNREFUSED`** (proving loopback-only USB isolation).
+   - Fresh QR pairing behind stock Omarchy `ufw default deny incoming` (proving outbound-only Linux pairing).
+   - Video + touch + two-finger scroll + Apple Pencil + glass-to-glass latency check (`max_num_reorder_frames = 0`) at default `30 fps` (and measured against `docs/VALIDATION.md:54` baseline).
+   - Lock screen / `didEnterBackground` → `sleeping` → foreground wake reconnect (confirming fresh TLS 1.3 handshake + workspace restore).
+   - Control Center / Notification Center pull-down does NOT trigger premature `sleeping` disconnect.
+   - Revoke on iPad → immediate disconnect & handshake failure on retry.
+   - Packet capture (`tshark`/`tcpdump`) confirming TLS 1.3 application data only on `:9443`, `enable_sni = false` (no cleartext device ID in `ClientHello`), zero traffic on `:9000`, and zero UDP cursor traffic.
+
+### 6.3 Open Decisions for Approval Before Implementation
 
 | # | Decision | Options | Recommendation |
 |---|---|---|---|
-| **D1** | **iPad repo & license** | (a) Separate `shuv1337/sidecarchy-ipad` under MIT/Apache-2.0, (b) Separate repo proprietary/all-rights-reserved, (c) Monorepo subdirectory | **(a) Separate `shuv1337/sidecarchy-ipad` under MIT or Apache-2.0** — clean GPLv3 boundary, full copyright ownership for App Store, open for community trust & auditing. |
-| **D2** | **App distribution & pricing** | (a) TestFlight first → free App Store release, (b) TestFlight → paid App Store release, (c) Sideload/TestFlight only | **(a) TestFlight for Phase 1 QA → free App Store release** (matches Sidecarchy's frictionless Omarchy onboarding). |
-| **D3** | **TLS ALPN identifier** | (a) `sidecarchy-od/3` (distinct from stock OpenDisplay), (b) `opendisplay/3` (matches draft PR #9) | **(a) `sidecarchy-od/3`** — avoids claiming an upstream ALPN before upstream `peetzweg/opendisplay#16` finalizes its own spec, and guarantees zero cross-app confusion. |
-| **D4** | **Certificate verification model** | (a) Pinned self-signed P-256 SPKI fingerprints (no CA, survives DHCP/Tailscale IP churn), (b) Per-pairing private CA + IP/DNS SAN (draft PR #9 model) | **(a) Pinned P-256 SPKI fingerprints** — drastically simpler UX (no IP SAN expiry on DHCP changes or Tailscale), native iPadOS Secure Enclave `SecIdentity`, stronger than a CA. |
-| **D5** | **USB port `9000` security mode** | (a) Loopback-only `127.0.0.1:9000` plaintext over `usbmuxd` (compatible with both `opendisplay-hypr` v0.1.2 and stock OpenDisplay over USB), (b) Require TLS on USB too | **(a) Loopback-only `127.0.0.1:9000` over `usbmuxd`** — physically isolated from Wi-Fi/LAN, zero regression for existing USB users, and instant interoperability. |
-| **D6** | **Phase 1 codec & audio scope** | (a) H.264 only in Phase 1, HEVC in Phase 2, Audio in Phase 3; (b) Include HEVC in Phase 1 | **(a) H.264 only in Phase 1** — `opendisplay-hypr` already ships rock-solid NVENC/x264 H.264, getting encrypted Wi-Fi onto the Omarchy Marketplace fastest. |
-| **D7** | **Minimum iPadOS deployment target** | (a) iPadOS 17.0+, (b) iPadOS 16.0+ | **(a) iPadOS 17.0+** — modern `@Observable` SwiftUI, `VisionKit` `DataScannerViewController`, clean Metal/ProMotion APIs, covers virtually all USB-C / Apple Pencil iPads. |
+| **D0** | **App Store display name (Apple `Sidecar®` trademark)** | Choose a name that avoids Apple's registered trademark **"Sidecar®"** (US Reg. 7287273), e.g., `OmaPad`, `HyprPad`, `DeskPane`, or another preferred name | **Pick a distinct non-"Sidecar" App Store name** (internal `_sidecarchy._tcp` and Omarchy plugin `dev.shuv.sidecarchy` stay unchanged). |
+| **D1** | **iPad repo & license** | (a) Separate `shuv1337/sidecarchy-ipad` under MIT/Apache-2.0, (b) Separate repo proprietary, (c) Monorepo subdirectory | **(a) Separate `shuv1337/sidecarchy-ipad` under MIT or Apache-2.0** — clean GPLv3 boundary, full copyright for App Store, open for auditing. |
+| **D2** | **Distribution & pricing** | (a) TestFlight (Phase 1) → free App Store release (Phase 2), (b) Paid App Store, (c) TestFlight/sideload only | **(a) TestFlight for Phase 1 QA → free App Store release.** |
+| **D3** | **TLS ALPN identifiers** | (a) `sidecarchy-od/3` (streaming) + `sidecarchy-pair/1` (pairing), (b) `opendisplay/3` for streaming | **(a) `sidecarchy-od/3` + `sidecarchy-pair/1`** — prevents collision with upstream `peetzweg/opendisplay#16`. |
+| **D4** | **Certificate verification model** | (a) Pinned self-signed P-256 SPKI fingerprints (no CA, survives DHCP/Tailscale), (b) Per-pairing private CA + IP/DNS SAN (PR #9 model) | **(a) Pinned P-256 SPKI fingerprints** — zero CA/IP-SAN churn, native iPadOS Keychain/SE support. |
+| **D5** | **USB port `9000` mode** | (a) Loopback-only `127.0.0.1:9000` over `usbmuxd` (compatible with `v0.1.2` & stock OpenDisplay over USB), (b) TLS on USB too | **(a) Loopback-only `127.0.0.1:9000`** — zero LAN exposure, seamless USB compatibility. |
+| **D6** | **Phase 1 codec & cursor scope** | (a) H.264 + embedded compositor cursor in Phase 1; HEVC + GPU cursor sprite in Phase 2; Audio in Phase 3; (b) Pull HEVC into Phase 1 | **(a) H.264 + embedded cursor in Phase 1** — ships verified encrypted Wi-Fi to Omarchy Marketplace fastest. |
+| **D7** | **Minimum iPadOS target** | (a) iPadOS 17.0+, (b) iPadOS 16.0+ | **(a) iPadOS 17.0+** — modern `@Observable` SwiftUI, `VisionKit` QR scanner, clean Metal/ProMotion APIs. |

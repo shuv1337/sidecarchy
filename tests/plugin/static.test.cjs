@@ -118,7 +118,7 @@ test('multiline labels with receiver or backend text use word wrap with long-tok
   for (const [file, markers] of Object.entries(bindings)) {
     const blocks = extractBlocks(fs.readFileSync(path.join(ROOT, file), 'utf8'), /\bPlainLabel\s*\{/g)
     for (const marker of markers) {
-      const label = blocks.find(block => block.split(/\btext\s*:/)[1]?.includes(marker))
+      const label = blocks.find(block => (block.split(/\btext\s*:/)[1] || '').includes(marker))
       assert.ok(label, `${file} is missing the label for ${marker}`)
       assert.match(label, /\bwrapMode\s*:\s*Text\.Wrap\b/, `${file} must wrap ${marker}`)
     }
@@ -149,6 +149,14 @@ test('UI QML files use Omarchy theme tokens rather than hardcoded hex colors', (
     assert.doesNotMatch(raw, /#[0-9A-Fa-f]{3,8}\b/,
       `${path.relative(ROOT, file)} contains a hardcoded hex color literal`)
   }
+})
+
+test('interactive QR data stays out of IPC, clipboard, logs, and inline settings', () => {
+  for (const name of ['lib/PairingSession.qml', 'ui/PairingSheet.qml']) {
+    const code = stripCommentsAndStrings(fs.readFileSync(path.join(ROOT, name), 'utf8'))
+    assert.doesNotMatch(code, /\b(qr_uri|tok|console|copyCommand|updateEntryInline|OneShot|IpcHandler)\b/)
+  }
+  assert.equal(JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'))).version, '0.1.2')
 })
 
 test('repository contains zero symlinks outside .git and no root Panel.qml shadowing qs.Ui.Panel', () => {

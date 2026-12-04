@@ -196,7 +196,7 @@ class ControllerTests(unittest.TestCase):
     def test_capability_classification(self):
         for opts, phase in [({"missing": True}, "missing"), ({"caps": "broken"}, "broken"),
                             ({"caps": "nonzero"}, "broken"), ({"proto": 0}, "incompatible"),
-                            ({"proto": 2}, "incompatible"), ({"caps": "overflow"}, "broken"),
+                            ({"proto": 3}, "incompatible"), ({"caps": "overflow"}, "broken"),
                             ({"caps": "blocked"}, "missing")]:
             with self.subTest(opts=opts):
                 rig = self.rig(**opts).start_shell()
@@ -233,6 +233,58 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(rig.calls("--list"), 0)
         self.assertEqual(rig.unit_checks(), 0)
         self.assertEqual(rig.events("systemd-run"), [])
+
+    def test_encrypted_discovery_and_wifi_launch_require_both_handshakes(self):
+        selection = dict(transport="wifi", key="ipad", name="Test iPad")
+        row = selection | dict(key="wifi:ipad", install_id="ipad", paired=True, encrypted=True,
+                               wifi=dict(address="100.64.0.2", addresses=["100.64.0.2"], port=9443))
+        rig = self.rig(proto=2, caps_features=["usb", "wifi-mtls"], receivers=[row, receiver()],
+                       entry=dict(selection=selection)).start_shell()
+        rig.wait_status("idle")
+        self.assertEqual(rig.ipc("connect"), "ok")
+        args = await_value(lambda: rig.events("systemd-run"), "paired launch")[0]
+        self.assertIn(["--list", "--json", "--wifi-mtls"], rig.events("backend"))
+        self.assertNotIn("--usb-only", args)
+        self.assertEqual(args[args.index("--wifi-mtls"):][:5],
+                         ["--wifi-mtls", "--transport=wifi", "--paired-id=ipad", "--host=100.64.0.2", "--port=9443"])
+        rig.start_server()  # USB-only proto 1 live hello cannot admit a Wi-Fi launch.
+        rig.wait_status("incompatible", reason="legacy_session")
+        self.assertIsNone(json.loads(rig.harness("view"))["liveSecurityMode"])
+
+    def test_pair_child_interactive_commands_exit_cancel_and_reload(self):
+        rig = self.rig(proto=2, caps_features=["usb", "wifi-mtls"]).start_shell()
+        rig.wait_status("idle")
+        for finish in ["cancel", "confirm", "reload"]:
+            self.assertEqual(rig.harness("pair"), "true")
+            await_value(lambda: rig.harness("pairState") == "qr", "incremental ready")
+            self.assertEqual(rig.harness("dial"), "true")
+            await_value(lambda: rig.harness("pairState") == "candidate", "incremental candidate")
+            pid = rig.events("pair-child")[-1]
+            rig.harness(finish)
+            await_value(lambda: not Path(f"/proc/{pid}").exists(), "pair child reaped")
+            if finish == "reload":
+                rig.wait_status("idle")
+            expected = "done" if finish == "confirm" else "idle"
+            await_value(lambda: rig.harness("pairState") == expected, expected)
+            self.assertNotIn("fixture-do-not-expose", rig.ipc("status") + rig.harness("writes") + rig.log.read_text())
+            self.assertNotIn("qr_matrix", rig.ipc("status") + rig.harness("writes"))
+        self.assertEqual(rig.events("pair-command").count("confirm"), 1)
+        self.assertIn("cancel", rig.events("pair-command"))
+
+    def test_offline_pair_management_uses_trust_store_and_argv(self):
+        rig = self.rig(proto=2, caps_features=["usb", "wifi-mtls"], receivers=[],
+                       paired=[dict(id="ipad", name="Test iPad", manual_host=None)]).start_shell()
+        rig.wait_status("idle")
+        rig.ipc("rescan")
+        await_value(lambda: rig.harness("pairedCount") == "1", "offline pairing listed")
+        self.assertEqual(rig.harness("setHost", "100.64.0.2:65536"), "false")
+        for index, host in enumerate(["100.64.0.2:9443", "clear"], start=2):
+            self.assertEqual(rig.harness("setHost", host), "true")
+            await_value(lambda: rig.calls("--list") >= index, "updated discovery after set-host")
+            self.assertIn(["pair", "--set-host", "ipad", host, "--json"], rig.events("backend"))
+        self.assertEqual(rig.harness("unpair"), "true")
+        await_value(lambda: ["pair", "--revoke", "ipad", "--json"] in rig.events("backend"), "unpaired")
+        self.assertEqual(rig.harness("writes"), "[]")
 
     def test_usb_only_executable_rejects_legacy_live_unit_without_holding_lease(self):
         rig = self.rig(live_features=["wifi", "usb"], grace=2.5).start_server().start_shell()

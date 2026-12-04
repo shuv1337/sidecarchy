@@ -156,6 +156,15 @@ ColumnLayout {
     rowSpacing: Style.space(3)
 
     PlainLabel {
+      objectName: "liveSecurityBadge"
+      Layout.columnSpan: 2
+      visible: !!(root.view && root.view.liveSecurityMode)
+      color: root.foreground
+      text: !visible ? "" : root.view.liveSecurityMode === "tls13-mtls"
+        ? TextSafety.formatArgs(root.t("session.tls"), [root.view.livePeerFpShort]) : root.t("session.usb")
+    }
+
+    PlainLabel {
       text: root.t("session.state")
       color: Qt.darker(root.foreground, 1.4)
       font.family: root.fontFamily

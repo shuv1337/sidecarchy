@@ -72,7 +72,8 @@ def backend(args):
             # A Wi-Fi-capable (0.1.1) binary rejects --usb-only during argument parsing.
             print("error: unexpected argument '--usb-only' found", file=sys.stderr)
             return 2
-        if args != ["--list", "--json", "--usb-only"]:
+        wifi = settings.get("proto") == 2 and "wifi-mtls" in settings.get("caps_features", [])
+        if args != ["--list", "--json", "--wifi-mtls" if wifi else "--usb-only"]:
             raise SystemExit(f"unexpected backend arguments: {args}")
         if settings.get("scan_gate"):
             event("scan-blocked", None)
@@ -97,7 +98,37 @@ def backend(args):
         return emit(dict(schema=1, **(dict(removed=[], forgotten=[], skipped=[]) | settings.get("recover", {}))))
     if args[:1] == ["marker"]:
         return marker(args[1:])
+    if args == ["pair", "--list", "--json"]:
+        return emit(dict(schema=1, receivers=settings.get("paired", [])))
+    if args == ["pair", "--qr", "--json"]:
+        return interactive_pair()
+    if args[:2] in (["pair", "--set-host"], ["pair", "--revoke"]):
+        return emit(dict(status="ok"))
     raise SystemExit(f"unexpected backend arguments: {args}")
+
+
+def interactive_pair():
+    tx = "a1000000-0000-4000-8000-000000000001"
+    event("pair-child", os.getpid())
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    emit(dict(type="ready", tx_id=tx, qr_matrix=[[1]*21 for _ in range(21)],
+              sender_fp_short="ABCD-EF01", expires_in_s=120, qr_uri="fixture-do-not-expose"))
+    for line in sys.stdin:
+        cmd = json.loads(line)
+        if cmd.get("tx_id") != tx:
+            return 2
+        event("pair-command", cmd["type"])
+        if cmd["type"] == "dial_manual":
+            emit(dict(type="candidate", tx_id=tx, receiver_id="ipad", name="Test iPad",
+                      peer_fp="sha256:" + "A"*43, peer_fp_short="0000-0000", address=cmd["address"]))
+        elif cmd["type"] == "confirm":
+            emit(dict(type="terminal", tx_id=tx, status="paired"))
+            # A real helper may need EOF to exit after terminal.
+            sys.stdin.read()
+            return 0
+        elif cmd["type"] == "cancel":
+            return 0
+    return 0
 
 
 def marker(args):
@@ -236,7 +267,7 @@ def serve_peer(peer, settings):
         if settings.get("invalid_lines"):
             peer.sendall(b'{"type":"bye","reason":"error","last_error":"' + (b"x" * 65536) + b'"}\n')
             peer.sendall(b'{"type":"hello", garbage\n')
-        peer.sendall(encode(hello(features=settings.get("live_features"))) + encode(session))
+        peer.sendall(encode(hello(settings.get("live_proto", 1), settings.get("live_features"))) + encode(session))
         if settings.get("invalid_lines"):
             peer.sendall(b'{"type":"bye","reason":"error","last_error":"' + (b"x" * 65536) + b'"}\n')
             peer.sendall(b'{"type":"bye","reason":"stopped"\n')

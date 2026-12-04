@@ -30,6 +30,18 @@ Item {
   property bool scanning: false
   property var notice: null
   property string expectedId: ""
+  property bool liveWifiSupported: false
+  readonly property bool wifiAvailable: probedBackend === backendCommand && !!backend && backend.phase === "ok"
+    && Model.supportsWifiMtls(backend.hello) && phase !== "incompatible" && phase !== "external"
+    && (!handshake || liveWifiSupported)
+  property string pairingState: "idle"
+  property string pairingTxId: ""
+  property var pairingQrMatrix: []
+  property string pairingSenderFpShort: ""
+  property double pairingExpiresMs: 0
+  property var pairingCandidate: null
+  property string pairingError: ""
+  property var pairedReceivers: []
   property double sessionStartedMs: 0
   readonly property var view: Model.deriveView(snapshot())
   readonly property string installCommand: "git clone --branch v0.1.2 --depth 1 https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi"
@@ -78,7 +90,8 @@ Item {
 
   function snapshot() {
     return { phase: phase, session: session, stats: stats, scan: scan, scanning: scanning,
-      notice: notice, selection: selection, backend: backend, expectedId: expectedId, terminalState: terminalState }
+      notice: notice, selection: selection, backend: backend, wifiAllowed: wifiAvailable,
+      expectedId: expectedId, terminalState: terminalState }
   }
 
   function entryFromShell() {
@@ -109,6 +122,7 @@ Item {
   }
   Component.onDestruction: {
     disposing = true
+    cancelPairing()
     // Do not send stop: destroying the Socket relinquishes the backend Lease.
   }
 
@@ -128,7 +142,7 @@ Item {
 
   function selectReceiver(row) {
     var selected = scan ? Model.resolveSelection(row, scan.receivers) : null
-    if (!selected) return false
+    if (!selected || (selected.transport === "wifi" && (!wifiAvailable || !selected.paired))) return false
     var next = Model.mergeInlineEntry(inlineEntry, { selection: Model.normalizeSelection(selected) })
     if (selection && selection.transport === "wifi" && selected.transport === "usb"
         && selected.install_id === selection.key
@@ -199,7 +213,7 @@ Item {
 
   function unavailableSelection(wanted) {
     var unavailable = condition("not_found", "dim", ["rescan"], wanted.name || translate("receiver.generic"))
-    if (wanted.transport !== "usb") {
+    if (wanted.transport !== "usb" && !wifiAvailable) {
       unavailable.titleKey = "notice.wifi_disabled.title"
       unavailable.bodyKey = "notice.wifi_disabled.body"
     }
@@ -341,14 +355,19 @@ Item {
     }
     if (command !== Model.DEFAULT_BACKEND && !TextSafety.validateBackendPath(command)) return
     scanning = true
-    listing.run([command, "--list", "--json", "--usb-only"], 8000, Model.MAX_LIST_BYTES, function(result) {
+    const wifi = wifiAvailable
+    if (wifi) refreshPairedReceivers()
+    listing.run([command, "--list", "--json", wifi ? "--wifi-mtls" : "--usb-only"], 8000, Model.MAX_LIST_BYTES, function(result) {
       var parsed = result.exitCode === 0 && !result.overflow && !result.timedOut ? Model.parseList(result.stdout) : null
       if (parsed) {
-        // The list schema still permits Wi-Fi rows; only USB is selectable.
-        parsed.receivers = parsed.receivers.filter(function(row) { return row.transport === "usb" })
-        parsed.errors.wifi = null
+        if (!wifi || !wifiAvailable) {
+          parsed.receivers = parsed.receivers.filter(function(row) { return row.transport === "usb" })
+          parsed.errors.wifi = null
+        }
         parsed.atMs = Date.now()
         scan = parsed
+        if (!selection && parsed.receivers.length && parsed.receivers[0].transport === "usb" && !forConnect)
+          selectReceiver(parsed.receivers[0])
         if (notice && (notice.reason === "scan_failed" || (notice.reason === "not_found"
             && Model.resolveSelection(selection, parsed.receivers)))) notice = null
       }
@@ -424,7 +443,7 @@ Item {
         : condition("scan_failed", "dim", ["rescan", "openLogs"])
       return
     }
-    var argv = Model.buildLaunchArgv({ backend: managedBackend, sockPath: socketPath, row: row,
+    var argv = Model.buildLaunchArgv({ backend: managedBackend, sockPath: socketPath, row: row, wifiMtlsSupported: wifiAvailable,
       receiverSettings: Model.findReceiverSettings(settings, row.transport, row.key) })
     if (!argv) {
       phase = "idle"
@@ -535,21 +554,13 @@ Item {
         socketLost(generation)
         return
       }
-      if (!Model.compatible(doc)) {
-        // Stop reading this peer immediately; unload it outside readyRead.
-        const rejectedGeneration = ++socketGeneration
-        const rejectedPid = doc.pid
-        Qt.callLater(function() {
-          if (!root.isGeneration(rejectedGeneration)) return
-          root.dropSocket()
-          root.resetSession(false)
-          root.rejectedUnit = true
-          root.rejectedPid = rejectedPid
-          root.reportRejectedUnit()
-        })
+      if (!Model.compatible(doc) || (launchedRow && launchedRow.transport === "wifi" && !Model.supportsWifiMtls(doc))) {
+        rejectPeer(doc.pid)
         return
       }
+      liveWifiSupported = wifiAvailable && Model.supportsWifiMtls(doc)
       handshake = true
+      session = null // Each new socket must supply its own verified state.
       handshakeDeadline.stop()
       if (sessionPid !== doc.pid) {
         session = null
@@ -587,6 +598,10 @@ Item {
       statusProbeSentMs = 0
     }
     if (doc.type === "state") {
+      if (doc.receiver && doc.receiver.transport === "wifi" && !liveWifiSupported) {
+        rejectPeer(sessionPid)
+        return
+      }
       if (!expectsStats(session) && expectsStats(doc)) {
         // No stats were due before this state. Start its own full window.
         lastStatsMs = lastWireMs
@@ -615,6 +630,19 @@ Item {
 
   function expectsStats(wire) {
     return !!wire && ["streaming", "sleeping", "retrying"].indexOf(wire.state) !== -1
+  }
+
+  function rejectPeer(pid) {
+    // Invalidate immediately, but unload outside readyRead.
+    const generation = ++socketGeneration
+    Qt.callLater(function() {
+      if (!root.isGeneration(generation)) return
+      root.dropSocket()
+      root.resetSession(false)
+      root.rejectedUnit = true
+      root.rejectedPid = pid
+      root.reportRejectedUnit()
+    })
   }
 
   function watchdogExpired(now) {
@@ -786,7 +814,7 @@ Item {
       } else {
         resetSession(true)
         phase = "idle"
-        notice = selection && selection.transport !== "usb" ? unavailableSelection(selection)
+        notice = selection && selection.transport !== "usb" && !wifiAvailable ? unavailableSelection(selection)
           : origin === "manual" ? condition("recovered", "dim", []) : null
       }
       maybePanelScan()
@@ -893,6 +921,105 @@ Item {
   function copyCommand(cmd) {
     if (cmd === installCommand || cmd === upgradeCommand)
       Quickshell.execDetached([sysBin("wl-copy"), "--", cmd])
+  }
+
+  function clearPairingDetails() {
+    pairingTxId = ""
+    pairingQrMatrix = []
+    pairingSenderFpShort = ""
+    pairingExpiresMs = 0
+    pairingCandidate = null
+  }
+
+  function startQrPairing() {
+    if (!wifiAvailable || !pairChild.start(backendCommand)) return false
+    clearPairingDetails()
+    pairingError = ""
+    pairingState = "starting"
+    return true
+  }
+
+  function cancelPairing() {
+    if (pairChild) pairChild.cancel()
+    clearPairingDetails()
+    pairingError = ""
+    pairingState = "idle"
+  }
+
+  function confirmPairing() {
+    if (pairingState === "candidate" && Date.now() < pairingExpiresMs && pairChild.confirm(pairingTxId))
+      pairingState = "confirming"
+  }
+
+  function dialManualPairing(address) {
+    return pairingState === "qr" && Date.now() < pairingExpiresMs && pairChild.dialManual(pairingTxId, address)
+  }
+
+  function refreshPairedReceivers() {
+    if (!wifiAvailable) return
+    const command = backendCommand
+    pairedList.run([command, "pair", "--list", "--json"], 3000, Model.MAX_LIST_BYTES, function(result) {
+      if (command !== backendCommand || !wifiAvailable) return
+      pairedReceivers = result.exitCode === 0 && !result.overflow && !result.timedOut
+        ? Model.parsePairedList(result.stdout) || [] : []
+    })
+  }
+
+  function editTrust(receiverId, args) {
+    if (!wifiAvailable || !Model.normalizeSelection({ transport: "wifi", key: receiverId })
+        || !pairedReceivers.some(function(r) { return r.id === receiverId })) return false
+    return trustEdit.run([backendCommand, "pair"].concat(args, ["--json"]), 15000, Model.MAX_LINE_BYTES, function(result) {
+      const reply = result.exitCode === 0 && !result.overflow && !result.timedOut ? catalog(result.stdout) : {}
+      if (reply.status !== "ok") notice = condition("trust_failed", "urgent", ["rescan"])
+      else if (reply.stopped_active === false) notice = condition("revoke_stop_failed", "urgent", ["openLogs"])
+      requestScan()
+    })
+  }
+
+  function revokePairedReceiver(receiverId) {
+    return editTrust(receiverId, ["--revoke", receiverId])
+  }
+
+  function setPairedManualHost(receiverId, host) {
+    if (host !== "clear" && !Model.ipLiteral(host) && !Model.socketAddress(host)) return false
+    return editTrust(receiverId, ["--set-host", receiverId, host])
+  }
+
+  onWifiAvailableChanged: if (!wifiAvailable) {
+    if (pairingState !== "idle") cancelPairing()
+    pairedReceivers = []
+  }
+
+  Lib.OneShot { id: pairedList }
+  Lib.OneShot { id: trustEdit }
+  Lib.PairingSession {
+    id: pairChild
+    onReady: function(event) {
+      if (root.pairingState !== "starting") return
+      root.pairingTxId = event.tx_id
+      root.pairingQrMatrix = event.qr_matrix
+      root.pairingSenderFpShort = event.sender_fp_short
+      root.pairingExpiresMs = Date.now() + event.expires_in_s * 1000
+      root.pairingState = "qr"
+    }
+    onCandidate: function(event) {
+      if (root.pairingState !== "qr") return
+      root.pairingQrMatrix = []
+      root.pairingCandidate = event
+      root.pairingState = "candidate"
+    }
+    onTerminal: function(event) {
+      const success = root.pairingState === "confirming" && event.status === "paired"
+      root.clearPairingDetails()
+      root.pairingError = success ? "" : event.status === "paired" ? "error" : event.status
+      root.pairingState = success ? "done" : "error"
+      if (success) root.requestScan()
+    }
+    onFailed: {
+      root.clearPairingDetails()
+      root.pairingError = "error"
+      root.pairingState = "error"
+    }
   }
 
   Lib.OneShot { id: caps }

@@ -859,8 +859,7 @@ async fn dial_once(
                 Ok(_) => return Err(Terminal(EndReason::IdentityMismatch).into()),
                 Err(e)
                     if e.is::<transport::DialError>()
-                        || e.chain()
-                            .any(|cause| cause.is::<transport::mtls::TransientTlsError>()) =>
+                        || e.is::<transport::mtls::TransientTlsError>() =>
                 {
                     continue;
                 }

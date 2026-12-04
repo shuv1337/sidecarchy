@@ -702,3 +702,32 @@ async fn wifi_tls_rejects_pre_hello_input_and_invalid_initial_or_repeat_hello() 
         .unwrap();
     assert_eq!(out.status.code(), Some(13));
 }
+
+#[tokio::test]
+async fn transient_mid_handshake_eof_redials_instead_of_ending_as_tls_auth_failed() {
+    let f = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    f.enroll(listener.local_addr().unwrap().port()).await;
+    let child = f.session();
+
+    // First accept closes TCP immediately mid-handshake (EOF before ServerHello).
+    let (tcp, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    drop(tcp);
+
+    // Session MUST retry (not terminate with exit 13 / tls_auth_failed) and succeed on second dial.
+    let mut tls = f.accept(&listener, ALPN_STREAMING).await;
+    send(
+        &mut tls,
+        json!({"type":"hello","id":f.ipad.device_id,"pv":3,"pixelsWide":64,"pixelsHigh":64,"scale":1}),
+    )
+    .await;
+    assert_eq!(recv(&mut tls).await["type"], "welcome");
+
+    // Clean stop via ctl.
+    assert!(f.cli(&["ctl", "stop"]).await.status.success());
+    let out = timeout(WAIT, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+}

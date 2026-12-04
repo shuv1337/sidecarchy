@@ -466,11 +466,10 @@ async fn rejects_valid_pinned_server_cert_with_wrong_private_key() {
     let receiver = identity_from_vector(&doc["identities"]["receiver"]);
     let rogue = identity_from_vector(&doc["identities"]["rogue"]);
 
-    let forged_server = DeviceIdentity::from_cert_and_pkcs8_der_unchecked(
-        receiver.cert_der.clone(),
-        rogue.pkcs8_der.clone(),
-    )
-    .unwrap();
+    let forged_server = DeviceIdentity {
+        pkcs8_der: rogue.pkcs8_der.clone(),
+        ..receiver.clone()
+    };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -535,11 +534,10 @@ async fn rejects_valid_pinned_client_cert_with_wrong_private_key() {
     let receiver = identity_from_vector(&doc["identities"]["receiver"]);
     let rogue = identity_from_vector(&doc["identities"]["rogue"]);
 
-    let forged_client = DeviceIdentity::from_cert_and_pkcs8_der_unchecked(
-        sender.cert_der.clone(),
-        rogue.pkcs8_der.clone(),
-    )
-    .unwrap();
+    let forged_client = DeviceIdentity {
+        pkcs8_der: rogue.pkcs8_der.clone(),
+        ..sender.clone()
+    };
 
     let (addr, server_task) =
         spawn_mtls_server(receiver.clone(), vec![sender.pin], ALPN_STREAMING).await;

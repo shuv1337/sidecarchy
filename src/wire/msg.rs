@@ -153,6 +153,7 @@ pub enum Inbound {
     Kf,
     Stats(Value),
     Sleeping,
+    Busy { active_host: Option<String> },
     Closing,
     CursorAck,
     Unknown { type_name: String, raw: Value },
@@ -175,6 +176,12 @@ pub fn parse_inbound(payload: &[u8]) -> Option<Inbound> {
         "kf" => Inbound::Kf,
         "stats" => Inbound::Stats(value),
         "sleeping" => Inbound::Sleeping,
+        "busy" => Inbound::Busy {
+            active_host: value
+                .get("activeHost")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        },
         "closing" => Inbound::Closing,
         "cursorAck" => Inbound::CursorAck,
         _ => Inbound::Unknown {

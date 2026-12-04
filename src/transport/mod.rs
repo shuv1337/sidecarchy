@@ -10,7 +10,7 @@ pub mod tcp;
 pub mod usbmux;
 pub mod writer;
 
-pub use mdns::{BrowseEvent, MdnsError, Peer, browse, browse_with_fallback, parse_avahi_browse};
+pub use mdns::{Peer, browse_with_fallback};
 pub use mtls::{
     ALPN_PAIRING, ALPN_STREAMING, ClientAuthState, DeviceIdentity, MtlsServerAcceptor,
     PinnedSpkiClientVerifier, PinnedSpkiServerVerifier, SPKI_P256_LEN, SPKI_P256_PREFIX, SpkiPin,

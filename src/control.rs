@@ -25,7 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, watch};
 
-pub const PROTO: u32 = 1;
+pub const PROTO_VERSION: u32 = 2;
 pub const DEFAULT_LEASE_GRACE_S: u64 = 30;
 const DIR_NAME: &str = "sidecarchy";
 const MARKER_NAME: &str = "controller.json";
@@ -75,10 +75,10 @@ pub fn default_socket_path() -> Result<PathBuf> {
 pub fn hello_doc() -> Value {
     json!({
         "type": "hello",
-        "proto": PROTO,
+        "proto": PROTO_VERSION,
         "backend_version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
-        "features": ["usb"],
+        "features": ["usb","wifi-mtls"],
     })
 }
 
@@ -99,7 +99,7 @@ pub enum LockError {
 /// or process exit.
 #[derive(Debug)]
 pub struct SessionLock {
-    _file: File,
+    file: File,
 }
 
 impl SessionLock {
@@ -124,8 +124,71 @@ impl SessionLock {
                 LockError::Io(error)
             });
         }
-        Ok(Self { _file: file })
+        file.set_len(0)?;
+        Ok(Self { file })
     }
+
+    /// Record this session's control endpoint for immediate Wi-Fi revocation,
+    /// including sessions using a nondefault socket.
+    pub fn register_wifi(&mut self, path: &Path) -> Result<()> {
+        self.file
+            .write_all(std::path::absolute(path)?.as_os_str().as_encoded_bytes())?;
+        Ok(())
+    }
+}
+
+pub async fn stop_revoked(id: &str) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(runtime) = dirs::runtime_dir() else {
+        return Ok(());
+    };
+    let mut path = Vec::new();
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(runtime.join(DIR_NAME).join("lock"))
+    {
+        Ok(file) => file.take(4096).read_to_end(&mut path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if path.is_empty() {
+        return Ok(());
+    }
+    let stream = match UnixStream::connect(Path::new(std::ffi::OsStr::from_bytes(&path))).await {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let (r, mut w) = stream.into_split();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut lines = BufReader::new(r).lines();
+        while let Some(line) = lines.next_line().await? {
+            let doc: Value = serde_json::from_str(&line)?;
+            if doc["type"] == "state" {
+                if doc["receiver"]["transport"] == "wifi" && doc["receiver"]["paired_id"] == id {
+                    write_line(&mut w, r#"{"type":"stop"}"#).await?;
+                    // Hold this connection until the session has actually stopped.
+                    while let Some(line) = lines.next_line().await? {
+                        if serde_json::from_str::<Value>(&line)?["type"] == "bye" {
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
 }
 
 // --------------------------------------------------------------------------
@@ -152,6 +215,10 @@ pub enum EndedReason {
     ReceiverRefused,
     ReceiverWithdrawn,
     IdentityMismatch,
+    PeerNotPaired,
+    TlsAuthFailed,
+    AlpnMismatch,
+    ReceiverBusy,
     Error,
 }
 
@@ -172,6 +239,17 @@ pub struct ReceiverInfo {
     pub udid: Option<String>,
     pub install_id: Option<String>,
     pub protocol_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paired_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security: Option<ReceiverSecurity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReceiverSecurity {
+    pub mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_fp: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -326,6 +404,9 @@ impl Status {
     pub fn set_state(&self, state: PublicState) {
         self.mutate(|doc| {
             doc.state = state;
+            if state != PublicState::Streaming {
+                doc.receiver.security = None;
+            }
             if state != PublicState::Retrying {
                 doc.attempt = None;
                 doc.next_retry_ms = None;
@@ -336,6 +417,7 @@ impl Status {
     pub fn set_retrying(&self, attempt: u32, next_retry: Duration) {
         self.mutate(|doc| {
             doc.state = PublicState::Retrying;
+            doc.receiver.security = None;
             doc.attempt = Some(attempt);
             doc.next_retry_ms = Some(next_retry.as_millis() as u64);
         });
@@ -352,9 +434,11 @@ impl Status {
         protocol_version: u32,
         device: Option<&str>,
         unverified: bool,
+        security: ReceiverSecurity,
     ) {
         self.mutate(|doc| {
             doc.state = PublicState::Streaming;
+            doc.receiver.security = Some(security);
             doc.attempt = None;
             doc.next_retry_ms = None;
             doc.receiver.install_id = install_id.map(str::to_owned);
@@ -439,6 +523,7 @@ impl Status {
                 return;
             }
             doc.state = PublicState::Ended;
+            doc.receiver.security = None;
             doc.reason = Some(reason);
             doc.since_ms = unix_ms();
             doc.output = None;
@@ -1002,8 +1087,8 @@ mod tests {
         let mut lines = connect(&path).await;
         let hello = next(&mut lines).await;
         assert_eq!(hello["type"], "hello");
-        assert_eq!(hello["proto"], 1);
-        assert_eq!(hello["features"], json!(["usb"]));
+        assert_eq!(hello["proto"], 2);
+        assert_eq!(hello["features"], json!(["usb", "wifi-mtls"]));
         let state = next(&mut lines).await;
         assert_eq!(state["type"], "state");
         assert_eq!(state["state"], "starting");

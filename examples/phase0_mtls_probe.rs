@@ -221,10 +221,10 @@ async fn main() -> Result<()> {
     assert_peer_rejects_tls(addr, &rogue, expected_pin, ALPN_STREAMING, "rogue-client").await?;
 
     println!("[5/6] Negative check: valid pinned client cert with WRONG private key...");
-    let forged = DeviceIdentity::from_cert_and_pkcs8_der_unchecked(
-        local.cert_der.clone(),
-        rogue.pkcs8_der.clone(),
-    )?;
+    let forged = DeviceIdentity {
+        pkcs8_der: rogue.pkcs8_der.clone(),
+        ..local.clone()
+    };
     assert_peer_rejects_tls(addr, &forged, expected_pin, ALPN_STREAMING, "forged-key").await?;
 
     println!(

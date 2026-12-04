@@ -8,6 +8,7 @@ pub enum TransportKind {
     #[value(alias = "auto")]
     #[default]
     Usb,
+    Wifi,
 }
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
@@ -36,10 +37,21 @@ pub struct Config {
     #[arg(long)]
     pub list: bool,
 
-    /// Require a USB-only backend. This build is always USB-only; Wi-Fi-capable
-    /// releases (0.1.1 and earlier) reject the flag before doing any work.
-    #[arg(long)]
+    /// Forbid Wi-Fi discovery and streaming.
+    #[arg(long, conflicts_with = "wifi_mtls")]
     pub usb_only: bool,
+
+    /// Explicit opt-in to encrypted Wi-Fi discovery or streaming.
+    #[arg(long)]
+    pub wifi_mtls: bool,
+    #[arg(long, requires = "wifi_mtls")]
+    pub paired_id: Option<String>,
+    #[arg(long, requires = "wifi_mtls")]
+    pub host: Option<String>,
+    #[arg(long, requires = "wifi_mtls", value_parser = clap::value_parser!(u16).range(1..))]
+    pub port: Option<u16>,
+    #[arg(long, global = true, env = "OPENDISPLAY_DATA_DIR")]
+    pub data_dir: Option<PathBuf>,
 
     /// Create an output without starting a receiver session, for example 2732x2048@2.
     #[arg(long)]
@@ -84,7 +96,7 @@ pub struct Config {
     pub usb_udid: Option<String>,
 
     /// Machine-readable output for --list, --capabilities and --recover.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub json: bool,
 
     /// Print the control-protocol hello object and exit.
@@ -114,6 +126,8 @@ pub struct Config {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
+    /// Manage encrypted Wi-Fi receiver trust.
+    Pair(PairOptions),
     /// Talk to a running session over its control socket.
     Ctl {
         #[arg(value_enum)]
@@ -130,6 +144,19 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         runtime_dir: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Clone, clap::Args)]
+#[group(required = true, multiple = false)]
+pub struct PairOptions {
+    #[arg(long)]
+    pub qr: bool,
+    #[arg(long)]
+    pub list: bool,
+    #[arg(long)]
+    pub revoke: Option<String>,
+    #[arg(long, num_args = 2, value_names = ["ID", "HOST_OR_CLEAR"])]
+    pub set_host: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

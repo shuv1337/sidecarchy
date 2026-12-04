@@ -2,7 +2,7 @@
 
 **TL;DR:** Build an independent Swift/Metal/VideoToolbox iPadOS receiver speaking OpenDisplay protocol v3 over **mandatory TLS 1.3 mTLS** (pinned P-256 SPKI keys, zero inbound pairing or streaming TCP listeners on Linux, zero plaintext Wi-Fi listener on iPad) alongside loopback-only USB-C (`127.0.0.1:9000`), so `dev.shuv.sidecarchy` and `opendisplay-hypr` can safely re-enable Wi-Fi on the Omarchy Marketplace.
 
-> **Status:** Draft Specification — Revision 3 (design only; no app code written yet)  
+> **Status:** Approved Specification — Revision 3 (D0–D7 locked; Phase 0 kickoff approved)  
 > **Tracks:** [shuv1337/sidecarchy#6](https://github.com/shuv1337/sidecarchy/issues/6) · Draft backend baseline: [PR #9 (`sidecarchy/wifi-mtls`)](https://github.com/shuv1337/sidecarchy/pull/9) · Marketplace review: [omacom/omarchy-plugin-marketplace#16510](https://github.com/omacom/omarchy-plugin-marketplace/issues/16510)
 
 ---
@@ -50,10 +50,10 @@ The stock third-party [OpenDisplay](https://github.com/peetzweg/opendisplay) iPa
 
 | Boundary | Policy |
 |---|---|
-| **Repository separation** | Dedicated repository (recommended: `shuv1337/sidecarchy-ipad`) strictly separate from `shuv1337/sidecarchy` (`GPL-3.0-only`). |
-| **Independent-implementation provenance** | Implement all Swift/Metal/UIKit code independently from an **owner-authored, facts-only, permissively licensed `WIRE-PROTOCOL.md`** (derived from our own `src/wire/` framing/message definitions) plus Apple public SDK docs. Maintain a `PROVENANCE.md` log in the iPad repo. **Hard engineering rule:** contributors and AI agents working on the iPad repository MUST NOT open, read, copy, or adapt `peetzweg/opendisplay`'s `iOS/`, `Shared/`, or `Mac/` source files. |
-| **Copyright & App Store eligibility** | Project owner retains 100% copyright of `sidecarchy-ipad` (permissive MIT/Apache-2.0 or proprietary), avoiding the GPLv3-vs-App-Store-DRM restriction that blocks third-party GPLv3 forks from App Store distribution. |
-| **Apple `Sidecar®` trademark** | **"Sidecar®"** is an Apple registered trademark (US Reg. 7287273). The **App Store display name MUST NOT contain "Sidecar"** (see Open Decision **D0** in §6.3; e.g., `OmaPad`, `HyprPad`, or `DeskPane`). Internal service identifiers (`_sidecarchy._tcp`, `_sidecarchy-pair._tcp`) and the Omarchy plugin ID (`dev.shuv.sidecarchy`) remain unaffected. |
+| **Repository separation** | Dedicated public repository **`shuv1337/sidecarchy-ipad`** under **MIT** (Decision D1), strictly separate from `shuv1337/sidecarchy` (`GPL-3.0-only`). |
+| **Independent-implementation provenance** | Implement all Swift/Metal/UIKit code independently from an **owner-authored, facts-only, MIT-licensed `WIRE-PROTOCOL.md`** (derived from our own `src/wire/` framing/message definitions) plus Apple public SDK docs. Maintain a `PROVENANCE.md` log in the iPad repo. **Hard engineering rule:** contributors and AI agents working on the iPad repository MUST NOT open, read, copy, or adapt `peetzweg/opendisplay`'s `iOS/`, `Shared/`, or `Mac/` source files. |
+| **Copyright & App Store eligibility** | Project owner retains 100% copyright of `sidecarchy-ipad` (MIT), avoiding the GPLv3-vs-App-Store-DRM restriction that blocks third-party GPLv3 forks from App Store distribution. |
+| **Display name & trademark rule (D0)** | Display name locked to **`Sidecarchy`**. Because **"Sidecar®"** is an Apple registered trademark (US Reg. 7287273), **strictly scrub and avoid ANY direct reference to `"Apple Sidecar"` in iPad app copy, UI strings, App Store metadata, and the `sidecarchy-ipad` README**. |
 | **Zero third-party iPadOS packages** | Phase 1 uses only Apple system frameworks (`Network`, `Security`, `CryptoKit`, `VideoToolbox`, `CoreMedia`, `CoreVideo`, `Metal`, `QuartzCore`, `SwiftUI`, `UIKit`, `VisionKit`). |
 
 ### 1.5 Dual-Mode Transport Compatibility Contract
@@ -208,7 +208,7 @@ Because loopback `127.0.0.1:9000` on iPadOS is reachable by other local apps on 
       "receivers": [
         {
           "id": "e91b42a0-...",
-          "name": "<App Store Name>",
+          "name": "Sidecarchy",
           "spki_sha256": "base64url...",
           "port": 9443,
           "last_addresses": ["192.0.2.42", "198.51.100.12"],
@@ -249,7 +249,7 @@ Because loopback `127.0.0.1:9000` on iPadOS is reachable by other local apps on 
   - `pv=3` — OpenDisplay wire protocol version
   - `tls=1` — Explicit TLS 1.3 mTLS indicator
   - `id=<receiver_id>` — Opaque receiver ID (matched locally against `paired.json`)
-  - **Explicitly excluded:** NO `fp` prefix (avoids an extra public tracking beacon), NO iOS version, NO owner name, NO hardware UDID, NO address lists. Default Bonjour instance name is generic `"<App Store Name>"` (populated once Decision **D0** is chosen; user-editable).
+  - **Explicitly excluded:** NO `fp` prefix (avoids an extra public tracking beacon), NO iOS version, NO owner name, NO hardware UDID, NO address lists. Default Bonjour instance name is generic `"Sidecarchy"` (user-editable).
 - **Bounded mDNS/Avahi parsing:** Both `mdns-sd` and `avahi-browse` fallback parsers enforce strict bounds (`<= 64` discovered services, `<= 16` TXT keys per service, `<= 256` B per TXT value, `<= 8` addresses per service, strict UTF-8 / token allowlist sanitization).
 - **Explicit privacy scope:** TLS 1.3 mTLS protects **display video frames, touch/scroll/Pencil input, and all control messages** against LAN eavesdropping and tampering. As with any Bonjour-discoverable LAN service, mDNS broadcast presence, IP addresses, and packet-timing metadata remain visible on the local network; users on untrusted Wi-Fi can disable Bonjour advertisement and connect via a saved manual/Tailscale `manual_host`.
 
@@ -426,15 +426,15 @@ Security acceptance and video-performance benchmarks are tracked separately (cur
    - Revoke on iPad → immediate disconnect & handshake failure on retry.
    - Packet capture (`tshark`/`tcpdump`) confirming TLS 1.3 application data only on `:9443`, `enable_sni = false` (no cleartext device ID in `ClientHello`), zero traffic on `:9000`, and zero UDP cursor traffic.
 
-### 6.3 Open Decisions for Approval Before Implementation
+### 6.3 Locked Decisions (D0–D7)
 
-| # | Decision | Options | Recommendation |
+| # | Decision | Locked Choice | Notes |
 |---|---|---|---|
-| **D0** | **App Store display name (Apple `Sidecar®` trademark)** | Choose a name that avoids Apple's registered trademark **"Sidecar®"** (US Reg. 7287273), e.g., `OmaPad`, `HyprPad`, `DeskPane`, or another preferred name | **Pick a distinct non-"Sidecar" App Store name** (internal `_sidecarchy._tcp` and Omarchy plugin `dev.shuv.sidecarchy` stay unchanged). |
-| **D1** | **iPad repo & license** | (a) Separate `shuv1337/sidecarchy-ipad` under MIT/Apache-2.0, (b) Separate repo proprietary, (c) Monorepo subdirectory | **(a) Separate `shuv1337/sidecarchy-ipad` under MIT or Apache-2.0** — clean GPLv3 boundary, full copyright for App Store, open for auditing. |
-| **D2** | **Distribution & pricing** | (a) TestFlight (Phase 1) → free App Store release (Phase 2), (b) Paid App Store, (c) TestFlight/sideload only | **(a) TestFlight for Phase 1 QA → free App Store release.** |
-| **D3** | **TLS ALPN identifiers** | (a) `sidecarchy-od/3` (streaming) + `sidecarchy-pair/1` (pairing), (b) `opendisplay/3` for streaming | **(a) `sidecarchy-od/3` + `sidecarchy-pair/1`** — prevents collision with upstream `peetzweg/opendisplay#16`. |
-| **D4** | **Certificate verification model** | (a) Pinned self-signed P-256 SPKI fingerprints (no CA, survives DHCP/Tailscale), (b) Per-pairing private CA + IP/DNS SAN (PR #9 model) | **(a) Pinned P-256 SPKI fingerprints** — zero CA/IP-SAN churn, native iPadOS Keychain/SE support. |
-| **D5** | **USB port `9000` mode** | (a) Loopback-only `127.0.0.1:9000` over `usbmuxd` (compatible with `v0.1.2` & stock OpenDisplay over USB), (b) TLS on USB too | **(a) Loopback-only `127.0.0.1:9000`** — zero LAN exposure, seamless USB compatibility. |
-| **D6** | **Phase 1 codec & cursor scope** | (a) H.264 + embedded compositor cursor in Phase 1; HEVC + GPU cursor sprite in Phase 2; Audio in Phase 3; (b) Pull HEVC into Phase 1 | **(a) H.264 + embedded cursor in Phase 1** — ships verified encrypted Wi-Fi to Omarchy Marketplace fastest. |
-| **D7** | **Minimum iPadOS target** | (a) iPadOS 17.0+, (b) iPadOS 16.0+ | **(a) iPadOS 17.0+** — modern `@Observable` SwiftUI, `VisionKit` QR scanner, clean Metal/ProMotion APIs. |
+| **D0** | **App Store display name** | **`Sidecarchy`** | Keep `Sidecarchy`; strictly scrub/avoid any direct reference to `"Apple Sidecar"` in iPad app copy, UI strings, App Store metadata, and the `sidecarchy-ipad` README. |
+| **D1** | **iPad repo & license** | Public **`shuv1337/sidecarchy-ipad`** under **MIT** | Clean boundary from `GPL-3.0-only` `shuv1337/sidecarchy`; full owner copyright for App Store distribution. |
+| **D2** | **Distribution & pricing** | **TestFlight (Phase 1 QA) → Free App Store release** | Zero-friction onboarding for Omarchy users. |
+| **D3** | **TLS ALPN identifiers** | **`sidecarchy-od/3`** (streaming) + **`sidecarchy-pair/1`** (pairing) | Prevents collision with upstream `peetzweg/opendisplay#16`. |
+| **D4** | **Certificate verification model** | **Pinned self-signed P-256 SPKI fingerprints** | No CA/IP-SAN churn; native iPadOS Keychain/Secure Enclave support. |
+| **D5** | **USB port `9000` mode** | **Loopback-only `127.0.0.1:9000`** over `usbmuxd` | Zero LAN exposure; seamless USB compatibility with `v0.1.2` and stock OpenDisplay. |
+| **D6** | **Phase 1 codec & cursor scope** | **H.264 + embedded compositor cursor** in Phase 1 | HEVC + GPU cursor sprite in Phase 2; Opus audio in Phase 3. |
+| **D7** | **Minimum iPadOS target** | **iPadOS 17.0+** | Modern `@Observable` SwiftUI, `VisionKit` QR scanner, clean Metal/ProMotion APIs. |

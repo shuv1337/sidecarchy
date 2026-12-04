@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+STATE="${1:-streaming}"
+OUT="${2:-$ROOT/preview.png}"
 OMARCHY_PATH=$(realpath "${OMARCHY_PATH:-/usr/share/omarchy}")
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -45,6 +47,7 @@ if ! env -u WAYLAND_DISPLAY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
   XDG_CACHE_HOME="$WORK/home/.cache" XDG_STATE_HOME="$WORK/home/.local/state" XDG_DATA_HOME="$WORK/home/.local/share" \
   OMARCHY_PATH="$OMARCHY_PATH" OMARCHY_LANGUAGE_FILE="$WORK/language" \
   SIDECARCHY_PREVIEW_QML="$ROOT/tests/plugin/harness/Preview.qml" \
+  SIDECARCHY_PREVIEW_STATE="$STATE" \
   SIDECARCHY_PREVIEW_OUTPUT="$WORK/preview.png" \
   QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_QPA_PLATFORMTHEME= QT_STYLE_OVERRIDE= \
   QT_SCALE_FACTOR=2 timeout 20 quickshell -p "$WORK/cfg" --no-color >"$LOG" 2>&1 \
@@ -66,5 +69,6 @@ if [[ $(stat -c %s "$WORK/preview.png") -ge $((512 * 1024)) ]]; then
   echo "The preview must be under 512 KiB." >&2
   exit 1
 fi
-install -m 644 "$WORK/preview.png" "$ROOT/preview.png"
-echo "Preview saved to $ROOT/preview.png"
+mkdir -p "$(dirname "$OUT")"
+install -m 644 "$WORK/preview.png" "$OUT"
+echo "Preview ($STATE) saved to $OUT"

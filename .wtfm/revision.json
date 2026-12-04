@@ -1,0 +1,29 @@
+{
+  "docs": {
+    "README.md": {
+      "commit": "fa854ca+dirty",
+      "content_hash": "133075bbf7d6be60",
+      "last_note": "Explain Apple Sidecar for Omarchy and add multi-state UI screenshots",
+      "product_version": "0.1.2",
+      "revision": 1,
+      "updated": "2026-12-04"
+    },
+    "docs/implementation.md": {
+      "commit": "fa854ca+dirty",
+      "content_hash": "4814cca5e45f65da",
+      "last_note": "Add maintainer architecture, protocol, and build guide",
+      "product_version": "0.1.2",
+      "revision": 1,
+      "updated": "2026-12-04"
+    },
+    "docs/usability.md": {
+      "commit": "fa854ca+dirty",
+      "content_hash": "65d14fae8a90af02",
+      "last_note": "Add end-user iPad setup, workflow, and troubleshooting guide",
+      "product_version": "0.1.2",
+      "revision": 1,
+      "updated": "2026-12-04"
+    }
+  },
+  "schema": 1
+}

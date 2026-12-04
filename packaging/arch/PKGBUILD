@@ -1,7 +1,7 @@
 pkgname=opendisplay-hypr
 pkgver=0.1.2
 pkgrel=1
-pkgdesc='Sidecarchy backend: native OpenDisplay sender for Hyprland'
+pkgdesc='Sidecarchy backend: Apple Sidecar for Omarchy — iPad extended display for Hyprland over USB-C'
 arch=('x86_64' 'aarch64')
 url='https://github.com/shuv1337/sidecarchy'
 license=('GPL-3.0-only')

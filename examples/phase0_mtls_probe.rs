@@ -1,33 +1,29 @@
-//! Interactive Phase 0 physical-iPad mTLS interop & negative-check probe.
+//! Interactive Phase 0 physical-iPad mTLS interop and negative-check probe.
 //!
-//! Usage:
-//!   1. Print this Linux machine's persistent Phase 0 identity (paste `sender_fp` into iPad):
-//!      cargo run --example phase0_mtls_probe -- --show-identity
-//!   2. Run live TLS 1.3 mTLS handshake + negative checks + LAN port-9000 isolation check:
-//!      cargo run --example phase0_mtls_probe -- \
-//!        --host <ipad_ip> --port 9443 --peer-fp <receiver_spki_b64url> [--expected-id <uuid>]
+//! Print this Linux host's persistent Phase 0 identity (paste `sender_fp` into iPad):
+//! `cargo run --example phase0_mtls_probe -- --show-identity`
+//!
+//! Run live TLS 1.3 mTLS handshake, negative checks, and LAN port-9000 isolation check:
+//! `cargo run --example phase0_mtls_probe -- --host <ipad_ip> --port 9443 --peer-fp <b64url>`
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Parser;
 use opendisplay_hypr::transport::mtls::{
-    ALPN_STREAMING, DeviceIdentity, SpkiPin, build_mtls_client_config, dial_mtls,
-    dial_mtls_streaming,
+    ALPN_STREAMING, DeviceIdentity, SpkiPin, build_mtls_client_config, dial_mtls_streaming,
 };
 use opendisplay_hypr::wire::{
     Inbound, LengthLimits, Outbound, encode_control, parse_inbound, read_frame, write_frame,
 };
 use rustls::pki_types::ServerName;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+
+const NEGATIVE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Parser, Debug)]
 #[command(name = "phase0_mtls_probe")]
@@ -60,34 +56,64 @@ struct Args {
 fn load_or_create_identity() -> Result<DeviceIdentity> {
     let base = dirs::data_local_dir()
         .context("resolve XDG_DATA_HOME")?
-        .join("opendisplay-hypr")
-        .join("phase0-identity");
-    fs::create_dir_all(&base).with_context(|| format!("create {}", base.display()))?;
-    fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?;
+        .join("opendisplay-hypr");
+    DeviceIdentity::load_or_create_secure(&base, "phase0-identity", "key.pkcs8")
+}
 
-    let key_path: PathBuf = base.join("key.pkcs8");
-    if key_path.exists() {
-        let meta = fs::symlink_metadata(&key_path)?;
-        ensure!(
-            meta.file_type().is_file() && (meta.permissions().mode() & 0o077 == 0),
-            "{} must be a regular mode-0600 file",
-            key_path.display()
-        );
-        let pkcs8 = fs::read(&key_path)?;
-        return DeviceIdentity::from_pkcs8_der(&pkcs8);
+/// Connect raw TCP + TLS 1.3 without client-side ALPN abort and assert that the remote peer
+/// actively rejects the connection (TLS alert or immediate EOF without sending any application data).
+async fn assert_peer_rejects_tls(
+    addr: SocketAddr,
+    local: &DeviceIdentity,
+    expected_pin: SpkiPin,
+    offered_alpn: &[u8],
+    label: &str,
+) -> Result<()> {
+    let (cfg, _) = build_mtls_client_config(local, expected_pin, offered_alpn)?;
+    let connector = TlsConnector::from(Arc::new(cfg));
+    // TCP connect MUST succeed so we never mistake a network outage / refused port for a TLS rejection.
+    let tcp = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
+        .await
+        .with_context(|| format!("{label}: TCP connect timed out (inconclusive)"))?
+        .with_context(|| format!("{label}: TCP connect failed (inconclusive)"))?;
+
+    let server_name = ServerName::try_from("sidecarchy.invalid").unwrap();
+    let mut tls =
+        match tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+            .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(io_err)) => {
+                // Confirm this is a TLS-layer rejection (alert/eof), not a transport timeout.
+                println!("  PASS: Peer rejected during TLS handshake ({io_err})");
+                return Ok(());
+            }
+            Err(_) => anyhow::bail!("{label}: TLS handshake timed out (inconclusive)"),
+        };
+
+    // In TLS 1.3, the server verifies the client certificate / post-handshake ALPN after
+    // sending ServerFinished, so its rejection arrives as a TLS alert or clean EOF on read.
+    let mut buf = [0u8; 64];
+    match tokio::time::timeout(NEGATIVE_READ_TIMEOUT, tls.read(&mut buf)).await {
+        Ok(Ok(0)) => {
+            println!(
+                "  PASS: Peer closed connection cleanly (EOF) without sending application data"
+            );
+            Ok(())
+        }
+        Ok(Ok(n)) => anyhow::bail!(
+            "{label}: FAIL — peer sent {n} bytes of application data instead of rejecting: {:?}",
+            String::from_utf8_lossy(&buf[..n])
+        ),
+        Ok(Err(err)) => {
+            println!("  PASS: Peer rejected with TLS alert / reset ({err})");
+            Ok(())
+        }
+        Err(_) => anyhow::bail!(
+            "{label}: FAIL/INCONCLUSIVE — peer kept connection open for {}s without rejecting or sending data",
+            NEGATIVE_READ_TIMEOUT.as_secs()
+        ),
     }
-
-    let id = DeviceIdentity::generate()?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&key_path)
-        .with_context(|| format!("create {}", key_path.display()))?;
-    file.write_all(&id.pkcs8_der)?;
-    file.sync_all()?;
-    Ok(id)
 }
 
 #[tokio::main]
@@ -184,112 +210,37 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    println!("[2/6] Negative check: wrong ALPN (`wrong-alpn/1`) must be rejected...");
-    match dial_mtls(
-        addr,
-        &local,
-        expected_pin,
-        b"wrong-alpn/1",
-        Duration::from_secs(3),
-    )
-    .await
-    {
-        Err(e) => println!("  PASS: Rejected ({e})"),
-        Ok(_) => anyhow::bail!("FAIL: iPad accepted wrong ALPN"),
-    }
+    println!("[2/6] Negative check: wrong ALPN (`wrong-alpn/1`) must be rejected BY iPad...");
+    assert_peer_rejects_tls(addr, &local, expected_pin, b"wrong-alpn/1", "wrong-alpn").await?;
 
-    println!("[3/6] Negative check: missing ALPN must be rejected by iPad...");
-    let (cfg_no_alpn, _) = build_mtls_client_config(&local, expected_pin, b"")?;
-    let conn_no_alpn = TlsConnector::from(Arc::new(cfg_no_alpn));
-    let tcp = TcpStream::connect(addr).await?;
-    match tokio::time::timeout(
-        Duration::from_secs(3),
-        conn_no_alpn.connect(ServerName::try_from("sidecarchy.invalid").unwrap(), tcp),
-    )
-    .await
-    {
-        Ok(Ok(mut s)) => {
-            // In TLS 1.3 the server may accept the handshake then immediately cancel after inspecting negotiated ALPN.
-            let r = tokio::time::timeout(
-                Duration::from_secs(2),
-                read_frame(&mut s, LengthLimits::receiver_to_sender()),
-            )
-            .await;
-            match r {
-                Ok(Err(_)) | Err(_) => println!("  PASS: iPad closed missing-ALPN connection"),
-                Ok(Ok(frame)) => {
-                    anyhow::bail!(
-                        "FAIL: iPad sent application frame on missing ALPN: {}",
-                        String::from_utf8_lossy(&frame)
-                    )
-                }
-            }
-        }
-        Ok(Err(e)) => println!("  PASS: Rejected at TLS handshake ({e})"),
-        Err(_) => println!("  PASS: Timed out / rejected"),
-    }
+    println!("[3/6] Negative check: missing ALPN must be rejected BY iPad...");
+    assert_peer_rejects_tls(addr, &local, expected_pin, b"", "missing-alpn").await?;
 
-    println!("[4/6] Negative check: unauthorized rogue client SPKI must be rejected...");
+    println!("[4/6] Negative check: unauthorized rogue client SPKI must be rejected BY iPad...");
     let rogue = DeviceIdentity::generate()?;
-    match dial_mtls(
-        addr,
-        &rogue,
-        expected_pin,
-        ALPN_STREAMING,
-        Duration::from_secs(3),
-    )
-    .await
-    {
-        Err(e) => println!("  PASS: Rejected at handshake ({e})"),
-        Ok((mut s, _)) => {
-            let r = tokio::time::timeout(
-                Duration::from_secs(2),
-                read_frame(&mut s, LengthLimits::receiver_to_sender()),
-            )
-            .await;
-            match r {
-                Ok(Err(_)) => println!("  PASS: iPad rejected rogue client cert with TLS alert"),
-                _ => anyhow::bail!("FAIL: iPad accepted unauthorized rogue client SPKI"),
-            }
-        }
-    }
+    assert_peer_rejects_tls(addr, &rogue, expected_pin, ALPN_STREAMING, "rogue-client").await?;
 
     println!("[5/6] Negative check: valid pinned client cert with WRONG private key...");
-    let forged =
-        DeviceIdentity::from_cert_and_pkcs8_der(local.cert_der.clone(), rogue.pkcs8_der.clone())?;
-    match dial_mtls(
-        addr,
-        &forged,
-        expected_pin,
-        ALPN_STREAMING,
-        Duration::from_secs(3),
-    )
-    .await
-    {
-        Err(e) => println!("  PASS: Rejected ({e})"),
-        Ok((mut s, _)) => {
-            let r = tokio::time::timeout(
-                Duration::from_secs(2),
-                read_frame(&mut s, LengthLimits::receiver_to_sender()),
-            )
-            .await;
-            match r {
-                Ok(Err(_)) => println!("  PASS: iPad rejected forged client signature"),
-                _ => anyhow::bail!("FAIL: iPad accepted valid cert with wrong private key"),
-            }
-        }
-    }
+    let forged = DeviceIdentity::from_cert_and_pkcs8_der_unchecked(
+        local.cert_der.clone(),
+        rogue.pkcs8_der.clone(),
+    )?;
+    assert_peer_rejects_tls(addr, &forged, expected_pin, ALPN_STREAMING, "forged-key").await?;
 
     println!(
-        "[6/6] LAN isolation check: {host}:9000 must refuse connections (loopback-only USB)..."
+        "[6/6] LAN isolation check: {host}:9000 must return ECONNREFUSED (loopback-only USB)..."
     );
     let lan_usb = SocketAddr::new(host, 9000);
-    match tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(lan_usb)).await {
+    match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(lan_usb)).await {
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
             println!("  PASS: {lan_usb} returned ConnectionRefused (ECONNREFUSED)")
         }
-        Ok(Err(e)) => println!("  PASS (non-connectable): {lan_usb} failed with {e}"),
-        Err(_) => println!("  PASS (filtered/unreachable): {lan_usb} timed out"),
+        Ok(Err(e)) => anyhow::bail!(
+            "INCONCLUSIVE/FAIL: {lan_usb} returned {e} instead of ECONNREFUSED (check LAN routing/firewall)"
+        ),
+        Err(_) => anyhow::bail!(
+            "INCONCLUSIVE/FAIL: {lan_usb} timed out instead of returning ECONNREFUSED"
+        ),
         Ok(Ok(_)) => anyhow::bail!("FAIL: {lan_usb} accepted a plaintext LAN connection!"),
     }
 

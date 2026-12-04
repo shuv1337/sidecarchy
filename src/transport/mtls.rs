@@ -2,11 +2,16 @@
 //!
 //! Enforces pinned 91-byte P-256 DER `SubjectPublicKeyInfo` (`SPKI`)
 //! authentication with TLS 1.3 only, `ECDSA_NISTP256_SHA256` only, disabled SNI,
-//! disabled session resumption/0-RTT, mandatory negotiated ALPN, and a custom
-//! `ResolvesClientCert` tracker confirming the peer requested client auth.
+//! disabled session resumption/0-RTT, mandatory negotiated ALPN on both sides,
+//! exact self-signed leaf chains, and a custom `ResolvesClientCert` tracker
+//! confirming the peer requested client auth.
 
 use std::fmt;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -14,6 +19,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, open, openat, renameat};
+use nix::sys::stat::{Mode, fstat, mkdirat};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
@@ -29,7 +37,10 @@ use rustls::{
 };
 use subtle::ConstantTimeEq;
 use tokio::net::TcpStream;
-use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream as ClientTlsStream};
+use tokio_rustls::{
+    TlsAcceptor, TlsConnector, client::TlsStream as ClientTlsStream,
+    server::TlsStream as ServerTlsStream,
+};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use super::DIAL_TIMEOUT;
@@ -53,6 +64,8 @@ pub const ID_DOMAIN: &[u8] = b"sidecarchy-id-v1";
 
 /// Domain prefix for ephemeral pairing discovery tags (`WIRE-PROTOCOL.md` §6.2).
 pub const PAIR_TAG_DOMAIN: &[u8] = b"sidecarchy-pair-tag-v1";
+
+const MAX_KEY_BYTES: u64 = 64 * 1024;
 
 /// 32-byte `SHA-256(DER(SPKI))` pin for a P-256 device identity.
 #[derive(Clone, Copy)]
@@ -198,15 +211,7 @@ impl DeviceIdentity {
         let rng = SystemRandom::new();
         let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8_der, &rng)
             .map_err(|e| anyhow!("load P-256 PKCS#8 key: {e}"))?;
-        let pub_bytes = key_pair.public_key().as_ref();
-        ensure!(
-            pub_bytes.len() == 65 && pub_bytes[0] == 0x04,
-            "expected 65-byte uncompressed P-256 public key"
-        );
-        let mut spki_der = [0u8; SPKI_P256_LEN];
-        spki_der[..SPKI_P256_PREFIX.len()].copy_from_slice(&SPKI_P256_PREFIX);
-        spki_der[SPKI_P256_PREFIX.len()..].copy_from_slice(pub_bytes);
-
+        let spki_der = spki_from_keypair(&key_pair)?;
         let pin = spki_sha256(&spki_der);
         let device_id = derive_id(&spki_der);
 
@@ -219,7 +224,6 @@ impl DeviceIdentity {
         }
 
         let cert_der = build_self_signed_p256_x509_v3(&key_pair, &spki_der, &device_id, &serial)?;
-        // Verify our own output parses cleanly and matches SPKI.
         let parsed_spki = extract_p256_spki_der(&cert_der)?;
         ensure!(parsed_spki == spki_der, "self-signed cert SPKI mismatch");
 
@@ -232,8 +236,36 @@ impl DeviceIdentity {
         })
     }
 
-    /// Construct from an existing DER certificate and PKCS#8 DER key (including mismatched pairs for negative tests).
+    /// Construct from a DER certificate and PKCS#8 DER key, verifying the private key matches the certificate SPKI.
     pub fn from_cert_and_pkcs8_der(cert_der: Vec<u8>, pkcs8_der: Vec<u8>) -> Result<Self> {
+        let spki_der = extract_p256_spki_der(&cert_der)?;
+        let rng = SystemRandom::new();
+        let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8_der, &rng)
+            .map_err(|e| anyhow!("load P-256 PKCS#8 key: {e}"))?;
+        let key_spki = spki_from_keypair(&key_pair)?;
+        ensure!(
+            key_spki == spki_der,
+            "private key public point does not match certificate SPKI"
+        );
+        let pin = spki_sha256(&spki_der);
+        let device_id = derive_id(&spki_der);
+        Ok(Self {
+            cert_der,
+            pkcs8_der,
+            spki_der,
+            pin,
+            device_id,
+        })
+    }
+
+    /// Construct from a DER certificate and PKCS#8 DER key WITHOUT checking key/cert equality.
+    ///
+    /// Intended strictly for negative tests proving that a valid pinned certificate paired with
+    /// the wrong private key fails TLS 1.3 `CertificateVerify`.
+    pub fn from_cert_and_pkcs8_der_unchecked(
+        cert_der: Vec<u8>,
+        pkcs8_der: Vec<u8>,
+    ) -> Result<Self> {
         let spki_der = extract_p256_spki_der(&cert_der)?;
         let pin = spki_sha256(&spki_der);
         let device_id = derive_id(&spki_der);
@@ -244,6 +276,52 @@ impl DeviceIdentity {
             pin,
             device_id,
         })
+    }
+
+    /// Load or atomically create a persistent identity key (`key.pkcs8`) inside `parent/subdir`.
+    ///
+    /// Enforces directory-relative `O_NOFOLLOW | O_CLOEXEC`, owner UID match, mode `0700` on
+    /// `subdir`, mode `0600` regular file on `key.pkcs8`, and atomic temp-file + `fsync` +
+    /// `renameat` + directory `fsync` writes (spec §2.4 / `src/control.rs` pattern).
+    pub fn load_or_create_secure(parent: &Path, subdir: &str, key_name: &str) -> Result<Self> {
+        let dir_fd = ensure_owner_dir_nofollow(parent, subdir)?;
+        match openat(
+            &dir_fd,
+            key_name,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let st = fstat(&fd).with_context(|| format!("fstat {key_name}"))?;
+                let uid = current_uid();
+                ensure!(
+                    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                        && st.st_uid == uid
+                        && (st.st_mode & 0o077) == 0,
+                    "{key_name} must be a regular owner-only (0600) file owned by uid {uid}"
+                );
+                let mut bytes = Vec::new();
+                // SAFETY: `fd` is a freshly opened owned descriptor transferred to `File`.
+                let file = unsafe { File::from_raw_fd(into_raw_fd(fd)) };
+                file.take(MAX_KEY_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .with_context(|| format!("read {key_name}"))?;
+                ensure!(
+                    bytes.len() as u64 <= MAX_KEY_BYTES,
+                    "{key_name} exceeds maximum allowed key size"
+                );
+                Self::from_pkcs8_der(&bytes)
+            }
+            Err(Errno::ENOENT) => {
+                let id = Self::generate()?;
+                write_file_atomic_nofollow(&dir_fd, key_name, &id.pkcs8_der)?;
+                Ok(id)
+            }
+            Err(Errno::ELOOP) => {
+                anyhow::bail!("{key_name} must not be a symlink");
+            }
+            Err(err) => Err(err).with_context(|| format!("open {key_name}")),
+        }
     }
 
     pub fn certified_key(&self) -> Result<Arc<CertifiedKey>> {
@@ -261,7 +339,109 @@ impl DeviceIdentity {
     }
 }
 
-/// Custom `ServerCertVerifier`: pinned 91-byte P-256 SPKI + TLS 1.3 `ECDSA_NISTP256_SHA256` only.
+fn spki_from_keypair(key_pair: &EcdsaKeyPair) -> Result<[u8; SPKI_P256_LEN]> {
+    let pub_bytes = key_pair.public_key().as_ref();
+    ensure!(
+        pub_bytes.len() == 65 && pub_bytes[0] == 0x04,
+        "expected 65-byte uncompressed P-256 public key"
+    );
+    let mut spki_der = [0u8; SPKI_P256_LEN];
+    spki_der[..SPKI_P256_PREFIX.len()].copy_from_slice(&SPKI_P256_PREFIX);
+    spki_der[SPKI_P256_PREFIX.len()..].copy_from_slice(pub_bytes);
+    Ok(spki_der)
+}
+
+fn current_uid() -> libc::uid_t {
+    // SAFETY: `getuid` takes no arguments and has no memory side effects.
+    unsafe { libc::getuid() }
+}
+
+fn into_raw_fd(fd: OwnedFd) -> std::os::fd::RawFd {
+    use std::os::fd::IntoRawFd;
+    fd.into_raw_fd()
+}
+
+fn ensure_owner_dir_nofollow(parent: &Path, subdir: &str) -> Result<OwnedFd> {
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create parent dir {}", parent.display()))?;
+    let parent_fd = open(
+        parent,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("open parent dir {}", parent.display()))?;
+    match mkdirat(&parent_fd, subdir, Mode::from_bits_truncate(0o700)) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(err) => return Err(err).with_context(|| format!("mkdirat {subdir}")),
+    }
+    let dir_fd = openat(
+        &parent_fd,
+        subdir,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| match err {
+        Errno::ELOOP => anyhow!("{subdir} must not be a symlink"),
+        other => anyhow!("openat {subdir}: {other}"),
+    })?;
+    let st = fstat(&dir_fd).with_context(|| format!("fstat {subdir}"))?;
+    let uid = current_uid();
+    ensure!(
+        (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+            && st.st_uid == uid
+            && (st.st_mode & 0o077) == 0,
+        "{subdir} must be an owner-only (0700) directory owned by uid {uid}"
+    );
+    Ok(dir_fd)
+}
+
+fn write_file_atomic_nofollow(dir_fd: &OwnedFd, file_name: &str, data: &[u8]) -> Result<()> {
+    let mut suffix = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut suffix)
+        .map_err(|_| anyhow!("random temp suffix"))?;
+    let tmp_name = format!(".{file_name}.{}.tmp", hex_lower(&suffix));
+    let fd = openat(
+        dir_fd,
+        tmp_name.as_str(),
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .with_context(|| format!("create temp key file {tmp_name}"))?;
+    // SAFETY: `fd` is a freshly opened owned descriptor transferred to `File`.
+    let mut file = unsafe { File::from_raw_fd(into_raw_fd(fd)) };
+    let write_res = (|| -> Result<()> {
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = nix::unistd::unlinkat(
+            dir_fd,
+            tmp_name.as_str(),
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        );
+        return Err(err);
+    }
+    drop(file);
+
+    if let Err(err) = renameat(dir_fd, tmp_name.as_str(), dir_fd, file_name) {
+        let _ = nix::unistd::unlinkat(
+            dir_fd,
+            tmp_name.as_str(),
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        );
+        return Err(err).with_context(|| format!("renameat {tmp_name} -> {file_name}"));
+    }
+    // fsync directory for rename durability.
+    // SAFETY: `fsync` on a valid open directory fd is safe.
+    if unsafe { libc::fsync(dir_fd.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("fsync identity directory");
+    }
+    Ok(())
+}
+
+/// Custom `ServerCertVerifier`: exact leaf 91-byte P-256 SPKI + TLS 1.3 `ECDSA_NISTP256_SHA256` only.
 #[derive(Debug)]
 pub struct PinnedSpkiServerVerifier {
     expected_pin: SpkiPin,
@@ -281,11 +461,16 @@ impl ServerCertVerifier for PinnedSpkiServerVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
+        intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, TlsError> {
+        if !intermediates.is_empty() {
+            return Err(TlsError::InvalidCertificate(
+                rustls::CertificateError::BadEncoding,
+            ));
+        }
         let spki = extract_p256_spki_der(end_entity.as_ref())
             .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
         let actual = spki_sha256(&spki);
@@ -332,21 +517,31 @@ impl ServerCertVerifier for PinnedSpkiServerVerifier {
     }
 }
 
-/// Custom `ResolvesClientCert` that tracks whether the peer actually requested client auth.
+/// Outcome flags recorded by [`TrackingClientCertResolver`] for a single TLS handshake.
+#[derive(Debug, Default)]
+pub struct ClientAuthState {
+    /// True if the server sent a `CertificateRequest` during the handshake.
+    pub requested: AtomicBool,
+    /// True if `ECDSA_NISTP256_SHA256` was offered and the local key satisfied the request.
+    pub satisfied: AtomicBool,
+}
+
+/// Custom `ResolvesClientCert` tracking whether the server requested client auth and whether
+/// P-256 signing satisfied it. Single-use per connection.
 #[derive(Debug)]
 pub struct TrackingClientCertResolver {
     key: Arc<CertifiedKey>,
-    requested: Arc<AtomicBool>,
+    state: Arc<ClientAuthState>,
 }
 
 impl TrackingClientCertResolver {
-    pub fn new(key: Arc<CertifiedKey>) -> (Arc<Self>, Arc<AtomicBool>) {
-        let requested = Arc::new(AtomicBool::new(false));
+    pub fn new(key: Arc<CertifiedKey>) -> (Arc<Self>, Arc<ClientAuthState>) {
+        let state = Arc::new(ClientAuthState::default());
         let resolver = Arc::new(Self {
             key,
-            requested: Arc::clone(&requested),
+            state: Arc::clone(&state),
         });
-        (resolver, requested)
+        (resolver, state)
     }
 }
 
@@ -356,13 +551,14 @@ impl ResolvesClientCert for TrackingClientCertResolver {
         _root_hint_subjects: &[&[u8]],
         sigschemes: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
+        self.state.requested.store(true, Ordering::Release);
         if !sigschemes.contains(&SignatureScheme::ECDSA_NISTP256_SHA256) {
             return None;
         }
         self.key
             .key
             .choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])?;
-        self.requested.store(true, Ordering::Release);
+        self.state.satisfied.store(true, Ordering::Release);
         Some(Arc::clone(&self.key))
     }
 
@@ -371,7 +567,7 @@ impl ResolvesClientCert for TrackingClientCertResolver {
     }
 }
 
-/// Custom `ClientCertVerifier` enforcing pinned 91-byte P-256 SPKI + TLS 1.3 `ECDSA_NISTP256_SHA256` only.
+/// Custom `ClientCertVerifier` enforcing exact leaf 91-byte P-256 SPKI + TLS 1.3 `ECDSA_NISTP256_SHA256` only.
 #[derive(Debug)]
 pub struct PinnedSpkiClientVerifier {
     expected_pins: Vec<SpkiPin>,
@@ -395,9 +591,14 @@ impl ClientCertVerifier for PinnedSpkiClientVerifier {
     fn verify_client_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
+        intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> std::result::Result<ClientCertVerified, TlsError> {
+        if !intermediates.is_empty() {
+            return Err(TlsError::InvalidCertificate(
+                rustls::CertificateError::BadEncoding,
+            ));
+        }
         let spki = extract_p256_spki_der(end_entity.as_ref())
             .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
         let actual = spki_sha256(&spki);
@@ -457,14 +658,18 @@ pub struct VerifiedPeerInfo {
     pub peer_id: String,
 }
 
-/// Build a strict TLS 1.3 mTLS `ClientConfig` (pinned SPKI, `enable_sni = false`, no resumption).
+/// Build a single-use TLS 1.3 mTLS `ClientConfig` (pinned SPKI, `enable_sni = false`, no resumption).
+///
+/// **Single-use invariant:** the returned [`ClientAuthState`] is bound to this config; callers MUST
+/// construct a fresh config per dial (or use [`dial_mtls`]) so `requested`/`satisfied` flags never
+/// carry over across connections.
 pub fn build_mtls_client_config(
     local: &DeviceIdentity,
     expected_server_pin: SpkiPin,
     alpn: &[u8],
-) -> Result<(ClientConfig, Arc<AtomicBool>)> {
+) -> Result<(ClientConfig, Arc<ClientAuthState>)> {
     let certified = local.certified_key()?;
-    let (resolver, client_auth_requested) = TrackingClientCertResolver::new(certified);
+    let (resolver, auth_state) = TrackingClientCertResolver::new(certified);
     let verifier = Arc::new(PinnedSpkiServerVerifier::new(expected_server_pin));
     let mut config = ClientConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -477,7 +682,7 @@ pub fn build_mtls_client_config(
     if !alpn.is_empty() {
         config.alpn_protocols = vec![alpn.to_vec()];
     }
-    Ok((config, client_auth_requested))
+    Ok((config, auth_state))
 }
 
 /// Dial an mTLS peer with strict post-handshake ALPN & client-auth verification.
@@ -488,8 +693,8 @@ pub async fn dial_mtls(
     expected_alpn: &[u8],
     timeout: Duration,
 ) -> Result<(ClientTlsStream<TcpStream>, VerifiedPeerInfo)> {
-    let (config, client_auth_requested) =
-        build_mtls_client_config(local, expected_server_pin, expected_alpn)?;
+    ensure!(!expected_alpn.is_empty(), "ALPN protocol must not be empty");
+    let (config, auth_state) = build_mtls_client_config(local, expected_server_pin, expected_alpn)?;
     let connector = TlsConnector::from(Arc::new(config));
     // SNI is disabled (`enable_sni = false`), so this placeholder name is never sent on the wire.
     let server_name = ServerName::try_from("sidecarchy.invalid")
@@ -513,8 +718,12 @@ pub async fn dial_mtls(
             conn.alpn_protocol().map(String::from_utf8_lossy)
         );
         ensure!(
-            client_auth_requested.load(Ordering::Acquire),
+            auth_state.requested.load(Ordering::Acquire),
             "peer did not request mutual TLS client authentication"
+        );
+        ensure!(
+            auth_state.satisfied.load(Ordering::Acquire),
+            "peer requested client authentication without supporting ECDSA_NISTP256_SHA256"
         );
         let peer_certs = conn
             .peer_certificates()
@@ -557,30 +766,77 @@ pub async fn dial_mtls_streaming(
     .await
 }
 
-/// Build a strict TLS 1.3 mTLS `TlsAcceptor` (for loopback & cross-language interop tests).
-pub fn build_mtls_server_acceptor(
-    local: &DeviceIdentity,
-    allowed_client_pins: Vec<SpkiPin>,
-    alpn: &[u8],
-) -> Result<TlsAcceptor> {
-    let verifier = Arc::new(PinnedSpkiClientVerifier::new(allowed_client_pins));
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(local.pkcs8_der.clone()));
-    let mut config = ServerConfig::builder_with_provider(ring_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .context("configure TLS 1.3 server")?
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(vec![CertificateDer::from(local.cert_der.clone())], key)
-        .context("configure server certificate")?;
-    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-    config.send_tls13_tickets = 0;
-    if !alpn.is_empty() {
-        config.alpn_protocols = vec![alpn.to_vec()];
+/// Strict TLS 1.3 mTLS server acceptor that enforces mandatory negotiated ALPN post-handshake.
+#[derive(Clone)]
+pub struct MtlsServerAcceptor {
+    inner: TlsAcceptor,
+    expected_alpn: Vec<u8>,
+}
+
+impl MtlsServerAcceptor {
+    pub fn new(
+        local: &DeviceIdentity,
+        allowed_client_pins: Vec<SpkiPin>,
+        expected_alpn: &[u8],
+    ) -> Result<Self> {
+        ensure!(!expected_alpn.is_empty(), "ALPN protocol must not be empty");
+        let verifier = Arc::new(PinnedSpkiClientVerifier::new(allowed_client_pins));
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(local.pkcs8_der.clone()));
+        let mut config = ServerConfig::builder_with_provider(ring_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .context("configure TLS 1.3 server")?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![CertificateDer::from(local.cert_der.clone())], key)
+            .context("configure server certificate")?;
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        config.alpn_protocols = vec![expected_alpn.to_vec()];
+        Ok(Self {
+            inner: TlsAcceptor::from(Arc::new(config)),
+            expected_alpn: expected_alpn.to_vec(),
+        })
     }
-    Ok(TlsAcceptor::from(Arc::new(config)))
+
+    /// Accept a TLS 1.3 mTLS connection and enforce exact negotiated ALPN (absent or mismatched ALPN fails closed).
+    pub async fn accept(
+        &self,
+        tcp: TcpStream,
+    ) -> Result<(ServerTlsStream<TcpStream>, VerifiedPeerInfo)> {
+        let tls = self
+            .inner
+            .accept(tcp)
+            .await
+            .context("server TLS 1.3 mTLS handshake failed")?;
+        let (_, conn) = tls.get_ref();
+        ensure!(
+            conn.alpn_protocol() == Some(self.expected_alpn.as_slice()),
+            "server negotiated ALPN mismatch: expected {:?}, got {:?}",
+            String::from_utf8_lossy(&self.expected_alpn),
+            conn.alpn_protocol().map(String::from_utf8_lossy)
+        );
+        let peer_certs = conn
+            .peer_certificates()
+            .context("missing client certificate after handshake")?;
+        let leaf = peer_certs
+            .first()
+            .context("empty client certificate chain")?;
+        let spki = extract_p256_spki_der(leaf.as_ref())?;
+        let peer_pin = spki_sha256(&spki);
+        let peer_id = derive_id(&spki);
+        Ok((
+            tls,
+            VerifiedPeerInfo {
+                alpn: self.expected_alpn.clone(),
+                peer_pin,
+                peer_id,
+            },
+        ))
+    }
 }
 
 #[allow(deprecated)]
 fn ring_provider() -> Arc<CryptoProvider> {
+    // Phase 0 uses `ring` (zero native C/CMake build deps); evaluate `aws-lc-rs` + X25519MLKEM768 before Phase 1.
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
@@ -617,20 +873,13 @@ fn build_self_signed_p256_x509_v3(
     ]);
 
     // 6. extensions: [3] EXPLICIT SEQUENCE { BasicConstraints, KeyUsage, EKU, SAN }
-    // BasicConstraints (2.5.29.19), critical = TRUE, value = SEQUENCE {} (cA=FALSE)
     let ext_bc = der_extension(&[0x55, 0x1d, 0x13], true, &der_sequence(&[]));
-
-    // KeyUsage (2.5.29.15), critical = TRUE, value = BIT STRING (7 unused bits, 0x80 digitalSignature)
     let ext_ku = der_extension(&[0x55, 0x1d, 0x0f], true, &der_tlv(0x03, &[0x07, 0x80]));
-
-    // ExtendedKeyUsage (2.5.29.37), non-critical, serverAuth + clientAuth
     let eku_val = der_sequence(&[
-        der_oid(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]), // 1.3.6.1.5.5.7.3.1
-        der_oid(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]), // 1.3.6.1.5.5.7.3.2
+        der_oid(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]),
+        der_oid(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]),
     ]);
     let ext_eku = der_extension(&[0x55, 0x1d, 0x25], false, &eku_val);
-
-    // SubjectAltName (2.5.29.17), non-critical, [2] IMPLICIT IA5String "<device_id>.sidecarchy.local"
     let san_dns = format!("{device_id}.sidecarchy.local");
     let san_val = der_sequence(&[der_tlv(0x82, san_dns.as_bytes())]);
     let ext_san = der_extension(&[0x55, 0x1d, 0x11], false, &san_val);
@@ -653,7 +902,7 @@ fn build_self_signed_p256_x509_v3(
         .sign(&rng, &tbs)
         .map_err(|_| anyhow!("sign X.509 tbsCertificate"))?;
     let mut sig_bits = Vec::with_capacity(1 + sig.as_ref().len());
-    sig_bits.push(0x00); // 0 unused bits
+    sig_bits.push(0x00);
     sig_bits.extend_from_slice(sig.as_ref());
     let sig_bit_string = der_tlv(0x03, &sig_bits);
 
@@ -674,6 +923,9 @@ fn der_oid(body: &[u8]) -> Vec<u8> {
 }
 
 fn der_positive_integer(bytes: &[u8]) -> Vec<u8> {
+    if bytes.is_empty() {
+        return der_tlv(0x02, &[0x00]);
+    }
     let mut start = 0;
     while start + 1 < bytes.len() && bytes[start] == 0 {
         start += 1;

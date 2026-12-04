@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::net::SocketAddr;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,22 +10,25 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use opendisplay_hypr::transport::mtls::{
-    ALPN_STREAMING, DeviceIdentity, PinnedSpkiClientVerifier, SPKI_P256_LEN, SPKI_P256_PREFIX,
-    SpkiPin, build_mtls_client_config, build_mtls_server_acceptor, derive_id, dial_mtls,
-    dial_mtls_streaming, extract_p256_spki_der, pair_tag, spki_sha256,
+    ALPN_STREAMING, DeviceIdentity, MtlsServerAcceptor, PinnedSpkiClientVerifier, SPKI_P256_LEN,
+    SPKI_P256_PREFIX, SpkiPin, build_mtls_client_config, derive_id, dial_mtls, dial_mtls_streaming,
+    extract_p256_spki_der, pair_tag, spki_sha256,
 };
 use opendisplay_hypr::wire::{
     Channel, LengthLimits, Outbound, classify, encode_control, encode_frame, parse_inbound,
     read_frame, strip_telemetry, walk_nal_types, write_frame,
 };
 use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
-use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::{CertificateError, Error as TlsError, HandshakeKind, ServerConfig};
 use serde_json::Value;
-use tokio::io::{AsyncWriteExt, split};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, split};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use x509_parser::prelude::{FromDer, X509Certificate, X509Version};
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn load_vectors() -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -53,6 +57,21 @@ fn identity_from_vector(v: &Value) -> DeviceIdentity {
     DeviceIdentity::from_cert_and_pkcs8_der(cert_der, pkcs8_der).unwrap()
 }
 
+fn find_tls_error(err: &anyhow::Error) -> Option<&TlsError> {
+    for cause in err.chain() {
+        if let Some(tls) = cause.downcast_ref::<TlsError>() {
+            return Some(tls);
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && let Some(tls) = inner.downcast_ref::<TlsError>()
+        {
+            return Some(tls);
+        }
+    }
+    None
+}
+
 #[test]
 fn shared_phase0_vectors_match_byte_for_byte() {
     let doc = load_vectors();
@@ -73,6 +92,20 @@ fn shared_phase0_vectors_match_byte_for_byte() {
             spki.as_slice(),
             decode_hex(entry["spki_der_hex"].as_str().unwrap()).as_slice()
         );
+        assert_eq!(
+            &spki[SPKI_P256_PREFIX.len()..],
+            decode_hex(entry["raw_public_key_sec1_hex"].as_str().unwrap()).as_slice()
+        );
+
+        let (_, parsed) = X509Certificate::from_der(&cert_der).unwrap();
+        let serial_hex = format!("{:032x}", parsed.serial);
+        assert_eq!(serial_hex, entry["serial_hex"].as_str().unwrap());
+        let san = parsed.subject_alternative_name().unwrap().unwrap();
+        let expected_san = entry["san_dns"].as_str().unwrap();
+        assert!(san.value.general_names.iter().any(|n| match n {
+            x509_parser::extensions::GeneralName::DNSName(d) => *d == expected_san,
+            _ => false,
+        }));
 
         let pin = spki_sha256(&spki);
         assert_eq!(pin.to_hex(), entry["spki_sha256_hex"].as_str().unwrap());
@@ -97,6 +130,15 @@ fn shared_phase0_vectors_match_byte_for_byte() {
         assert_eq!(rebuilt.device_id, entry["derived_id"].as_str().unwrap());
     }
 
+    // Verified constructor must reject mismatched cert/key pairs.
+    let sender = identity_from_vector(&doc["identities"]["sender"]);
+    let rogue = identity_from_vector(&doc["identities"]["rogue"]);
+    assert!(
+        DeviceIdentity::from_cert_and_pkcs8_der(sender.cert_der.clone(), rogue.pkcs8_der.clone())
+            .is_err(),
+        "from_cert_and_pkcs8_der must reject mismatched cert and private key"
+    );
+
     for item in doc["pairing_tags"].as_array().unwrap() {
         let tok: [u8; 16] = decode_hex(item["tok_bytes_hex"].as_str().unwrap())
             .try_into()
@@ -104,7 +146,6 @@ fn shared_phase0_vectors_match_byte_for_byte() {
         assert_eq!(pair_tag(&tok), item["pair_tag_hex"].as_str().unwrap());
     }
 
-    // Wire pv-3 framing, demux, and Annex B vectors
     let welcome = &doc["wire_pv3"]["welcome"];
     let welcome_bytes = welcome["payload_utf8"].as_str().unwrap().as_bytes();
     assert_eq!(
@@ -142,24 +183,33 @@ fn generated_x509_v3_profile_matches_rfc5280_and_rustls_webpki() {
     let (rem, cert) = X509Certificate::from_der(&id.cert_der).expect("parse DER");
     assert!(rem.is_empty());
     assert_eq!(cert.version(), X509Version::V3);
+
+    // Positive 16-byte serial number.
+    let serial_bytes = cert.raw_serial();
+    assert_eq!(serial_bytes.len(), 16);
+    assert_eq!(serial_bytes[0] & 0x80, 0, "serial must be positive");
+    assert!(serial_bytes.iter().any(|&b| b != 0), "serial non-zero");
+
+    // Signature algorithm is ecdsa-with-SHA256 (1.2.840.10045.4.3.2) with no parameters.
+    assert_eq!(
+        cert.signature_algorithm.algorithm.to_id_string(),
+        "1.2.840.10045.4.3.2"
+    );
+    assert!(cert.signature_algorithm.parameters.is_none());
+
+    // Self-issued (issuer == subject) with CN=sidecarchy.
+    assert_eq!(cert.issuer(), cert.subject());
+    assert_eq!(cert.subject().to_string(), "CN=sidecarchy");
+
     // Self-signature must verify cryptographically via ring ECDSA P-256 SHA-256.
     let raw_pub = &id.spki_der[SPKI_P256_PREFIX.len()..];
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, raw_pub)
         .verify(cert.tbs_certificate.as_ref(), cert.signature_value.as_ref())
         .expect("self-signed ECDSA signature valid");
 
-    // Verify notBefore is UTCTime 250101000000Z and notAfter is GeneralizedTime 99991231235959Z.
-    assert_eq!(
-        cert.validity().not_before.to_datetime().year(),
-        2025,
-        "notBefore year"
-    );
-    assert_eq!(
-        cert.validity().not_after.to_datetime().year(),
-        9999,
-        "notAfter no-expiration sentinel year"
-    );
-    // Confirm raw DER tags: 0x17 for UTCTime "250101000000Z" and 0x18 for GeneralizedTime "99991231235959Z".
+    // Verify raw ASN.1 time tags: UTCTime 250101000000Z and GeneralizedTime 99991231235959Z.
+    assert_eq!(cert.validity().not_before.to_datetime().year(), 2025);
+    assert_eq!(cert.validity().not_after.to_datetime().year(), 9999);
     assert!(
         id.cert_der
             .windows(15)
@@ -173,33 +223,87 @@ fn generated_x509_v3_profile_matches_rfc5280_and_rustls_webpki() {
         "notAfter must be ASN.1 GeneralizedTime 99991231235959Z"
     );
 
-    let bc = cert
-        .basic_constraints()
-        .expect("BasicConstraints")
-        .expect("present");
+    let bc = cert.basic_constraints().unwrap().unwrap();
     assert!(bc.critical);
     assert!(!bc.value.ca);
 
-    let ku = cert.key_usage().expect("KeyUsage").expect("present");
+    let ku = cert.key_usage().unwrap().unwrap();
     assert!(ku.critical);
     assert!(ku.value.digital_signature());
 
-    let eku = cert
-        .extended_key_usage()
-        .expect("ExtendedKeyUsage")
-        .expect("present");
+    let eku = cert.extended_key_usage().unwrap().unwrap();
+    assert!(!eku.critical);
     assert!(eku.value.server_auth);
     assert!(eku.value.client_auth);
 
-    let san = cert
-        .subject_alternative_name()
-        .expect("SAN")
-        .expect("present");
+    let san = cert.subject_alternative_name().unwrap().unwrap();
+    assert!(!san.critical);
     let expected_dns = format!("{}.sidecarchy.local", id.device_id);
     assert!(san.value.general_names.iter().any(|n| match n {
         x509_parser::extensions::GeneralName::DNSName(d) => *d == expected_dns,
         _ => false,
     }));
+}
+
+#[test]
+fn secure_key_storage_rejects_symlinks_and_world_readable_modes() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Fresh atomic creation + reload yields identical identity with strict modes.
+    let created = DeviceIdentity::load_or_create_secure(tmp.path(), "id-ok", "key.pkcs8").unwrap();
+    let reloaded = DeviceIdentity::load_or_create_secure(tmp.path(), "id-ok", "key.pkcs8").unwrap();
+    assert_eq!(created.pin, reloaded.pin);
+    assert_eq!(created.device_id, reloaded.device_id);
+    let key_path = tmp.path().join("id-ok").join("key.pkcs8");
+    assert_eq!(
+        fs::symlink_metadata(&key_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // 2. Key file with 0644 permissions is rejected.
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        DeviceIdentity::load_or_create_secure(tmp.path(), "id-ok", "key.pkcs8").is_err(),
+        "0644 private key must be rejected"
+    );
+
+    // 3. Symlinked key file is rejected (O_NOFOLLOW).
+    let target = tmp.path().join("real.pkcs8");
+    fs::write(&target, &created.pkcs8_der).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let sym_dir = tmp.path().join("id-symkey");
+    fs::create_dir(&sym_dir).unwrap();
+    fs::set_permissions(&sym_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&target, sym_dir.join("key.pkcs8")).unwrap();
+    assert!(
+        DeviceIdentity::load_or_create_secure(tmp.path(), "id-symkey", "key.pkcs8").is_err(),
+        "symlinked private key must be rejected"
+    );
+
+    // 4. Symlinked identity directory is rejected (O_NOFOLLOW).
+    let real_dir = tmp.path().join("real-dir");
+    fs::create_dir(&real_dir).unwrap();
+    fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&real_dir, tmp.path().join("id-symdir")).unwrap();
+    assert!(
+        DeviceIdentity::load_or_create_secure(tmp.path(), "id-symdir", "key.pkcs8").is_err(),
+        "symlinked identity directory must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn rejects_empty_alpn_arguments_up_front() {
+    let id = DeviceIdentity::generate().unwrap();
+    assert!(MtlsServerAcceptor::new(&id, vec![id.pin], b"").is_err());
+    let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let err = dial_mtls(addr, &id, id.pin, b"", Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("ALPN protocol must not be empty"));
 }
 
 async fn spawn_mtls_server(
@@ -208,40 +312,36 @@ async fn spawn_mtls_server(
     alpn: &'static [u8],
 ) -> (
     SocketAddr,
-    tokio::task::JoinHandle<anyhow::Result<(Option<String>, Option<Vec<u8>>)>>,
+    tokio::task::JoinHandle<anyhow::Result<(Option<String>, Vec<u8>)>>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let acceptor = build_mtls_server_acceptor(&server_id, allowed_client_pins, alpn).unwrap();
+    let acceptor = MtlsServerAcceptor::new(&server_id, allowed_client_pins, alpn).unwrap();
 
     let handle = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await?;
-        let mut tls = acceptor.accept(tcp).await?;
-        let (_, conn) = tls.get_ref();
-        let sni = conn.server_name().map(str::to_owned);
-        let negotiated_alpn = conn.alpn_protocol().map(|a| a.to_vec());
+        tokio::time::timeout(TEST_TIMEOUT, async move {
+            let (tcp, _) = listener.accept().await?;
+            let (mut tls, peer) = acceptor.accept(tcp).await?;
+            let sni = tls.get_ref().1.server_name().map(str::to_owned);
 
-        // Require exact ALPN on server side too.
-        anyhow::ensure!(
-            negotiated_alpn.as_deref() == Some(alpn),
-            "server negotiated ALPN mismatch"
-        );
+            let hello = serde_json::json!({
+                "type": "hello",
+                "pixelsWide": 2732,
+                "pixelsHigh": 2048,
+                "scale": 2.0,
+                "device": "iPad",
+                "id": server_id.device_id,
+                "pv": 3,
+            });
+            write_frame(&mut tls, hello.to_string().as_bytes()).await?;
+            tls.flush().await?;
 
-        let hello = serde_json::json!({
-            "type": "hello",
-            "pixelsWide": 2732,
-            "pixelsHigh": 2048,
-            "scale": 2.0,
-            "device": "iPad",
-            "id": server_id.device_id,
-            "pv": 3,
-        });
-        write_frame(&mut tls, hello.to_string().as_bytes()).await?;
-        tls.flush().await?;
-
-        let frame = read_frame(&mut tls, LengthLimits::sender_to_receiver()).await?;
-        assert!(frame.starts_with(b"{\"type\":\"welcome\""));
-        Ok((sni, negotiated_alpn))
+            let frame = read_frame(&mut tls, LengthLimits::sender_to_receiver()).await?;
+            assert!(frame.starts_with(b"{\"type\":\"welcome\""));
+            Ok((sni, peer.alpn))
+        })
+        .await
+        .expect("server test task timed out")
     });
     (addr, handle)
 }
@@ -280,7 +380,7 @@ async fn positive_mtls_handshake_verifies_sni_disabled_alpn_and_framing() {
 
     let (sni, alpn) = server_task.await.unwrap().expect("server accepted cleanly");
     assert_eq!(sni, None, "enable_sni = false must not transmit SNI");
-    assert_eq!(alpn.as_deref(), Some(ALPN_STREAMING));
+    assert_eq!(alpn, ALPN_STREAMING);
 }
 
 #[tokio::test]
@@ -306,7 +406,7 @@ async fn generated_identities_complete_mtls_handshake() {
 }
 
 #[tokio::test]
-async fn rejects_wrong_server_spki_pin() {
+async fn rejects_wrong_server_spki_pin_with_unknown_issuer() {
     let doc = load_vectors();
     let sender = identity_from_vector(&doc["identities"]["sender"]);
     let receiver = identity_from_vector(&doc["identities"]["receiver"]);
@@ -315,36 +415,46 @@ async fn rejects_wrong_server_spki_pin() {
     let (addr, _server) =
         spawn_mtls_server(receiver.clone(), vec![sender.pin], ALPN_STREAMING).await;
 
-    // Client expects rogue's pin, server presents receiver's cert -> rejected.
     let err = dial_mtls_streaming(addr, &sender, rogue.pin)
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("TLS 1.3 mTLS handshake failed"));
+    assert!(
+        matches!(
+            find_tls_error(&err),
+            Some(TlsError::InvalidCertificate(
+                CertificateError::UnknownIssuer
+            ))
+        ),
+        "expected InvalidCertificate(UnknownIssuer), got: {err:#}"
+    );
 }
 
 #[tokio::test]
-async fn rejects_wrong_client_spki_pin() {
+async fn rejects_wrong_client_spki_pin_with_unknown_issuer() {
     let doc = load_vectors();
     let sender = identity_from_vector(&doc["identities"]["sender"]);
     let receiver = identity_from_vector(&doc["identities"]["receiver"]);
     let rogue = identity_from_vector(&doc["identities"]["rogue"]);
 
-    // Server authorizes only sender, but rogue dials.
     let (addr, server_task) =
         spawn_mtls_server(receiver.clone(), vec![sender.pin], ALPN_STREAMING).await;
 
     let client_res = dial_mtls_streaming(addr, &rogue, receiver.pin).await;
-    let server_res = server_task.await.unwrap();
+    let server_err = server_task.await.unwrap().unwrap_err();
     assert!(
-        server_res.is_err(),
-        "server must reject unauthorized client SPKI"
+        matches!(
+            find_tls_error(&server_err),
+            Some(TlsError::InvalidCertificate(
+                CertificateError::UnknownIssuer
+            ))
+        ),
+        "expected server InvalidCertificate(UnknownIssuer), got: {server_err:#}"
     );
-    // In TLS 1.3, client may see alert during connect or on first read; ensure either connect or read fails.
     if let Ok((mut stream, _)) = client_res {
-        let read_res = read_frame(&mut stream, LengthLimits::receiver_to_sender()).await;
         assert!(
-            read_res.is_err(),
-            "connection must close on rejected client"
+            read_frame(&mut stream, LengthLimits::receiver_to_sender())
+                .await
+                .is_err()
         );
     }
 }
@@ -356,15 +466,14 @@ async fn rejects_valid_pinned_server_cert_with_wrong_private_key() {
     let receiver = identity_from_vector(&doc["identities"]["receiver"]);
     let rogue = identity_from_vector(&doc["identities"]["rogue"]);
 
-    // Forged server presents receiver's exact pinned cert DER, but signs TLS 1.3 CertificateVerify with rogue's private key!
-    let forged_server =
-        DeviceIdentity::from_cert_and_pkcs8_der(receiver.cert_der.clone(), rogue.pkcs8_der.clone())
-            .unwrap();
+    let forged_server = DeviceIdentity::from_cert_and_pkcs8_der_unchecked(
+        receiver.cert_der.clone(),
+        rogue.pkcs8_der.clone(),
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    // Note: rustls `with_single_cert` checks cert/key consistency on server construction unless
-    // we provide a custom `ResolvesServerCert` returning the mismatched CertifiedKey.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let rogue_signing_key = provider
@@ -399,17 +508,23 @@ async fn rejects_valid_pinned_server_cert_with_wrong_private_key() {
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
 
     tokio::spawn(async move {
-        if let Ok((tcp, _)) = listener.accept().await {
-            let _ = acceptor.accept(tcp).await;
-        }
+        let _ = tokio::time::timeout(TEST_TIMEOUT, async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = acceptor.accept(tcp).await;
+            }
+        })
+        .await;
     });
 
     let err = dial_mtls_streaming(addr, &sender, receiver.pin)
         .await
         .unwrap_err();
     assert!(
-        format!("{err:#}").contains("TLS 1.3 mTLS handshake failed"),
-        "client must reject valid pinned cert signed by wrong private key: {err:#}"
+        matches!(
+            find_tls_error(&err),
+            Some(TlsError::InvalidCertificate(CertificateError::BadSignature))
+        ),
+        "expected InvalidCertificate(BadSignature), got: {err:#}"
     );
 }
 
@@ -420,19 +535,23 @@ async fn rejects_valid_pinned_client_cert_with_wrong_private_key() {
     let receiver = identity_from_vector(&doc["identities"]["receiver"]);
     let rogue = identity_from_vector(&doc["identities"]["rogue"]);
 
-    // Forged client presents sender's exact pinned cert DER, but signs TLS 1.3 CertificateVerify with rogue's private key!
-    let forged_client =
-        DeviceIdentity::from_cert_and_pkcs8_der(sender.cert_der.clone(), rogue.pkcs8_der.clone())
-            .unwrap();
+    let forged_client = DeviceIdentity::from_cert_and_pkcs8_der_unchecked(
+        sender.cert_der.clone(),
+        rogue.pkcs8_der.clone(),
+    )
+    .unwrap();
 
     let (addr, server_task) =
         spawn_mtls_server(receiver.clone(), vec![sender.pin], ALPN_STREAMING).await;
 
     let client_res = dial_mtls_streaming(addr, &forged_client, receiver.pin).await;
-    let server_res = server_task.await.unwrap();
+    let server_err = server_task.await.unwrap().unwrap_err();
     assert!(
-        server_res.is_err(),
-        "server MUST reject valid pinned client cert signed by wrong private key"
+        matches!(
+            find_tls_error(&server_err),
+            Some(TlsError::InvalidCertificate(CertificateError::BadSignature))
+        ),
+        "expected server InvalidCertificate(BadSignature), got: {server_err:#}"
     );
     if let Ok((mut stream, _)) = client_res {
         assert!(
@@ -465,9 +584,12 @@ async fn rejects_server_that_omits_client_authentication() {
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
 
     tokio::spawn(async move {
-        if let Ok((tcp, _)) = listener.accept().await {
-            let _ = acceptor.accept(tcp).await;
-        }
+        let _ = tokio::time::timeout(TEST_TIMEOUT, async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = acceptor.accept(tcp).await;
+            }
+        })
+        .await;
     });
 
     let err = dial_mtls_streaming(addr, &sender, receiver.pin)
@@ -486,7 +608,27 @@ async fn rejects_missing_and_wrong_alpn_on_both_sides() {
     let receiver = identity_from_vector(&doc["identities"]["receiver"]);
 
     // Case 1: Server offers NO ALPN -> client rejects post-handshake.
-    let (addr_no_alpn, _) = spawn_mtls_server(receiver.clone(), vec![sender.pin], b"").await;
+    let listener_no_alpn = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_no_alpn = listener_no_alpn.local_addr().unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinnedSpkiClientVerifier::new(vec![sender.pin]));
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(receiver.pkcs8_der.clone()));
+    let cfg_no_alpn = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(vec![CertificateDer::from(receiver.cert_der.clone())], key)
+        .unwrap();
+    let acceptor_no_alpn = TlsAcceptor::from(Arc::new(cfg_no_alpn));
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(TEST_TIMEOUT, async move {
+            if let Ok((tcp, _)) = listener_no_alpn.accept().await {
+                let _ = acceptor_no_alpn.accept(tcp).await;
+            }
+        })
+        .await;
+    });
     let err = dial_mtls_streaming(addr_no_alpn, &sender, receiver.pin)
         .await
         .unwrap_err();
@@ -502,12 +644,12 @@ async fn rejects_missing_and_wrong_alpn_on_both_sides() {
         .await
         .unwrap_err();
     assert!(
-        format!("{err:#}").contains("TLS 1.3 mTLS handshake failed")
+        matches!(find_tls_error(&err), Some(TlsError::AlertReceived(_)))
             || format!("{err:#}").contains("ALPN mismatch"),
-        "unexpected error: {err:#}"
+        "unexpected wrong-ALPN error: {err:#}"
     );
 
-    // Case 3: Client omits ALPN -> server rejects post-handshake.
+    // Case 3: Client omits ALPN -> library `MtlsServerAcceptor::accept` rejects post-handshake.
     let (addr_srv, srv_task) =
         spawn_mtls_server(receiver.clone(), vec![sender.pin], ALPN_STREAMING).await;
     let (cfg, _) = build_mtls_client_config(&sender, receiver.pin, b"").unwrap();
@@ -516,9 +658,10 @@ async fn rejects_missing_and_wrong_alpn_on_both_sides() {
     let _ = connector
         .connect(ServerName::try_from("sidecarchy.invalid").unwrap(), tcp)
         .await;
+    let srv_err = srv_task.await.unwrap().unwrap_err();
     assert!(
-        srv_task.await.unwrap().is_err(),
-        "server must reject missing client ALPN"
+        format!("{srv_err:#}").contains("server negotiated ALPN mismatch"),
+        "MtlsServerAcceptor must reject missing client ALPN, got: {srv_err:#}"
     );
 }
 
@@ -528,60 +671,95 @@ async fn rejects_tls12_downgrade_attempt() {
     let sender = identity_from_vector(&doc["identities"]["sender"]);
     let receiver = identity_from_vector(&doc["identities"]["receiver"]);
 
-    // Wire-level TLS 1.2 ServerHello downgrade attempt over loopback TCP is rejected.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        if let Ok((mut tcp, _)) = listener.accept().await {
-            use tokio::io::AsyncReadExt;
-            let mut buf = [0u8; 512];
-            let _ = tcp.read(&mut buf).await;
-            let mut sh = vec![
-                0x02, 0x00, 0x00, 0x26, // Handshake: ServerHello, len 38
-                0x03, 0x03, // TLS 1.2
-            ];
-            sh.extend_from_slice(&[0x42u8; 32]);
-            sh.extend_from_slice(&[0x00, 0xc0, 0x2b, 0x00]);
-            let mut rec = vec![0x16, 0x03, 0x03, 0x00, sh.len() as u8];
-            rec.extend_from_slice(&sh);
-            let _ = tcp.write_all(&rec).await;
-            let _ = tcp.flush().await;
-        }
+        let _ = tokio::time::timeout(TEST_TIMEOUT, async move {
+            if let Ok((mut tcp, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = tcp.read(&mut buf).await;
+                let mut sh = vec![
+                    0x02, 0x00, 0x00, 0x26, // Handshake: ServerHello, len 38
+                    0x03, 0x03, // TLS 1.2
+                ];
+                sh.extend_from_slice(&[0x42u8; 32]);
+                sh.extend_from_slice(&[0x00, 0xc0, 0x2b, 0x00]);
+                let mut rec = vec![0x16, 0x03, 0x03, 0x00, sh.len() as u8];
+                rec.extend_from_slice(&sh);
+                let _ = tcp.write_all(&rec).await;
+                let _ = tcp.flush().await;
+            }
+        })
+        .await;
     });
 
     let err = dial_mtls_streaming(addr, &sender, receiver.pin)
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("TLS 1.3 mTLS handshake failed"));
+    assert!(
+        matches!(
+            find_tls_error(&err),
+            Some(TlsError::PeerIncompatible(_) | TlsError::InvalidMessage(_))
+        ),
+        "expected PeerIncompatible or InvalidMessage for TLS 1.2 downgrade, got: {err:#}"
+    );
 }
 
 #[tokio::test]
-async fn resumption_disabled_forces_fresh_handshake_on_reconnect() {
+async fn client_resumption_disabled_ignores_server_tickets_and_forces_full_handshake() {
     let doc = load_vectors();
     let sender = identity_from_vector(&doc["identities"]["sender"]);
     let receiver = identity_from_vector(&doc["identities"]["receiver"]);
 
+    // Server intentionally issues TLS 1.3 tickets and enables session storage to prove
+    // the client's `Resumption::disabled()` truly refuses resumption on reconnect.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let acceptor = build_mtls_server_acceptor(&receiver, vec![sender.pin], ALPN_STREAMING).unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinnedSpkiClientVerifier::new(vec![sender.pin]));
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(receiver.pkcs8_der.clone()));
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(vec![CertificateDer::from(receiver.cert_der.clone())], key)
+        .unwrap();
+    cfg.send_tls13_tickets = 2;
+    cfg.alpn_protocols = vec![ALPN_STREAMING.to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(cfg));
 
     let srv = tokio::spawn(async move {
-        for _ in 0..2 {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let tls = acceptor.accept(tcp).await.unwrap();
-            assert!(
-                tls.get_ref().1.peer_certificates().is_some(),
-                "fresh mutual auth must occur on every reconnect"
-            );
-            drop(tls);
-        }
+        tokio::time::timeout(TEST_TIMEOUT, async move {
+            for attempt in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                assert_eq!(
+                    tls.get_ref().1.handshake_kind(),
+                    Some(HandshakeKind::Full),
+                    "attempt {attempt} must be a Full handshake (resumption disabled)"
+                );
+                let _ = tls.write_all(b"ok").await;
+                let _ = tls.flush().await;
+                drop(tls);
+            }
+        })
+        .await
+        .expect("resumption test server timed out");
     });
 
-    for _ in 0..2 {
-        let (tls, peer) = dial_mtls_streaming(addr, &sender, receiver.pin)
+    for attempt in 0..2 {
+        let (mut tls, peer) = dial_mtls_streaming(addr, &sender, receiver.pin)
             .await
-            .expect("fresh handshake");
+            .expect("full handshake");
         assert_eq!(peer.peer_pin, receiver.pin);
+        assert_eq!(
+            tls.get_ref().1.handshake_kind(),
+            Some(HandshakeKind::Full),
+            "client attempt {attempt} must perform Full handshake"
+        );
+        let mut buf = [0u8; 2];
+        tls.read_exact(&mut buf).await.unwrap();
         drop(tls);
     }
     srv.await.unwrap();
@@ -597,10 +775,13 @@ async fn rejects_plaintext_tcp_peer() {
     let addr = listener.local_addr().unwrap();
 
     tokio::spawn(async move {
-        if let Ok((mut tcp, _)) = listener.accept().await {
-            let _ = tcp.write_all(b"\x00\x00\x00\x10{\"type\":\"hello\"}").await;
-            let _ = tcp.flush().await;
-        }
+        let _ = tokio::time::timeout(TEST_TIMEOUT, async move {
+            if let Ok((mut tcp, _)) = listener.accept().await {
+                let _ = tcp.write_all(b"\x00\x00\x00\x10{\"type\":\"hello\"}").await;
+                let _ = tcp.flush().await;
+            }
+        })
+        .await;
     });
 
     let err = dial_mtls(
@@ -612,5 +793,8 @@ async fn rejects_plaintext_tcp_peer() {
     )
     .await
     .unwrap_err();
-    assert!(format!("{err:#}").contains("TLS 1.3 mTLS handshake failed"));
+    assert!(
+        matches!(find_tls_error(&err), Some(TlsError::InvalidMessage(_))),
+        "expected InvalidMessage for plaintext TCP peer, got: {err:#}"
+    );
 }

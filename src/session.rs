@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::AsyncRead;
 
-use crate::transport::{WriterHandle, spawn_writer};
+use crate::transport::{SubmitError, WriterHandle, spawn_writer};
 use crate::wire::{
     FrameError, FrameReader, Hello, Inbound, InputEvent, LengthLimits, MIN_SUPPORTED_PEER,
     Outbound, PROTOCOL_VERSION, PingHealth, encode_control, parse_inbound,
@@ -663,8 +663,20 @@ impl Session {
                             );
                             return self.actions_to_end(actions, &writer, handler).await;
                         }
-                        Err(FrameError::Io(_)) if self.machine.config.wifi_strict_hello =>
-                            return Ok(ConnectionEnd::Finished(EndReason::TlsAuthFailed)),
+                        Err(FrameError::Io(e))
+                            if self.machine.config.wifi_strict_hello
+                                && e.get_ref()
+                                    .is_some_and(|inner| inner.is::<rustls::Error>()) =>
+                        {
+                            return Ok(ConnectionEnd::Finished(EndReason::TlsAuthFailed));
+                        }
+                        Err(FrameError::Io(_)) => {
+                            let actions = self.machine.handle(
+                                Event::Disconnected { refused: false },
+                                Instant::now(),
+                            );
+                            return self.actions_to_end(actions, &writer, handler).await;
+                        }
                         Err(e) => return Err(e.into()),
                     }
                 }
@@ -698,7 +710,32 @@ impl Session {
             match action {
                 Action::Send(msg) => {
                     let bytes = encode_control(&msg)?;
-                    writer.submit_control(bytes)?;
+                    match writer.submit_control(bytes) {
+                        Ok(()) => {}
+                        Err(SubmitError::Closed | SubmitError::Full) => {
+                            writer.close();
+                            let disconnect_actions = self
+                                .machine
+                                .handle(Event::Disconnected { refused: false }, Instant::now());
+                            for act in disconnect_actions {
+                                match act {
+                                    Action::Redial { delay } => {
+                                        return Ok(Some(ConnectionEnd::Disconnected {
+                                            redial_after: delay,
+                                        }));
+                                    }
+                                    Action::End(reason) => {
+                                        return Ok(Some(ConnectionEnd::Finished(reason)));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            return Ok(Some(ConnectionEnd::Disconnected {
+                                redial_after: self.machine.config.redial_delay,
+                            }));
+                        }
+                        Err(other) => return Err(other.into()),
+                    }
                 }
                 Action::PeerHello { hello, settled } => {
                     handler.on_peer_hello(&hello, settled);

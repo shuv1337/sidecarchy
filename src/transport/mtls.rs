@@ -750,7 +750,12 @@ pub async fn dial_mtls(
     ensure!(!expected_alpn.is_empty(), "ALPN protocol must not be empty");
     let (config, auth_state) = build_mtls_client_config(local, expected_server_pin, expected_alpn)?;
     let tcp = super::dial_timeout(addr, timeout).await?;
-    handshake(tcp, config, auth_state, expected_alpn).await
+    let (tls, verified) = handshake(tcp, config, auth_state, expected_alpn).await?;
+    ensure!(
+        verified.peer_pin.ct_eq(&expected_server_pin),
+        "post-handshake peer SPKI pin mismatch"
+    );
+    Ok((tls, verified))
 }
 
 pub(crate) async fn dial_pairing(
@@ -766,6 +771,11 @@ pub(crate) async fn dial_pairing(
 #[error("ALPN mismatch")]
 pub struct AlpnMismatch;
 
+/// Transient transport-level I/O or timeout error during TLS handshake (not a cert/pin/protocol failure).
+#[derive(Debug, thiserror::Error)]
+#[error("TLS handshake transient transport error")]
+pub struct TransientTlsError;
+
 async fn handshake(
     tcp: TcpStream,
     config: ClientConfig,
@@ -779,13 +789,25 @@ async fn handshake(
 
     tokio::time::timeout(Duration::from_secs(5), async {
         let tls = connector.connect(server_name, tcp).await.map_err(|err| {
+            let tls_err = err.get_ref().and_then(|e| e.downcast_ref::<TlsError>());
             if matches!(
-                err.get_ref().and_then(|e| e.downcast_ref::<TlsError>()),
+                tls_err,
                 Some(TlsError::AlertReceived(
                     rustls::AlertDescription::NoApplicationProtocol
                 ))
             ) {
                 anyhow::Error::new(AlpnMismatch)
+            } else if tls_err.is_none()
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::UnexpectedEof
+                )
+            {
+                anyhow::Error::new(err).context(TransientTlsError)
             } else {
                 anyhow::Error::new(err).context("TLS 1.3 mTLS handshake failed")
             }
@@ -821,7 +843,7 @@ async fn handshake(
         ))
     })
     .await
-    .context("mTLS dial timed out")?
+    .map_err(|_| anyhow::Error::new(TransientTlsError).context("mTLS dial timed out"))?
 }
 
 /// Convenience helper for dialing with default timeout.

@@ -837,6 +837,19 @@ async fn dial_once(
                 .map_err(|e| e.context(Terminal(EndReason::TlsAuthFailed)))?;
             match transport::dial_mtls_streaming(addr, &store.identity, pin).await {
                 Ok((tls, verified)) if verified.peer_id == current.id => {
+                    let ip = addr.ip();
+                    let _ = store
+                        .update(|records| {
+                            if let Some(entry) =
+                                records.receivers.iter_mut().find(|r| r.id == current.id)
+                            {
+                                entry.last_addresses.retain(|existing| *existing != ip);
+                                entry.last_addresses.insert(0, ip);
+                                entry.last_addresses.truncate(8);
+                            }
+                            Ok(())
+                        })
+                        .await;
                     return Ok((
                         Box::new(tls),
                         None,
@@ -844,7 +857,13 @@ async fn dial_once(
                     ));
                 }
                 Ok(_) => return Err(Terminal(EndReason::IdentityMismatch).into()),
-                Err(e) if e.is::<transport::DialError>() => continue,
+                Err(e)
+                    if e.is::<transport::DialError>()
+                        || e.chain()
+                            .any(|cause| cause.is::<transport::mtls::TransientTlsError>()) =>
+                {
+                    continue;
+                }
                 Err(e) if e.is::<transport::mtls::AlpnMismatch>() => {
                     return Err(e.context(Terminal(EndReason::AlpnMismatch)));
                 }

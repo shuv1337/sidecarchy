@@ -22,7 +22,14 @@ pub async fn run(options: &PairOptions, data_dir: Option<&Path>) -> Result<()> {
                 Ok(())
             })
             .await?;
-        crate::control::stop_revoked(id).await?;
+        if let Err(err) = crate::control::stop_revoked(id).await {
+            tracing::warn!(%err, receiver_id = %id, "revoked receiver trust, but active session stop did not confirm");
+            return protocol::emit(json!({
+                "status": "ok",
+                "stopped_active": false,
+                "warning": err.to_string(),
+            }));
+        }
     } else if let [id, host] = options.set_host.as_slice() {
         let value = if host == "clear" || host.is_empty() {
             None

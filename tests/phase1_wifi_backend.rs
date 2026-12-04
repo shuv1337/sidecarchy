@@ -345,6 +345,7 @@ async fn cli_gates_and_terminal_streaming_failures() {
     for args in [
         &["--list", "--usb-only", "--wifi-mtls"][..],
         &["--usb-only", "--transport=wifi"],
+        &["--usb-only", "pair", "--qr", "--json"],
         &["--transport=wifi"],
     ] {
         assert_eq!(f.cli(args).await.status.code(), Some(2));
@@ -509,4 +510,195 @@ async fn pairing_store_refuses_symlinks_and_exposed_permissions() {
     fs::set_permissions(&f.data, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(!f.cli(&["pair", "--list", "--json"]).await.status.success());
     assert_eq!(fs::read(target).unwrap(), b"untouched");
+}
+
+#[tokio::test]
+async fn usb_writer_death_before_reader_eof_triggers_disconnect_not_fatal_error() {
+    use opendisplay_hypr::session::{ConnectionEnd, Session, SessionConfig, SessionHandler};
+    use opendisplay_hypr::wire::{Hello, InputEvent, encode_frame};
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf, duplex};
+
+    struct WriteBrokenStream {
+        read_half: DuplexStream,
+    }
+
+    impl AsyncRead for WriteBrokenStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.read_half).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for WriteBrokenStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated dead writer",
+            )))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated dead writer",
+            )))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct NoopHandler;
+    impl SessionHandler for NoopHandler {
+        fn on_hello(&mut self, _: &Hello) {}
+        fn on_rebuild(&mut self, _: &Hello) {}
+        fn on_sleeping(&mut self) {}
+        fn on_waking(&mut self, _: &Hello) {}
+        fn on_input(&mut self, _: InputEvent) {}
+        fn on_stats(&mut self, _: &Value) {}
+        fn on_unknown(&mut self, _: &str) {}
+        fn sender_health(&self) -> opendisplay_hypr::session::SenderHealth {
+            Default::default()
+        }
+    }
+
+    let (mut peer_tx, stream_rx) = duplex(4096);
+    // Keep peer_tx open while sending hello (triggers welcome write -> writer task exits with BrokenPipe)
+    // and then a ping (triggers pong submit_control -> SubmitError::Closed).
+    let hello = json!({"type":"hello","pixelsWide":64,"pixelsHigh":64,"scale":1.0,"pv":3});
+    peer_tx
+        .write_all(&encode_frame(hello.to_string().as_bytes()))
+        .await
+        .unwrap();
+    let ping = json!({"type":"ping","t":1.0});
+    peer_tx
+        .write_all(&encode_frame(ping.to_string().as_bytes()))
+        .await
+        .unwrap();
+    // Send a second ping after a short beat so the writer task has definitely exited.
+    let feeder = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = peer_tx
+            .write_all(&encode_frame(ping.to_string().as_bytes()))
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+
+    let mut session = Session::new(SessionConfig::default());
+    let mut handler = NoopHandler;
+    let res = timeout(
+        WAIT,
+        session.run(
+            WriteBrokenStream {
+                read_half: stream_rx,
+            },
+            &mut handler,
+        ),
+    )
+    .await
+    .expect("session did not hang")
+    .expect("writer failure must return Disconnected, not fatal SessionError::Writer");
+    assert!(
+        matches!(res, ConnectionEnd::Disconnected { .. }),
+        "expected Disconnected for redial, got {res:?}"
+    );
+    feeder.abort();
+}
+
+#[tokio::test]
+async fn plaintext_peer_on_reconnect_is_rejected_without_fallback() {
+    let f = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    f.enroll(listener.local_addr().unwrap().port()).await;
+    let child = f.session();
+
+    // First connection succeeds over verified TLS 1.3 mTLS and exchanges hello/welcome.
+    let mut tls = f.accept(&listener, ALPN_STREAMING).await;
+    send(
+        &mut tls,
+        json!({"type":"hello","id":f.ipad.device_id,"pv":3,"pixelsWide":64,"pixelsHigh":64,"scale":1}),
+    )
+    .await;
+    assert_eq!(recv(&mut tls).await["type"], "welcome");
+    // Drop TLS session to trigger reconnect.
+    let _ = tls.shutdown().await;
+    drop(tls);
+
+    // On reconnect, serve raw plaintext bytes -> must terminate immediately with tls_auth_failed.
+    let (mut tcp, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    let _ = tcp.write_all(b"\x00\x00\x00\x10{\"type\":\"hello\"}").await;
+    let _ = tcp.flush().await;
+    drop(tcp);
+
+    let out = timeout(WAIT, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(13));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("tls_auth_failed"));
+}
+
+#[tokio::test]
+async fn wifi_tls_rejects_pre_hello_input_and_invalid_initial_or_repeat_hello() {
+    let f = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    f.enroll(listener.local_addr().unwrap().port()).await;
+
+    // 1. Pre-hello scroll / proximity closes immediately without creating output.
+    for pre_hello in [
+        json!({"type":"scroll","dx":1.0,"dy":-2.0}),
+        json!({"type":"proximity","entering":true,"x":0.5,"y":0.5}),
+    ] {
+        let child = f.session();
+        let mut tls = f.accept(&listener, ALPN_STREAMING).await;
+        send(&mut tls, pre_hello).await;
+        let out = timeout(WAIT, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(13));
+    }
+
+    // 2. Invalid initial hello (pv != 3) closes immediately.
+    let child = f.session();
+    let mut tls = f.accept(&listener, ALPN_STREAMING).await;
+    send(
+        &mut tls,
+        json!({"type":"hello","id":f.ipad.device_id,"pv":2,"pixelsWide":64,"pixelsHigh":64,"scale":1}),
+    )
+    .await;
+    let out = timeout(WAIT, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(13));
+
+    // 3. Valid initial hello followed by invalid repeat hello (wrong id) closes immediately.
+    let child = f.session();
+    let mut tls = f.accept(&listener, ALPN_STREAMING).await;
+    send(
+        &mut tls,
+        json!({"type":"hello","id":f.ipad.device_id,"pv":3,"pixelsWide":64,"pixelsHigh":64,"scale":1}),
+    )
+    .await;
+    assert_eq!(recv(&mut tls).await["type"], "welcome");
+    send(
+        &mut tls,
+        json!({"type":"hello","id":"wrong-id","pv":3,"pixelsWide":128,"pixelsHigh":128,"scale":1}),
+    )
+    .await;
+    let out = timeout(WAIT, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(13));
 }

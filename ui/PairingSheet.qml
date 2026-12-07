@@ -95,6 +95,18 @@ ColumnLayout {
     text: TextSafety.formatArgs(root.t("pair.expires"), [Commons.I18n.formatNumber(root.seconds)])
   }
   Ui.Button {
+    id: copyUri
+    objectName: "copyPairingUriButton"
+    visible: root.stage === "qr" && !!(root.service && root.service.pairingHasUri)
+    focusable: true
+    bordered: true
+    enabled: root.seconds > 0
+    text: root.t(root.service && root.service.pairingUriCopied ? "action.copied" : "action.copyPairingUri")
+    onClicked: if (root.service) root.service.copyPairingUri()
+  }
+  Ui.Button {
+    id: manualToggle
+    objectName: "manualDialToggle"
     visible: root.stage === "qr"
     focusable: true
     text: root.t("pair.manual")
@@ -102,6 +114,16 @@ ColumnLayout {
       root.manual = !root.manual
       if (root.manual) address.forceActiveFocus()
     }
+  }
+  PlainLabel {
+    id: manualHint
+    objectName: "manualDialHint"
+    Layout.fillWidth: true
+    visible: root.stage === "qr" && root.manual
+    wrapMode: Text.Wrap
+    font.pixelSize: Commons.Style.font.caption
+    color: Qt.darker(Commons.Color.popups.text, 1.4)
+    text: root.t("pair.manualHint")
   }
   RowLayout {
     visible: root.stage === "qr" && root.manual

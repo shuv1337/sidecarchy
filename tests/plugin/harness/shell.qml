@@ -63,6 +63,9 @@ ShellRoot {
     function panelOpened(): void { harness.service.panelOpened() }
     function pair(): bool { return harness.service.startQrPairing() }
     function pairState(): string { return harness.service.pairingState }
+    function pairHasUri(): bool { return harness.service.pairingHasUri }
+    function pairUriCopied(): bool { return harness.service.pairingUriCopied }
+    function copyPairingUri(): bool { return harness.service.copyPairingUri() }
     function dial(): bool { return harness.service.dialManualPairing("100.64.0.2:9444") }
     function confirm(): void { harness.service.confirmPairing() }
     function cancel(): void { harness.service.cancelPairing() }

@@ -41,6 +41,8 @@ Item {
   property double pairingExpiresMs: 0
   property var pairingCandidate: null
   property string pairingError: ""
+  readonly property bool pairingHasUri: pairingState === "qr" && pairingSecret.uri.length > 0
+  readonly property bool pairingUriCopied: pairingState === "qr" && pairingSecret.copied
   property var pairedReceivers: []
   property double sessionStartedMs: 0
   readonly property var view: Model.deriveView(snapshot())
@@ -123,6 +125,8 @@ Item {
   Component.onDestruction: {
     disposing = true
     cancelPairing()
+    uriClipboard.stdinEnabled = false
+    if (uriClipboard.running) uriClipboard.signal(15)
     // Do not send stop: destroying the Socket relinquishes the backend Lease.
   }
 
@@ -924,6 +928,10 @@ Item {
   }
 
   function clearPairingDetails() {
+    pairingCopiedTimer.stop()
+    pairingSecret.uri = ""
+    pairingSecret.pendingCopy = ""
+    pairingSecret.copied = false
     pairingTxId = ""
     pairingQrMatrix = []
     pairingSenderFpShort = ""
@@ -944,6 +952,17 @@ Item {
     clearPairingDetails()
     pairingError = ""
     pairingState = "idle"
+  }
+
+  function copyPairingUri() {
+    if (pairingState !== "qr" || !pairingHasUri || Date.now() >= pairingExpiresMs) return false
+    if (uriClipboard.running) return false
+    pairingSecret.pendingCopy = pairingSecret.uri
+    uriClipboard.stdinEnabled = true
+    uriClipboard.exec([sysBin("wl-copy"), "--type", "text/plain"])
+    pairingSecret.copied = true
+    pairingCopiedTimer.restart()
+    return true
   }
 
   function confirmPairing() {
@@ -986,8 +1005,46 @@ Item {
   }
 
   onWifiAvailableChanged: if (!wifiAvailable) {
-    if (pairingState !== "idle") cancelPairing()
+    if (pairingState !== "idle" || pairingSecret.uri !== "") cancelPairing()
     pairedReceivers = []
+  }
+
+  QtObject {
+    id: pairingSecret
+    property string uri: ""
+    property string pendingCopy: ""
+    property bool copied: false
+  }
+
+  Timer {
+    id: pairingCopiedTimer
+    interval: 2500
+    onTriggered: pairingSecret.copied = false
+  }
+
+  Process {
+    id: uriClipboard
+    stdinEnabled: true
+    onStarted: {
+      const payload = pairingSecret.pendingCopy
+      pairingSecret.pendingCopy = ""
+      if (stdinEnabled && payload.length > 0) write(payload)
+      stdinEnabled = false
+    }
+    onRunningChanged: {
+      if (!running) {
+        pairingSecret.pendingCopy = ""
+        stdinEnabled = false
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      pairingSecret.pendingCopy = ""
+      stdinEnabled = false
+      if (exitCode !== 0 || exitStatus !== 0) {
+        pairingCopiedTimer.stop()
+        pairingSecret.copied = false
+      }
+    }
   }
 
   Lib.OneShot { id: pairedList }
@@ -996,6 +1053,10 @@ Item {
     id: pairChild
     onReady: function(event) {
       if (root.pairingState !== "starting") return
+      pairingCopiedTimer.stop()
+      pairingSecret.uri = event.qr_uri || ""
+      pairingSecret.pendingCopy = ""
+      pairingSecret.copied = false
       root.pairingTxId = event.tx_id
       root.pairingQrMatrix = event.qr_matrix
       root.pairingSenderFpShort = event.sender_fp_short
@@ -1004,6 +1065,10 @@ Item {
     }
     onCandidate: function(event) {
       if (root.pairingState !== "qr") return
+      pairingCopiedTimer.stop()
+      pairingSecret.uri = ""
+      pairingSecret.pendingCopy = ""
+      pairingSecret.copied = false
       root.pairingQrMatrix = []
       root.pairingCandidate = event
       root.pairingState = "candidate"

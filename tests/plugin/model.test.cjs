@@ -422,22 +422,53 @@ test('only a verified streaming state supplies the security badge and digest pre
   assert.equal(cable.livePeerFpShort, null)
 })
 
-test('pairing event projection validates the QR, identity, pins, endpoint and terminal vocabulary', () => {
+test('pairing event projection validates the QR, URI, identity, pins, endpoint and terminal vocabulary', () => {
   const tx_id = '85df5e02-7fda-40d8-a7ae-ed569f955d6c'
   const parse = doc => model.parsePairingEvent(JSON.stringify(doc))
   const matrix = Array.from({ length: 21 }, () => Array(21).fill(0))
+  const validUri = 'sidecarchy://pair?v=1&sid=71beafee-a3c6-4603-9e88-d9cb23a8e969&sfp=xqRfj6KFR_jWV771835IYLqcI7eJFiraxeqGyxH7WG0&tok=AAECAwQFBgcICQoLDA0ODw'
   const ready = { type: 'ready', tx_id, qr_matrix: matrix, sender_fp_short: 'FFFE-FDFC', expires_in_s: 120 }
-  assert.deepEqual(parse({ ...ready, qr_uri: 'hidden', tok: 'hidden' }), ready)
+  assert.deepEqual(parse({ ...ready, tok: 'hidden' }), { ...ready, qr_uri: null })
+  assert.deepEqual(parse({ ...ready, qr_uri: validUri, tok: 'hidden' }), { ...ready, qr_uri: validUri })
+  for (const badUri of [
+    'hidden',
+    '',
+    'https://pair?v=1&sid=abc&sfp=' + 'A'.repeat(43) + '&tok=' + 'B'.repeat(22),
+    'sidecarchy://pair?v=2&sid=abc&sfp=' + 'A'.repeat(43) + '&tok=' + 'B'.repeat(22),
+    'sidecarchy://pair?v=1&sid=abc&sfp=' + 'A'.repeat(42) + '&tok=' + 'B'.repeat(22),
+    'sidecarchy://pair?v=1&sid=abc&sfp=' + 'A'.repeat(43) + '&tok=' + 'B'.repeat(21),
+    'sidecarchy://pair?v=1&sid=abc&sfp=' + 'A'.repeat(43) + '&tok=' + 'B'.repeat(22) + '&extra=1',
+    'sidecarchy://pair?v=1&sid=' + 'a'.repeat(200) + '&sfp=' + 'A'.repeat(43) + '&tok=' + 'B'.repeat(22),
+    'sidecarchy://pair?v=1&sid=bad space&sfp=' + 'A'.repeat(43) + '&tok=' + 'B'.repeat(22),
+    123
+  ]) assert.equal(parse({ ...ready, qr_uri: badUri }), null)
   for (const patch of [{ qr_matrix: [] }, { qr_matrix: matrix.slice(1) }, { qr_matrix: [[], ...matrix.slice(1)] },
     { qr_matrix: matrix.map(row => row.map(() => true)) }, { expires_in_s: 121 }, { tx_id: '--bad' },
     { sender_fp_short: '<img>' }, { tok: 'é'.repeat(33000) }]) assert.equal(parse({ ...ready, ...patch }), null)
   const candidate = { type: 'candidate', tx_id, receiver_id: 'ipad', name: 'iPad', peer_fp: pin,
     peer_fp_short: 'FFFE-FDFC', address: '[2001:db8::a]:9443' }
-  assert.deepEqual(parse({ ...candidate, name: 'i\u202ePad', qr_uri: 'hidden' }), candidate)
+  assert.deepEqual(parse({ ...candidate, name: 'i\u202ePad', qr_uri: validUri }), candidate)
   for (const patch of [{ peer_fp_short: 'AAAA-BBBB' }, { peer_fp: 'abc' }, { receiver_id: '--flag' },
     { address: 'example.org:443' }, { address: '1.1.1.1:0' }, { address: '[ffff:::]:42' }])
     assert.equal(parse({ ...candidate, ...patch }), null)
   const terminal = { type: 'terminal', tx_id, status: 'paired' }
   assert.deepEqual(parse({ ...terminal, error: 'secret', result: 'secret' }), terminal)
   assert.equal(parse({ ...terminal, status: 'unknown' }), null)
+
+  const statusJson = model.buildStatusJson({
+    phase: 'idle',
+    session: null,
+    terminalState: null,
+    stats: null,
+    notice: null,
+    selection: null,
+    backend: null,
+    scanning: false,
+    scan: null,
+    qr_uri: validUri,
+    tok: 'AAECAwQFBgcICQoLDA0ODw'
+  })
+  assert.ok(!statusJson.includes('qr_uri'))
+  assert.ok(!statusJson.includes('tok'))
+  assert.ok(!statusJson.includes('AAECAwQFBgcICQoLDA0ODw'))
 })

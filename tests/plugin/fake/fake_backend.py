@@ -12,6 +12,11 @@ from pathlib import Path
 STAGING = Path(os.environ["SIDECARCHY_TEST_DIR"])
 SOCKET = Path(os.environ["XDG_RUNTIME_DIR"]) / "sidecarchy/control.sock"
 CLEAN_EXIT = "Result=success\nExecMainCode=1\nExecMainStatus=0\n"
+TEST_PAIR_URI = (
+    "sidecarchy://pair?v=1&sid=test-sender-01"
+    "&sfp=xqRfj6KFR_jWV771835IYLqcI7eJFiraxeqGyxH7WG0"
+    "&tok=AAECAwQFBgcICQoLDA0ODw"
+)
 
 
 def event(kind, value):
@@ -112,7 +117,7 @@ def interactive_pair():
     event("pair-child", os.getpid())
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     emit(dict(type="ready", tx_id=tx, qr_matrix=[[1]*21 for _ in range(21)],
-              sender_fp_short="ABCD-EF01", expires_in_s=120, qr_uri="fixture-do-not-expose"))
+              sender_fp_short="ABCD-EF01", expires_in_s=120, qr_uri=TEST_PAIR_URI))
     for line in sys.stdin:
         cmd = json.loads(line)
         if cmd.get("tx_id") != tx:
@@ -194,6 +199,12 @@ def systemctl(args):
         print(result)
         return 0
     raise SystemExit(f"unexpected systemctl arguments: {args}")
+
+
+def wl_copy(args):
+    stdin = sys.stdin.read()
+    event("wl-copy-stdin", dict(argv=args, stdin=stdin))
+    return 0
 
 
 def systemd_run(args):
@@ -334,5 +345,5 @@ if __name__ == "__main__":
     if kind != "serve":
         event("process", os.getpid())
     functions = dict(backend=backend, systemctl=systemctl)
-    functions.update({"systemd-run": systemd_run, "notify-send": lambda _: 0, "serve": lambda _: serve()})
+    functions.update({"systemd-run": systemd_run, "notify-send": lambda _: 0, "wl-copy": wl_copy, "serve": lambda _: serve()})
     raise SystemExit(functions[kind](argv))

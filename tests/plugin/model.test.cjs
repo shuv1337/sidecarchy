@@ -441,7 +441,7 @@ test('pairing event projection validates the QR, URI, identity, pins, endpoint a
     'sidecarchy://pair?v=1&sid=' + 'a'.repeat(200) + '&sfp=' + 'A'.repeat(43) + '&tok=' + 'B'.repeat(22),
     'sidecarchy://pair?v=1&sid=bad space&sfp=' + 'A'.repeat(43) + '&tok=' + 'B'.repeat(22),
     123
-  ]) assert.equal(parse({ ...ready, qr_uri: badUri }), null)
+  ]) assert.deepEqual(parse({ ...ready, qr_uri: badUri }), { ...ready, qr_uri: null })
   for (const patch of [{ qr_matrix: [] }, { qr_matrix: matrix.slice(1) }, { qr_matrix: [[], ...matrix.slice(1)] },
     { qr_matrix: matrix.map(row => row.map(() => true)) }, { expires_in_s: 121 }, { tx_id: '--bad' },
     { sender_fp_short: '<img>' }, { tok: 'é'.repeat(33000) }]) assert.equal(parse({ ...ready, ...patch }), null)

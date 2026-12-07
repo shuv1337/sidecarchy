@@ -125,8 +125,9 @@ Item {
   Component.onDestruction: {
     disposing = true
     cancelPairing()
-    uriClipboard.stdinEnabled = false
+    uriClipboardTimeout.stop()
     if (uriClipboard.running) uriClipboard.signal(15)
+    uriClipboard.stdinEnabled = false
     // Do not send stop: destroying the Socket relinquishes the backend Lease.
   }
 
@@ -929,9 +930,12 @@ Item {
 
   function clearPairingDetails() {
     pairingCopiedTimer.stop()
+    uriClipboardTimeout.stop()
     pairingSecret.uri = ""
     pairingSecret.pendingCopy = ""
     pairingSecret.copied = false
+    if (uriClipboard.running) uriClipboard.signal(15)
+    uriClipboard.stdinEnabled = false
     pairingTxId = ""
     pairingQrMatrix = []
     pairingSenderFpShort = ""
@@ -959,9 +963,8 @@ Item {
     if (uriClipboard.running) return false
     pairingSecret.pendingCopy = pairingSecret.uri
     uriClipboard.stdinEnabled = true
-    uriClipboard.exec([sysBin("wl-copy"), "--type", "text/plain"])
-    pairingSecret.copied = true
-    pairingCopiedTimer.restart()
+    uriClipboardTimeout.restart()
+    uriClipboard.exec([sysBin("wl-copy"), "--sensitive", "--type", "text/plain"])
     return true
   }
 
@@ -1022,25 +1025,45 @@ Item {
     onTriggered: pairingSecret.copied = false
   }
 
+  Timer {
+    id: uriClipboardTimeout
+    interval: 3000
+    onTriggered: {
+      pairingSecret.pendingCopy = ""
+      if (uriClipboard.running) uriClipboard.signal(15)
+      uriClipboard.stdinEnabled = false
+    }
+  }
+
   Process {
     id: uriClipboard
     stdinEnabled: true
     onStarted: {
       const payload = pairingSecret.pendingCopy
       pairingSecret.pendingCopy = ""
-      if (stdinEnabled && payload.length > 0) write(payload)
+      if (!payload) {
+        signal(15)
+        stdinEnabled = false
+        return
+      }
+      if (stdinEnabled) write(payload)
       stdinEnabled = false
     }
     onRunningChanged: {
       if (!running) {
+        uriClipboardTimeout.stop()
         pairingSecret.pendingCopy = ""
         stdinEnabled = false
       }
     }
     onExited: function(exitCode, exitStatus) {
+      uriClipboardTimeout.stop()
       pairingSecret.pendingCopy = ""
       stdinEnabled = false
-      if (exitCode !== 0 || exitStatus !== 0) {
+      if (exitCode === 0 && exitStatus === 0 && root.pairingState === "qr" && root.pairingHasUri) {
+        pairingSecret.copied = true
+        pairingCopiedTimer.restart()
+      } else {
         pairingCopiedTimer.stop()
         pairingSecret.copied = false
       }
@@ -1054,6 +1077,7 @@ Item {
     onReady: function(event) {
       if (root.pairingState !== "starting") return
       pairingCopiedTimer.stop()
+      uriClipboardTimeout.stop()
       pairingSecret.uri = event.qr_uri || ""
       pairingSecret.pendingCopy = ""
       pairingSecret.copied = false
@@ -1066,9 +1090,12 @@ Item {
     onCandidate: function(event) {
       if (root.pairingState !== "qr") return
       pairingCopiedTimer.stop()
+      uriClipboardTimeout.stop()
       pairingSecret.uri = ""
       pairingSecret.pendingCopy = ""
       pairingSecret.copied = false
+      if (uriClipboard.running) uriClipboard.signal(15)
+      uriClipboard.stdinEnabled = false
       root.pairingQrMatrix = []
       root.pairingCandidate = event
       root.pairingState = "candidate"

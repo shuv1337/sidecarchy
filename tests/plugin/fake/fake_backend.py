@@ -124,6 +124,11 @@ def interactive_pair():
             return 2
         event("pair-command", cmd["type"])
         if cmd["type"] == "dial_manual":
+            terminal_status = config().get("pair_terminal_on_dial")
+            if terminal_status:
+                emit(dict(type="terminal", tx_id=tx, status=terminal_status))
+                sys.stdin.read()
+                return 0
             emit(dict(type="candidate", tx_id=tx, receiver_id="ipad", name="Test iPad",
                       peer_fp="sha256:" + "A"*43, peer_fp_short="0000-0000", address=cmd["address"]))
         elif cmd["type"] == "confirm":
@@ -204,7 +209,7 @@ def systemctl(args):
 def wl_copy(args):
     stdin = sys.stdin.read()
     event("wl-copy-stdin", dict(argv=args, stdin=stdin))
-    return 0
+    return config().get("wl_copy_exit", 0)
 
 
 def systemd_run(args):

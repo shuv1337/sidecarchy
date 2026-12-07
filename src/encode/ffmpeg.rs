@@ -210,8 +210,9 @@ impl BandedScaler {
             1
         };
 
-        // SAFETY: Both planes are distinct writable buffers allocated by FFmpeg
-        // with at least `dst_y_stride * height` and `dst_uv_stride * (height / 2)` bytes.
+        // SAFETY: Both planes are non-overlapping slices within the writable
+        // FFmpeg AVFrame buffer with at least `dst_y_stride * height` and
+        // `dst_uv_stride * (height / 2)` bytes.
         let (luma, chroma) = unsafe {
             (
                 std::slice::from_raw_parts_mut(y_base, dst_y_stride * height),
@@ -285,6 +286,9 @@ impl BandedScaler {
             PixelFormat::Xrgb8888 | PixelFormat::Argb8888 => self.convert(src, src_stride, dst),
             PixelFormat::Xbgr8888 | PixelFormat::Abgr8888 => {
                 let row_bytes = self.src_width as usize * 4;
+                anyhow::ensure!(src_stride >= row_bytes, "short capture stride");
+                let required = src_stride.saturating_mul(self.src_height as usize);
+                anyhow::ensure!(src.len() >= required, "short capture frame");
                 let frame_bytes = row_bytes * self.src_height as usize;
                 scratch_bgra.resize(frame_bytes + INPUT_PADDING_BYTES, 0);
                 scratch_bgra[frame_bytes..].fill(0);
@@ -618,9 +622,10 @@ impl FfmpegEncoder {
         video.set_frame_rate(Some((fps as i32, 1)));
         video.set_bit_rate(bitrate);
         video.set_max_b_frames(0);
-        // Keyframes are requested explicitly via `kf` / `force_idr`; a 60 s
-        // ceiling avoids periodic multi-megabyte IDR spikes over Wi-Fi every 2 s.
-        video.set_gop(fps.saturating_mul(60).max(1));
+        // Keyframes are requested explicitly via `kf` / `force_idr` (and on
+        // writer drops); a 30 s safety ceiling avoids periodic multi-megabyte
+        // IDR spikes over Wi-Fi every 2 s.
+        video.set_gop(fps.saturating_mul(30).max(1));
 
         let mut options = ffmpeg::Dictionary::new();
         match backend {

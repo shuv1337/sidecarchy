@@ -46,12 +46,14 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
 };
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
-    zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+    zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
+    zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 
 use super::dmabuf::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888,
-    DRM_FORMAT_XRGB8888, DmabufBuffer, parse_modifiers, pixel_format_from_drm,
+    DRM_FORMAT_XRGB8888, DmabufBuffer, PendingDmabuf, drm_format_from_pixel, parse_modifiers,
+    pixel_format_from_drm,
 };
 use super::shm::{ShmBuffer, bytes_per_pixel};
 use super::{CaptureConfig, CaptureSink, PixelFormat, RawFrame};
@@ -169,33 +171,55 @@ impl BufferConstraints {
             && (self.choose_format().is_some()
                 || (allow_dmabuf && self.choose_dmabuf_format().is_some()))
     }
+
+    /// Merge a completed constraint batch into `self`.
+    ///
+    /// Full batches replace every field cleanly without accumulating stale
+    /// formats; partial batches (e.g. a compositor re-sending only
+    /// `buffer_size`) preserve previously advertised formats.
+    fn merge_batch(&mut self, batch: BufferConstraints) {
+        if batch.width > 0 && batch.height > 0 {
+            self.width = batch.width;
+            self.height = batch.height;
+        }
+        if !batch.shm_formats.is_empty() {
+            self.shm_formats = batch.shm_formats;
+        }
+        if !batch.dmabuf_formats.is_empty() {
+            self.dmabuf_formats = batch.dmabuf_formats;
+        }
+    }
 }
 
 enum CapturePool {
-    Dmabuf {
-        buffers: [DmabufBuffer; 2],
-        next: usize,
-    },
+    Dmabuf(DmabufBuffer),
     Shm(ShmBuffer),
 }
 
 impl CapturePool {
     fn is_dmabuf(&self) -> bool {
-        matches!(self, Self::Dmabuf { .. })
+        matches!(self, Self::Dmabuf(_))
     }
 
     fn matches(&self, constraints: &BufferConstraints, dmabuf_disabled: bool) -> bool {
         match self {
-            Self::Dmabuf { buffers, .. } => {
+            Self::Dmabuf(buf) => {
                 !dmabuf_disabled
-                    && constraints.choose_dmabuf_format().is_some_and(|fmt| {
-                        buffers[0].matches(constraints.width, constraints.height, fmt)
-                    })
+                    && constraints
+                        .choose_dmabuf_format()
+                        .is_some_and(|fmt| buf.matches(constraints.width, constraints.height, fmt))
             }
             Self::Shm(buf) => constraints.choose_format().is_some_and(|fmt| {
                 let stride = constraints.width * bytes_per_pixel(fmt).unwrap_or(4);
                 buf.matches(constraints.width, constraints.height, stride, fmt)
             }),
+        }
+    }
+
+    fn wl_buffer(&self) -> &WlBuffer {
+        match self {
+            Self::Dmabuf(buf) => buf.wl_buffer(),
+            Self::Shm(buf) => buf.wl_buffer(),
         }
     }
 }
@@ -222,6 +246,8 @@ struct State {
     /// Set on `session.done`, cleared once acted on.
     constraints_dirty: bool,
     session_stopped: bool,
+    /// Non-fatal result of `zwp_linux_buffer_params_v1::create`.
+    dmabuf_created: Option<Result<WlBuffer, ()>>,
 
     outcome: FrameOutcome,
     frame_transform: Transform,
@@ -280,9 +306,9 @@ fn setup(config: &CaptureConfig) -> Result<Setup> {
     let shm: WlShm = globals
         .bind(&qh, 1..=2, ())
         .context("binding wl_shm (required for CPU capture)")?;
-    // Opportunistically bind `zwp_linux_dmabuf_v1` (v2+ for `create_immed`).
-    // If absent we fall back cleanly to `wl_shm`.
-    let dmabuf: Option<ZwpLinuxDmabufV1> = globals.bind(&qh, 2..=4, ()).ok();
+    // Opportunistically bind `zwp_linux_dmabuf_v1` at v1–v3 (avoiding v4, where
+    // `params.add` with an unadvertised format/modifier is a fatal protocol error).
+    let dmabuf: Option<ZwpLinuxDmabufV1> = globals.bind(&qh, 1..=3, ()).ok();
     let source_manager: ExtOutputImageCaptureSourceManagerV1 = globals
         .bind(&qh, 1..=1, ())
         .context("binding ext_output_image_capture_source_manager_v1")?;
@@ -298,6 +324,7 @@ fn setup(config: &CaptureConfig) -> Result<Setup> {
         constraints: BufferConstraints::default(),
         constraints_dirty: false,
         session_stopped: false,
+        dmabuf_created: None,
         outcome: FrameOutcome::Pending,
         frame_transform: Transform::Normal,
         damaged: false,
@@ -358,7 +385,6 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
 
     let mut pool: Option<CapturePool> = None;
     let mut dmabuf_disabled = state.dmabuf.is_none();
-    let mut dmabuf_succeeded = false;
     let mut dmabuf_consecutive_failures: u32 = 0;
 
     'session: while !sink.should_stop() {
@@ -374,7 +400,7 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
             s.constraints_dirty || s.session_stopped
         }) {
             session.destroy();
-            return Err(err);
+            return if sink.should_stop() { Ok(()) } else { Err(err) };
         }
 
         loop {
@@ -407,13 +433,11 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
 
             let constraints = state.constraints.clone();
             if !constraints.is_usable(!dmabuf_disabled) {
-                if wait_for(&conn, &mut queue, &mut state, sink, |s| {
+                if let Err(err) = wait_for(&conn, &mut queue, &mut state, sink, |s| {
                     s.constraints_dirty || s.session_stopped
-                })
-                .is_err()
-                {
+                }) {
                     session.destroy();
-                    return Ok(());
+                    return if sink.should_stop() { Ok(()) } else { Err(err) };
                 }
                 continue;
             }
@@ -425,39 +449,41 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
                 let mut allocated: Option<CapturePool> = None;
                 if !dmabuf_disabled
                     && let (Some(dmabuf_global), Some(fmt)) =
-                        (&state.dmabuf, constraints.choose_dmabuf_format())
+                        (state.dmabuf.clone(), constraints.choose_dmabuf_format())
                 {
-                    match (
-                        DmabufBuffer::new(
-                            dmabuf_global,
-                            &qh,
-                            constraints.width,
-                            constraints.height,
-                            fmt,
-                        ),
-                        DmabufBuffer::new(
-                            dmabuf_global,
-                            &qh,
-                            constraints.width,
-                            constraints.height,
-                            fmt,
-                        ),
+                    match allocate_dmabuf(
+                        &conn,
+                        &mut queue,
+                        &mut state,
+                        sink,
+                        &dmabuf_global,
+                        &qh,
+                        constraints.width,
+                        constraints.height,
+                        fmt,
                     ) {
-                        (Ok(b0), Ok(b1)) => {
+                        Ok(Some(buf)) => {
                             tracing::info!(
                                 transport = "dmabuf",
                                 width = constraints.width,
                                 height = constraints.height,
-                                stride = b0.stride,
+                                stride = buf.stride,
                                 ?fmt,
-                                "capture buffers allocated"
+                                "capture buffer allocated"
                             );
-                            allocated = Some(CapturePool::Dmabuf {
-                                buffers: [b0, b1],
-                                next: 0,
-                            });
+                            allocated = Some(CapturePool::Dmabuf(buf));
                         }
-                        (Err(err), _) | (_, Err(err)) => {
+                        Ok(None) => {
+                            tracing::info!(
+                                "compositor rejected DMA-BUF buffer import; falling back to wl_shm"
+                            );
+                            dmabuf_disabled = true;
+                        }
+                        Err(err) => {
+                            if sink.should_stop() {
+                                session.destroy();
+                                return Ok(());
+                            }
                             tracing::info!(
                                 error = %err,
                                 "DMA-BUF (/dev/udmabuf) capture unavailable; falling back to wl_shm"
@@ -509,18 +535,7 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
                 }
             }
 
-            let active_slot = match pool.as_mut().expect("just allocated") {
-                CapturePool::Dmabuf { next, .. } => {
-                    let slot = *next;
-                    *next = 1 - slot;
-                    slot
-                }
-                CapturePool::Shm(_) => 0,
-            };
-            let wl_buf = match pool.as_ref().expect("just allocated") {
-                CapturePool::Dmabuf { buffers, .. } => buffers[active_slot].wl_buffer(),
-                CapturePool::Shm(shm_buffer) => shm_buffer.wl_buffer(),
-            };
+            let wl_buf = pool.as_ref().expect("just allocated").wl_buffer();
 
             state.outcome = FrameOutcome::Pending;
             state.damaged = false;
@@ -537,27 +552,55 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
             });
             let outcome = state.outcome;
             frame.destroy();
-            if waited.is_err() {
+            if let Err(err) = waited {
                 session.destroy();
-                return Ok(());
+                return if sink.should_stop() { Ok(()) } else { Err(err) };
             }
 
             match outcome {
                 FrameOutcome::Ready => {
+                    let ready_at = Instant::now();
                     let raw = match pool.as_ref().expect("just allocated") {
-                        CapturePool::Dmabuf { buffers, .. } => {
-                            dmabuf_succeeded = true;
-                            dmabuf_consecutive_failures = 0;
-                            copy_out_dmabuf(&buffers[active_slot], state.frame_transform)?
+                        CapturePool::Dmabuf(buf) => {
+                            match copy_out_dmabuf(buf, state.frame_transform, ready_at) {
+                                Ok(raw) => {
+                                    dmabuf_consecutive_failures = 0;
+                                    raw
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "DMA-BUF read failed; falling back to wl_shm"
+                                    );
+                                    dmabuf_disabled = true;
+                                    pool = None;
+                                    session.destroy();
+                                    continue 'session;
+                                }
+                            }
                         }
                         CapturePool::Shm(shm_buffer) => {
-                            copy_out(shm_buffer, state.frame_transform)?
+                            copy_out(shm_buffer, state.frame_transform, ready_at)?
                         }
                     };
                     sink.publish(raw);
                 }
                 FrameOutcome::Reconfigure => {
                     tracing::debug!("capture buffer constraints changed; reallocating");
+                    if pool.as_ref().is_some_and(CapturePool::is_dmabuf) && !state.constraints_dirty
+                    {
+                        dmabuf_consecutive_failures += 1;
+                        if dmabuf_consecutive_failures >= 3 {
+                            tracing::warn!(
+                                "repeated DMA-BUF buffer_constraints rejections; falling back to wl_shm"
+                            );
+                            dmabuf_disabled = true;
+                            pool = None;
+                            session.destroy();
+                            continue 'session;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                     pool = None;
                     // `done` follows; loop round and pick the new constraints up.
                 }
@@ -568,7 +611,7 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
                 FrameOutcome::Failed => {
                     if pool.as_ref().is_some_and(CapturePool::is_dmabuf) {
                         dmabuf_consecutive_failures += 1;
-                        if !dmabuf_succeeded || dmabuf_consecutive_failures >= 3 {
+                        if dmabuf_consecutive_failures >= 3 {
                             tracing::warn!(
                                 "compositor rejected DMA-BUF capture; falling back to wl_shm"
                             );
@@ -599,8 +642,59 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
     Ok(())
 }
 
+/// Allocate a linear `/dev/udmabuf` buffer and confirm compositor import via the
+/// non-fatal `zwp_linux_buffer_params_v1::create` handshake.
+///
+/// Returns `Ok(None)` when the compositor answers `failed`, `Err` on local
+/// allocation or Wayland transport failure.
+#[allow(clippy::too_many_arguments)]
+fn allocate_dmabuf(
+    conn: &Connection,
+    queue: &mut wayland_client::EventQueue<State>,
+    state: &mut State,
+    sink: &CaptureSink,
+    dmabuf: &ZwpLinuxDmabufV1,
+    qh: &QueueHandle<State>,
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+) -> Result<Option<DmabufBuffer>> {
+    let pending = PendingDmabuf::new(width, height, format)?;
+    let wl_w = i32::try_from(width).context("DMA-BUF width exceeds i32")?;
+    let wl_h = i32::try_from(height).context("DMA-BUF height exceeds i32")?;
+    let drm_format = drm_format_from_pixel(format);
+
+    state.dmabuf_created = None;
+    let params = dmabuf.create_params(qh, ());
+    params.add(
+        pending.dmabuf_fd(),
+        0,
+        0,
+        pending.stride,
+        (DRM_FORMAT_MOD_LINEAR >> 32) as u32,
+        DRM_FORMAT_MOD_LINEAR as u32,
+    );
+    params.create(
+        wl_w,
+        wl_h,
+        drm_format,
+        zwp_linux_buffer_params_v1::Flags::empty(),
+    );
+    let waited = wait_for(conn, queue, state, sink, |s| s.dmabuf_created.is_some());
+    params.destroy();
+    waited?;
+    match state.dmabuf_created.take() {
+        Some(Ok(wl_buffer)) => Ok(Some(pending.into_buffer(wl_buffer))),
+        Some(Err(())) | None => Ok(None),
+    }
+}
+
 /// Copy the synchronised DMA-BUF mapping into an owned frame.
-fn copy_out_dmabuf(buffer: &DmabufBuffer, transform: Transform) -> Result<RawFrame> {
+fn copy_out_dmabuf(
+    buffer: &DmabufBuffer,
+    transform: Transform,
+    captured_at: Instant,
+) -> Result<RawFrame> {
     let data = buffer.copy_to_vec()?;
     Ok(RawFrame {
         width: buffer.width,
@@ -609,13 +703,13 @@ fn copy_out_dmabuf(buffer: &DmabufBuffer, transform: Transform) -> Result<RawFra
         format: buffer.format,
         transform,
         data,
-        captured_at: Instant::now(),
+        captured_at,
         sequence: 0,
     })
 }
 
 /// Copy the mapped buffer into an owned frame.
-fn copy_out(buffer: &ShmBuffer, transform: Transform) -> Result<RawFrame> {
+fn copy_out(buffer: &ShmBuffer, transform: Transform, captured_at: Instant) -> Result<RawFrame> {
     let format = PixelFormat::from_wl(buffer.format).ok_or_else(|| {
         anyhow!(
             "compositor delivered an unsupported format {:?}",
@@ -629,7 +723,7 @@ fn copy_out(buffer: &ShmBuffer, transform: Transform) -> Result<RawFrame> {
         format,
         transform,
         data: buffer.as_slice().to_vec(),
-        captured_at: Instant::now(),
+        captured_at,
         sequence: 0,
     })
 }
@@ -807,14 +901,27 @@ impl Dispatch<ZwpLinuxDmabufV1, ()> for State {
 
 impl Dispatch<ZwpLinuxBufferParamsV1, ()> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &ZwpLinuxBufferParamsV1,
-        _: <ZwpLinuxBufferParamsV1 as Proxy>::Event,
+        event: <ZwpLinuxBufferParamsV1 as Proxy>::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        match event {
+            zwp_linux_buffer_params_v1::Event::Created { buffer } => {
+                state.dmabuf_created = Some(Ok(buffer));
+            }
+            zwp_linux_buffer_params_v1::Event::Failed => {
+                state.dmabuf_created = Some(Err(()));
+            }
+            _ => {}
+        }
     }
+
+    wayland_client::event_created_child!(State, ZwpLinuxBufferParamsV1, [
+        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (WlBuffer, ()),
+    ]);
 }
 
 impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for State {
@@ -881,7 +988,8 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
                     .push((format, parse_modifiers(&modifiers)));
             }
             Event::Done => {
-                state.constraints = std::mem::take(&mut state.pending_constraints);
+                let batch = std::mem::take(&mut state.pending_constraints);
+                state.constraints.merge_batch(batch);
                 state.constraints_dirty = true;
             }
             Event::Stopped => state.session_stopped = true,
@@ -1022,6 +1130,40 @@ mod tests {
         };
         assert_eq!(c.choose_format(), None);
         assert!(!c.is_usable(true));
+    }
+
+    #[test]
+    fn partial_constraint_batches_preserve_previously_advertised_formats() {
+        let mut c = BufferConstraints::default();
+        c.merge_batch(BufferConstraints {
+            width: 2732,
+            height: 2048,
+            shm_formats: vec![wl_shm::Format::Xrgb8888],
+            dmabuf_formats: vec![(DRM_FORMAT_XRGB8888, vec![DRM_FORMAT_MOD_LINEAR])],
+        });
+        assert_eq!((c.width, c.height), (2732, 2048));
+        assert_eq!(c.choose_dmabuf_format(), Some(PixelFormat::Xrgb8888));
+
+        // Partial batch carrying only a new size preserves formats.
+        c.merge_batch(BufferConstraints {
+            width: 2048,
+            height: 2732,
+            shm_formats: Vec::new(),
+            dmabuf_formats: Vec::new(),
+        });
+        assert_eq!((c.width, c.height), (2048, 2732));
+        assert_eq!(c.choose_format(), Some(wl_shm::Format::Xrgb8888));
+        assert_eq!(c.choose_dmabuf_format(), Some(PixelFormat::Xrgb8888));
+
+        // Full replacement batch swaps formats cleanly without keeping stale ones.
+        c.merge_batch(BufferConstraints {
+            width: 1920,
+            height: 1080,
+            shm_formats: vec![wl_shm::Format::Argb8888],
+            dmabuf_formats: vec![(DRM_FORMAT_XBGR8888, vec![DRM_FORMAT_MOD_LINEAR])],
+        });
+        assert_eq!(c.choose_format(), Some(wl_shm::Format::Argb8888));
+        assert_eq!(c.choose_dmabuf_format(), Some(PixelFormat::Xbgr8888));
     }
 
     #[test]

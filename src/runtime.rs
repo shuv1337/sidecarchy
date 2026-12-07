@@ -678,11 +678,17 @@ impl EncoderWorker {
                 let mut encoder: Option<FfmpegEncoder> = None;
                 let mut input_size = None;
                 let mut raw_pending = false;
+                let mut last_writer_drops: u64 = 0;
                 while !thread_stop.load(Ordering::Acquire) {
-                    let pending_idr =
-                        shared.idr_requested.load(Ordering::Acquire)
-                            != shared.idr_sent.load(Ordering::Acquire);
-                    let wait_timeout = if raw_pending || pending_idr {
+                    let has_writer = shared
+                        .writer
+                        .lock()
+                        .expect("writer mutex")
+                        .as_ref()
+                        .is_some_and(|writer| !writer.is_closed());
+                    let pending_idr = shared.idr_requested.load(Ordering::Acquire)
+                        != shared.idr_sent.load(Ordering::Acquire);
+                    let wait_timeout = if has_writer && (raw_pending || pending_idr) {
                         Duration::from_millis(5)
                     } else {
                         Duration::from_millis(25)
@@ -708,10 +714,21 @@ impl EncoderWorker {
                     }
                     let writer = shared.writer.lock().expect("writer mutex").clone();
                     let Some(writer) = writer.filter(|writer| !writer.is_closed()) else {
+                        raw_pending = false;
+                        last_writer_drops = 0;
                         continue;
                     };
+                    let writer_drops = writer.stats().video_drops;
+                    if writer_drops > last_writer_drops {
+                        // A queued inter-frame was replaced before transmission;
+                        // force an IDR so the decoder reference chain never stalls.
+                        shared.idr_requested.fetch_add(1, Ordering::AcqRel);
+                    }
+                    last_writer_drops = writer_drops;
                     if !writer.can_accept_video(max_pending) {
-                        shared.enc_drops.fetch_add(1, Ordering::Relaxed);
+                        if !raw_pending || changed.is_ok() {
+                            shared.enc_drops.fetch_add(1, Ordering::Relaxed);
+                        }
                         raw_pending = true;
                         continue;
                     }

@@ -7,19 +7,17 @@
 //! via `/dev/udmabuf`, avoiding the compositor readback stall and needing no
 //! `libgbm` link dependency.
 //!
-//! Callers fall back to [`super::shm::ShmBuffer`] whenever `/dev/udmabuf` is
-//! unavailable or the compositor rejects the buffer.
+//! Buffer creation uses the non-fatal `zwp_linux_buffer_params_v1::create`
+//! handshake (v1–v3) so a compositor or GPU driver that rejects `/dev/udmabuf`
+//! replies with `failed` instead of disconnecting the client, allowing a clean
+//! fallback to [`super::shm::ShmBuffer`].
 
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 
 use anyhow::{Context, Result, bail, ensure};
 use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_client::{Dispatch, QueueHandle};
-use wayland_protocols::wp::linux_dmabuf::zv1::client::{
-    zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
-    zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
-};
 
 use super::PixelFormat;
 
@@ -29,6 +27,10 @@ pub const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
+/// 256-byte row-pitch alignment satisfies Apple Asahi (16 B), Intel (64 B),
+/// and AMD linear (256 B) DMA-BUF import requirements.
+pub const DMABUF_STRIDE_ALIGN: u32 = 256;
+
 // Linux `<linux/dma-buf.h>` `_IOW('b', 0, struct dma_buf_sync)`
 const DMA_BUF_IOCTL_SYNC: u64 = 0x4008_6200;
 const DMA_BUF_SYNC_READ: u64 = 1 << 0;
@@ -36,6 +38,7 @@ const DMA_BUF_SYNC_END: u64 = 1 << 2;
 
 // Linux `<linux/udmabuf.h>` `_IOW('u', 0x42, struct udmabuf_create)`
 const UDMABUF_CREATE: u64 = 0x4018_7542;
+const UDMABUF_FLAGS_CLOEXEC: u32 = 0x01;
 
 /// Minimum buffer size before fanning the memcpy out across worker threads.
 const PARALLEL_COPY_THRESHOLD: usize = 1024 * 1024;
@@ -67,6 +70,20 @@ pub fn drm_format_from_pixel(format: PixelFormat) -> u32 {
         PixelFormat::Argb8888 => DRM_FORMAT_ARGB8888,
         PixelFormat::Xbgr8888 => DRM_FORMAT_XBGR8888,
         PixelFormat::Abgr8888 => DRM_FORMAT_ABGR8888,
+    }
+}
+
+/// Compute the 256-byte aligned linear row stride for `width` pixels in `format`.
+pub fn aligned_stride(width: u32, format: PixelFormat) -> Result<u32> {
+    let raw = width
+        .checked_mul(format.bytes_per_pixel())
+        .context("DMA-BUF stride overflow")?;
+    let rem = raw % DMABUF_STRIDE_ALIGN;
+    if rem == 0 {
+        Ok(raw)
+    } else {
+        raw.checked_add(DMABUF_STRIDE_ALIGN - rem)
+            .context("DMA-BUF aligned stride overflow")
     }
 }
 
@@ -139,7 +156,7 @@ fn create_udmabuf(len: usize) -> Result<(OwnedFd, OwnedFd)> {
         .context("opening /dev/udmabuf")?;
     let request = UdmabufCreate {
         memfd: u32::try_from(memfd.as_raw_fd()).context("memfd descriptor out of u32 range")?,
-        flags: 0,
+        flags: UDMABUF_FLAGS_CLOEXEC,
         offset: 0,
         size: size as u64,
     };
@@ -156,9 +173,6 @@ fn create_udmabuf(len: usize) -> Result<(OwnedFd, OwnedFd)> {
     }
     // SAFETY: `dmabuf_raw` is a fresh owned DMA-BUF descriptor returned by the ioctl.
     let dmabuf = unsafe { OwnedFd::from_raw_fd(dmabuf_raw) };
-    // Best-effort FD_CLOEXEC so the DMA-BUF fd is never inherited across child execs.
-    // SAFETY: `dmabuf` is a valid open descriptor.
-    let _ = unsafe { libc::fcntl(dmabuf.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
     Ok((dmabuf, memfd))
 }
 
@@ -203,51 +217,45 @@ impl Drop for ReadSyncGuard<'_> {
     }
 }
 
-/// One linear `/dev/udmabuf` capture buffer registered with `zwp_linux_dmabuf_v1`.
-pub struct DmabufBuffer {
+/// Backing `/dev/udmabuf` allocation and CPU mapping awaiting compositor `wl_buffer`
+/// confirmation via `zwp_linux_buffer_params_v1::create`.
+///
+/// Dropping this before [`Self::into_buffer`] cleanly unmaps and closes all fds.
+pub struct PendingDmabuf {
     dmabuf_fd: OwnedFd,
-    /// Keeps the backing memfd pages alive for the lifetime of the mapping.
-    _memfd: OwnedFd,
+    memfd: OwnedFd,
     ptr: NonNull<u8>,
     len: usize,
-    buffer: WlBuffer,
     pub width: u32,
     pub height: u32,
     pub stride: u32,
     pub format: PixelFormat,
 }
 
-// SAFETY: The read-only mapping and descriptors are owned exclusively by this
-// struct and only accessed through `&self`/`&mut self`.
-unsafe impl Send for DmabufBuffer {}
+// SAFETY: The read-only mapping and descriptors are owned exclusively by this struct.
+unsafe impl Send for PendingDmabuf {}
 
-impl DmabufBuffer {
-    /// Allocate a linear `width x height` `/dev/udmabuf` buffer and wrap it as a `wl_buffer`.
-    pub fn new<D>(
-        dmabuf: &ZwpLinuxDmabufV1,
-        qh: &QueueHandle<D>,
-        width: u32,
-        height: u32,
-        format: PixelFormat,
-    ) -> Result<Self>
-    where
-        D: Dispatch<ZwpLinuxBufferParamsV1, ()> + Dispatch<WlBuffer, ()> + 'static,
-    {
+impl PendingDmabuf {
+    /// Allocate a 256-byte-stride-aligned `/dev/udmabuf` backing buffer, verify
+    /// `DMA_BUF_IOCTL_SYNC`, and mmap it for cached CPU reads.
+    pub fn new(width: u32, height: u32, format: PixelFormat) -> Result<Self> {
         ensure!(
             width > 0 && height > 0,
             "refusing to allocate a {width}x{height} DMA-BUF capture buffer"
         );
-        let stride = width
-            .checked_mul(format.bytes_per_pixel())
-            .context("DMA-BUF stride overflow")?;
+        let _wl_w = i32::try_from(width).context("DMA-BUF width exceeds i32")?;
+        let _wl_h = i32::try_from(height).context("DMA-BUF height exceeds i32")?;
+        let stride = aligned_stride(width, format)?;
         let len = (stride as usize)
             .checked_mul(height as usize)
             .context("DMA-BUF size overflow")?;
-        let wl_w = i32::try_from(width).context("DMA-BUF width exceeds i32")?;
-        let wl_h = i32::try_from(height).context("DMA-BUF height exceeds i32")?;
-        let drm_format = drm_format_from_pixel(format);
 
         let (dmabuf_fd, memfd) = create_udmabuf(len)?;
+        // Smoke-test read sync up front so kernels whose udmabuf rejects sync
+        // fail cleanly at allocation time and fall back to `wl_shm`.
+        {
+            let _probe = ReadSyncGuard::begin(&dmabuf_fd)?;
+        }
 
         // SAFETY: mapping `len` bytes from `memfd`, which is at least `len` bytes long.
         let map = unsafe {
@@ -268,31 +276,11 @@ impl DmabufBuffer {
         }
         let ptr = NonNull::new(map.cast::<u8>()).expect("mmap returned null without MAP_FAILED");
 
-        let params = dmabuf.create_params(qh, ());
-        params.add(
-            dmabuf_fd.as_fd(),
-            0,
-            0,
-            stride,
-            (DRM_FORMAT_MOD_LINEAR >> 32) as u32,
-            DRM_FORMAT_MOD_LINEAR as u32,
-        );
-        let buffer = params.create_immed(
-            wl_w,
-            wl_h,
-            drm_format,
-            zwp_linux_buffer_params_v1::Flags::empty(),
-            qh,
-            (),
-        );
-        params.destroy();
-
         Ok(Self {
             dmabuf_fd,
-            _memfd: memfd,
+            memfd,
             ptr,
             len,
-            buffer,
             width,
             height,
             stride,
@@ -300,6 +288,60 @@ impl DmabufBuffer {
         })
     }
 
+    pub fn dmabuf_fd(&self) -> BorrowedFd<'_> {
+        self.dmabuf_fd.as_fd()
+    }
+
+    /// Promote this backing allocation into a live [`DmabufBuffer`] once the
+    /// compositor confirms `zwp_linux_buffer_params_v1::created`.
+    pub fn into_buffer(self, buffer: WlBuffer) -> DmabufBuffer {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is wrapped in `ManuallyDrop`, so each field is moved out
+        // exactly once and `PendingDmabuf::drop` never runs.
+        let dmabuf_fd = unsafe { std::ptr::read(&this.dmabuf_fd) };
+        let memfd = unsafe { std::ptr::read(&this.memfd) };
+        DmabufBuffer {
+            dmabuf_fd,
+            _memfd: memfd,
+            ptr: this.ptr,
+            len: this.len,
+            buffer,
+            width: this.width,
+            height: this.height,
+            stride: this.stride,
+            format: this.format,
+        }
+    }
+}
+
+impl Drop for PendingDmabuf {
+    fn drop(&mut self) {
+        // SAFETY: `ptr`/`len` came from a successful `mmap` and are unmapped once.
+        unsafe {
+            libc::munmap(self.ptr.as_ptr().cast(), self.len);
+        }
+    }
+}
+
+/// One linear `/dev/udmabuf` capture buffer registered with `zwp_linux_dmabuf_v1`.
+pub struct DmabufBuffer {
+    dmabuf_fd: OwnedFd,
+    /// Keeps the backing memfd pages alive for the lifetime of the mapping.
+    _memfd: OwnedFd,
+    ptr: NonNull<u8>,
+    len: usize,
+    buffer: WlBuffer,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: PixelFormat,
+}
+
+// SAFETY: The read-only mapping and descriptors are owned exclusively by this
+// struct and only accessed through `&self`/`&mut self`.
+unsafe impl Send for DmabufBuffer {}
+
+impl DmabufBuffer {
     pub fn wl_buffer(&self) -> &WlBuffer {
         &self.buffer
     }
@@ -309,34 +351,51 @@ impl DmabufBuffer {
     }
 
     /// Synchronise for CPU read and copy the frame into an owned `Vec<u8>`.
+    ///
+    /// Note: kernel `udmabuf` currently implements no `begin_cpu_access` /
+    /// `end_cpu_access` hooks, so `DMA_BUF_IOCTL_SYNC` is a contract marker on
+    /// coherent platforms (x86_64, Apple Silicon) rather than an explicit cache
+    /// flush.
     pub fn copy_to_vec(&self) -> Result<Vec<u8>> {
         let _guard = ReadSyncGuard::begin(&self.dmabuf_fd)?;
         // SAFETY: `self.ptr` points to a valid read-only mapping of `self.len` bytes
         // for the lifetime of `&self`, synchronised by `_guard`.
         let src = unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) };
 
-        let mut dst = vec![0u8; self.len];
-        if self.len < PARALLEL_COPY_THRESHOLD {
-            dst.copy_from_slice(src);
-            return Ok(dst);
-        }
-
-        let threads = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-            .clamp(1, MAX_COPY_THREADS);
+        let mut dst = Vec::with_capacity(self.len);
+        let spare = &mut dst.spare_capacity_mut()[..self.len];
+        let threads = if self.len < PARALLEL_COPY_THRESHOLD {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .clamp(1, MAX_COPY_THREADS)
+        };
         if threads <= 1 {
-            dst.copy_from_slice(src);
-            return Ok(dst);
+            write_uninit_slice(spare, src);
+        } else {
+            let chunk = self.len.div_ceil(threads);
+            std::thread::scope(|scope| {
+                for (from, to) in src.chunks(chunk).zip(spare.chunks_mut(chunk)) {
+                    scope.spawn(move || write_uninit_slice(to, from));
+                }
+            });
         }
-
-        let chunk = self.len.div_ceil(threads);
-        std::thread::scope(|scope| {
-            for (from, to) in src.chunks(chunk).zip(dst.chunks_mut(chunk)) {
-                scope.spawn(move || to.copy_from_slice(from));
-            }
-        });
+        // SAFETY: Every byte in `0..self.len` was written from `src` above.
+        unsafe {
+            dst.set_len(self.len);
+        }
         Ok(dst)
+    }
+}
+
+fn write_uninit_slice(dst: &mut [MaybeUninit<u8>], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`, and `src` is valid
+    // initialized memory of length `dst.len()`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
     }
 }
 
@@ -366,6 +425,16 @@ mod tests {
             assert_eq!(pixel_format_from_drm(fourcc), Some(fmt));
         }
         assert_eq!(pixel_format_from_drm(u32::from_le_bytes(*b"RG16")), None);
+    }
+
+    #[test]
+    fn stride_is_aligned_to_256_bytes_for_cross_gpu_linear_import() {
+        // 2732 * 4 = 10928 -> 11008 (multiple of 16, 64, and 256)
+        assert_eq!(aligned_stride(2732, PixelFormat::Xrgb8888).unwrap(), 11_008);
+        // 2360 * 4 = 9440 -> 9472
+        assert_eq!(aligned_stride(2360, PixelFormat::Xrgb8888).unwrap(), 9_472);
+        // Exact multiple stays unchanged
+        assert_eq!(aligned_stride(256, PixelFormat::Xrgb8888).unwrap(), 1_024);
     }
 
     #[test]

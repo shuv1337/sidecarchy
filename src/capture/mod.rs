@@ -17,6 +17,7 @@
 //! Frames are reference-counted, so retaining one costs nothing beyond the
 //! allocation that already happened.
 
+pub mod dmabuf;
 pub mod screencopy;
 pub mod shm;
 pub mod wayland;
@@ -253,7 +254,7 @@ pub(crate) struct CaptureSink {
     tx: watch::Sender<Option<Arc<RawFrame>>>,
     stop: Arc<AtomicBool>,
     sequence: u64,
-    last_delivery: Option<Instant>,
+    last_request: Option<Instant>,
     interval: Option<Duration>,
 }
 
@@ -262,10 +263,16 @@ impl CaptureSink {
         self.stop.load(Ordering::Relaxed) || self.tx.is_closed()
     }
 
+    /// Record when a capture request was submitted so pacing measures from
+    /// request start rather than adding `interval` on top of capture latency.
+    pub(crate) fn note_request(&mut self) {
+        self.last_request = Some(Instant::now());
+    }
+
     /// How long to wait before asking for the next frame, honouring `max_fps`.
     pub(crate) fn pacing_delay(&self) -> Option<Duration> {
         let interval = self.interval?;
-        let last = self.last_delivery?;
+        let last = self.last_request?;
         interval.checked_sub(last.elapsed())
     }
 
@@ -273,7 +280,6 @@ impl CaptureSink {
     pub(crate) fn publish(&mut self, mut frame: RawFrame) {
         self.sequence += 1;
         frame.sequence = self.sequence;
-        self.last_delivery = Some(Instant::now());
         // A send error only means every receiver is gone; the loop notices via
         // `should_stop` on its next pass.
         let _ = self.tx.send(Some(Arc::new(frame)));
@@ -293,7 +299,7 @@ pub fn start(config: CaptureConfig) -> Result<CaptureSession> {
         tx,
         stop: Arc::clone(&stop),
         sequence: 0,
-        last_delivery: None,
+        last_request: None,
         interval: config.frame_interval(),
     };
 
@@ -671,7 +677,7 @@ mod tests {
             tx,
             stop: Arc::new(AtomicBool::new(false)),
             sequence: 0,
-            last_delivery: None,
+            last_request: None,
             interval: Some(Duration::from_millis(33)),
         };
         sink.publish(frame(PixelFormat::Xrgb8888, 2, 2, 8));
@@ -698,13 +704,20 @@ mod tests {
             tx,
             stop: Arc::new(AtomicBool::new(false)),
             sequence: 0,
-            last_delivery: None,
+            last_request: None,
             interval: Some(Duration::from_millis(100)),
         };
         assert_eq!(sink.pacing_delay(), None, "no delay before the first frame");
+        sink.note_request();
         sink.publish(frame(PixelFormat::Xrgb8888, 1, 1, 4));
-        let delay = sink.pacing_delay().expect("a delay right after publishing");
+        let delay = sink.pacing_delay().expect("a delay right after requesting");
         assert!(delay <= Duration::from_millis(100) && delay > Duration::from_millis(50));
+
+        // When a capture takes longer than the frame interval, pacing must not
+        // add a full extra interval on top of capture time.
+        sink.last_request = Some(Instant::now() - Duration::from_millis(150));
+        sink.publish(frame(PixelFormat::Xrgb8888, 1, 1, 4));
+        assert_eq!(sink.pacing_delay(), None);
     }
 
     #[test]
@@ -714,9 +727,10 @@ mod tests {
             tx,
             stop: Arc::new(AtomicBool::new(false)),
             sequence: 0,
-            last_delivery: None,
+            last_request: None,
             interval: None,
         };
+        sink.note_request();
         sink.publish(frame(PixelFormat::Xrgb8888, 1, 1, 4));
         assert_eq!(sink.pacing_delay(), None);
     }
@@ -728,7 +742,7 @@ mod tests {
             tx,
             stop: Arc::new(AtomicBool::new(false)),
             sequence: 0,
-            last_delivery: None,
+            last_request: None,
             interval: None,
         };
         assert!(!sink.should_stop());

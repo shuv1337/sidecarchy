@@ -45,7 +45,14 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
     ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
 };
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+};
 
+use super::dmabuf::{
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888,
+    DRM_FORMAT_XRGB8888, DmabufBuffer, parse_modifiers, pixel_format_from_drm,
+};
 use super::shm::{ShmBuffer, bytes_per_pixel};
 use super::{CaptureConfig, CaptureSink, PixelFormat, RawFrame};
 use crate::compositor::Transform;
@@ -115,10 +122,11 @@ struct BufferConstraints {
     width: u32,
     height: u32,
     shm_formats: Vec<wl_shm::Format>,
+    dmabuf_formats: Vec<(u32, Vec<u64>)>,
 }
 
 impl BufferConstraints {
-    /// Pick the first format we can actually decode, preferring the opaque
+    /// Pick the first shm format we can actually decode, preferring the opaque
     /// 32-bit ones the compositor is most likely to render natively.
     fn choose_format(&self) -> Option<wl_shm::Format> {
         const PREFERRED: [wl_shm::Format; 4] = [
@@ -138,8 +146,57 @@ impl BufferConstraints {
             })
     }
 
-    fn is_usable(&self) -> bool {
-        self.width > 0 && self.height > 0 && self.choose_format().is_some()
+    /// Pick a linear 32-bit DMA-BUF format usable with `/dev/udmabuf`.
+    fn choose_dmabuf_format(&self) -> Option<PixelFormat> {
+        const PREFERRED: [u32; 4] = [
+            DRM_FORMAT_XRGB8888,
+            DRM_FORMAT_ARGB8888,
+            DRM_FORMAT_XBGR8888,
+            DRM_FORMAT_ABGR8888,
+        ];
+        PREFERRED.into_iter().find_map(|fourcc| {
+            let offered = self
+                .dmabuf_formats
+                .iter()
+                .any(|(fmt, mods)| *fmt == fourcc && mods.contains(&DRM_FORMAT_MOD_LINEAR));
+            offered.then(|| pixel_format_from_drm(fourcc)).flatten()
+        })
+    }
+
+    fn is_usable(&self, allow_dmabuf: bool) -> bool {
+        self.width > 0
+            && self.height > 0
+            && (self.choose_format().is_some()
+                || (allow_dmabuf && self.choose_dmabuf_format().is_some()))
+    }
+}
+
+enum CapturePool {
+    Dmabuf {
+        buffers: [DmabufBuffer; 2],
+        next: usize,
+    },
+    Shm(ShmBuffer),
+}
+
+impl CapturePool {
+    fn is_dmabuf(&self) -> bool {
+        matches!(self, Self::Dmabuf { .. })
+    }
+
+    fn matches(&self, constraints: &BufferConstraints, dmabuf_disabled: bool) -> bool {
+        match self {
+            Self::Dmabuf { buffers, .. } => {
+                !dmabuf_disabled
+                    && constraints.choose_dmabuf_format().is_some_and(|fmt| {
+                        buffers[0].matches(constraints.width, constraints.height, fmt)
+                    })
+            }
+            Self::Shm(buf) => constraints.choose_format().is_some_and(|fmt| {
+                let stride = constraints.width * bytes_per_pixel(fmt).unwrap_or(4);
+                buf.matches(constraints.width, constraints.height, stride, fmt)
+            }),
+        }
     }
 }
 
@@ -158,7 +215,9 @@ enum FrameOutcome {
 
 struct State {
     shm: WlShm,
+    dmabuf: Option<ZwpLinuxDmabufV1>,
     outputs: Vec<(WlOutput, OutputIdentity)>,
+    pending_constraints: BufferConstraints,
     constraints: BufferConstraints,
     /// Set on `session.done`, cleared once acted on.
     constraints_dirty: bool,
@@ -221,6 +280,9 @@ fn setup(config: &CaptureConfig) -> Result<Setup> {
     let shm: WlShm = globals
         .bind(&qh, 1..=2, ())
         .context("binding wl_shm (required for CPU capture)")?;
+    // Opportunistically bind `zwp_linux_dmabuf_v1` (v2+ for `create_immed`).
+    // If absent we fall back cleanly to `wl_shm`.
+    let dmabuf: Option<ZwpLinuxDmabufV1> = globals.bind(&qh, 2..=4, ()).ok();
     let source_manager: ExtOutputImageCaptureSourceManagerV1 = globals
         .bind(&qh, 1..=1, ())
         .context("binding ext_output_image_capture_source_manager_v1")?;
@@ -230,7 +292,9 @@ fn setup(config: &CaptureConfig) -> Result<Setup> {
 
     let mut state = State {
         shm,
+        dmabuf,
         outputs: Vec::new(),
+        pending_constraints: BufferConstraints::default(),
         constraints: BufferConstraints::default(),
         constraints_dirty: false,
         session_stopped: false,
@@ -292,16 +356,20 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
         ext_image_copy_capture_manager_v1::Options::empty()
     };
 
-    let mut buffer: Option<ShmBuffer> = None;
+    let mut pool: Option<CapturePool> = None;
+    let mut dmabuf_disabled = state.dmabuf.is_none();
+    let mut dmabuf_succeeded = false;
+    let mut dmabuf_consecutive_failures: u32 = 0;
 
     'session: while !sink.should_stop() {
+        state.pending_constraints = BufferConstraints::default();
         state.constraints = BufferConstraints::default();
         state.constraints_dirty = false;
         state.session_stopped = false;
-        buffer = None;
+        pool = None;
 
         let session = copy_manager.create_session(&source, options, &qh, ());
-        // The compositor answers with buffer_size/shm_format/done.
+        // The compositor answers with buffer_size/shm_format/dmabuf_format/done.
         if let Err(err) = wait_for(&conn, &mut queue, &mut state, sink, |s| {
             s.constraints_dirty || s.session_stopped
         }) {
@@ -325,20 +393,20 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
 
             if state.constraints_dirty {
                 state.constraints_dirty = false;
-                if !state.constraints.is_usable() {
+                if !state.constraints.is_usable(!dmabuf_disabled) {
                     tracing::warn!(
                         constraints = ?state.constraints,
-                        "capture session offered no usable shm format; retrying"
+                        "capture session offered no usable buffer format; retrying"
                     );
                     session.destroy();
                     std::thread::sleep(Duration::from_millis(250));
                     continue 'session;
                 }
-                buffer = None;
+                pool = None;
             }
 
             let constraints = state.constraints.clone();
-            if !constraints.is_usable() {
+            if !constraints.is_usable(!dmabuf_disabled) {
                 if wait_for(&conn, &mut queue, &mut state, sink, |s| {
                     s.constraints_dirty || s.session_stopped
                 })
@@ -350,16 +418,66 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
                 continue;
             }
 
-            let format = constraints
-                .choose_format()
-                .expect("usable implies a format");
-            let stride = constraints.width * bytes_per_pixel(format).unwrap_or(4);
-            if buffer
+            if pool
                 .as_ref()
-                .is_none_or(|b| !b.matches(constraints.width, constraints.height, stride, format))
+                .is_none_or(|p| !p.matches(&constraints, dmabuf_disabled))
             {
-                buffer = Some(
-                    ShmBuffer::new(
+                let mut allocated: Option<CapturePool> = None;
+                if !dmabuf_disabled
+                    && let (Some(dmabuf_global), Some(fmt)) =
+                        (&state.dmabuf, constraints.choose_dmabuf_format())
+                {
+                    match (
+                        DmabufBuffer::new(
+                            dmabuf_global,
+                            &qh,
+                            constraints.width,
+                            constraints.height,
+                            fmt,
+                        ),
+                        DmabufBuffer::new(
+                            dmabuf_global,
+                            &qh,
+                            constraints.width,
+                            constraints.height,
+                            fmt,
+                        ),
+                    ) {
+                        (Ok(b0), Ok(b1)) => {
+                            tracing::info!(
+                                transport = "dmabuf",
+                                width = constraints.width,
+                                height = constraints.height,
+                                stride = b0.stride,
+                                ?fmt,
+                                "capture buffers allocated"
+                            );
+                            allocated = Some(CapturePool::Dmabuf {
+                                buffers: [b0, b1],
+                                next: 0,
+                            });
+                        }
+                        (Err(err), _) | (_, Err(err)) => {
+                            tracing::info!(
+                                error = %err,
+                                "DMA-BUF (/dev/udmabuf) capture unavailable; falling back to wl_shm"
+                            );
+                            dmabuf_disabled = true;
+                        }
+                    }
+                }
+                if allocated.is_none() {
+                    let Some(format) = constraints.choose_format() else {
+                        tracing::warn!(
+                            constraints = ?constraints,
+                            "capture session offered no usable shm format after DMA-BUF fallback; retrying"
+                        );
+                        session.destroy();
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue 'session;
+                    };
+                    let stride = constraints.width * bytes_per_pixel(format).unwrap_or(4);
+                    let shm_buf = ShmBuffer::new(
                         &state.shm,
                         &qh,
                         constraints.width,
@@ -367,17 +485,19 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
                         stride,
                         format,
                     )
-                    .context("allocating the capture buffer")?,
-                );
-                tracing::debug!(
-                    width = constraints.width,
-                    height = constraints.height,
-                    stride,
-                    ?format,
-                    "capture buffer allocated"
-                );
+                    .context("allocating the capture buffer")?;
+                    tracing::info!(
+                        transport = "shm",
+                        width = constraints.width,
+                        height = constraints.height,
+                        stride,
+                        ?format,
+                        "capture buffer allocated"
+                    );
+                    allocated = Some(CapturePool::Shm(shm_buf));
+                }
+                pool = allocated;
             }
-            let shm_buffer = buffer.as_ref().expect("just allocated");
 
             // Frame pacing: sleep before asking rather than after receiving, so
             // the compositor is never made to render a frame we will discard.
@@ -389,10 +509,24 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
                 }
             }
 
+            let active_slot = match pool.as_mut().expect("just allocated") {
+                CapturePool::Dmabuf { next, .. } => {
+                    let slot = *next;
+                    *next = 1 - slot;
+                    slot
+                }
+                CapturePool::Shm(_) => 0,
+            };
+            let wl_buf = match pool.as_ref().expect("just allocated") {
+                CapturePool::Dmabuf { buffers, .. } => buffers[active_slot].wl_buffer(),
+                CapturePool::Shm(shm_buffer) => shm_buffer.wl_buffer(),
+            };
+
             state.outcome = FrameOutcome::Pending;
             state.damaged = false;
+            sink.note_request();
             let frame = session.create_frame(&qh, ());
-            frame.attach_buffer(shm_buffer.wl_buffer());
+            frame.attach_buffer(wl_buf);
             // Ask for everything: we re-encode whole frames, so partial damage
             // would only complicate the copy for no gain at this milestone.
             frame.damage_buffer(0, 0, constraints.width as i32, constraints.height as i32);
@@ -410,12 +544,21 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
 
             match outcome {
                 FrameOutcome::Ready => {
-                    let raw = copy_out(shm_buffer, state.frame_transform)?;
+                    let raw = match pool.as_ref().expect("just allocated") {
+                        CapturePool::Dmabuf { buffers, .. } => {
+                            dmabuf_succeeded = true;
+                            dmabuf_consecutive_failures = 0;
+                            copy_out_dmabuf(&buffers[active_slot], state.frame_transform)?
+                        }
+                        CapturePool::Shm(shm_buffer) => {
+                            copy_out(shm_buffer, state.frame_transform)?
+                        }
+                    };
                     sink.publish(raw);
                 }
                 FrameOutcome::Reconfigure => {
                     tracing::debug!("capture buffer constraints changed; reallocating");
-                    buffer = None;
+                    pool = None;
                     // `done` follows; loop round and pick the new constraints up.
                 }
                 FrameOutcome::Stopped => {
@@ -423,6 +566,18 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
                     continue 'session;
                 }
                 FrameOutcome::Failed => {
+                    if pool.as_ref().is_some_and(CapturePool::is_dmabuf) {
+                        dmabuf_consecutive_failures += 1;
+                        if !dmabuf_succeeded || dmabuf_consecutive_failures >= 3 {
+                            tracing::warn!(
+                                "compositor rejected DMA-BUF capture; falling back to wl_shm"
+                            );
+                            dmabuf_disabled = true;
+                            pool = None;
+                            session.destroy();
+                            continue 'session;
+                        }
+                    }
                     tracing::warn!("capture frame failed; rebuilding the session");
                     session.destroy();
                     std::thread::sleep(Duration::from_millis(100));
@@ -435,10 +590,28 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
             }
         }
     }
-    drop(buffer);
+    drop(pool);
+    if let Some(dmabuf) = state.dmabuf {
+        dmabuf.destroy();
+    }
     source.destroy();
     copy_manager.destroy();
     Ok(())
+}
+
+/// Copy the synchronised DMA-BUF mapping into an owned frame.
+fn copy_out_dmabuf(buffer: &DmabufBuffer, transform: Transform) -> Result<RawFrame> {
+    let data = buffer.copy_to_vec()?;
+    Ok(RawFrame {
+        width: buffer.width,
+        height: buffer.height,
+        stride: buffer.stride,
+        format: buffer.format,
+        transform,
+        data,
+        captured_at: Instant::now(),
+        sequence: 0,
+    })
 }
 
 /// Copy the mapped buffer into an owned frame.
@@ -620,6 +793,30 @@ impl Dispatch<WlBuffer, ()> for State {
     }
 }
 
+impl Dispatch<ZwpLinuxDmabufV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ZwpLinuxDmabufV1,
+        _: <ZwpLinuxDmabufV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpLinuxBufferParamsV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ZwpLinuxBufferParamsV1,
+        _: <ZwpLinuxBufferParamsV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for State {
     fn event(
         _: &mut Self,
@@ -668,18 +865,25 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
         use ext_image_copy_capture_session_v1::Event;
         match event {
             Event::BufferSize { width, height } => {
-                state.constraints.width = width;
-                state.constraints.height = height;
+                state.pending_constraints.width = width;
+                state.pending_constraints.height = height;
             }
             Event::ShmFormat {
                 format: WEnum::Value(format),
             } => {
-                state.constraints.shm_formats.push(format);
+                state.pending_constraints.shm_formats.push(format);
             }
-            // DMA-BUF is a later milestone (PLAN D5); ignoring these keeps the
-            // shm path authoritative.
-            Event::DmabufDevice { .. } | Event::DmabufFormat { .. } => {}
-            Event::Done => state.constraints_dirty = true,
+            Event::DmabufDevice { .. } => {}
+            Event::DmabufFormat { format, modifiers } => {
+                state
+                    .pending_constraints
+                    .dmabuf_formats
+                    .push((format, parse_modifiers(&modifiers)));
+            }
+            Event::Done => {
+                state.constraints = std::mem::take(&mut state.pending_constraints);
+                state.constraints_dirty = true;
+            }
             Event::Stopped => state.session_stopped = true,
             _ => {}
         }
@@ -748,9 +952,11 @@ mod tests {
             width: 2732,
             height: 2048,
             shm_formats: vec![wl_shm::Format::Abgr8888, wl_shm::Format::Xrgb8888],
+            dmabuf_formats: Vec::new(),
         };
         assert_eq!(c.choose_format(), Some(wl_shm::Format::Xrgb8888));
-        assert!(c.is_usable());
+        assert!(c.is_usable(true));
+        assert!(c.is_usable(false));
     }
 
     #[test]
@@ -759,8 +965,51 @@ mod tests {
             width: 16,
             height: 16,
             shm_formats: vec![wl_shm::Format::Bgra8888],
+            dmabuf_formats: Vec::new(),
         };
         assert_eq!(c.choose_format(), Some(wl_shm::Format::Bgra8888));
+    }
+
+    #[test]
+    fn dmabuf_format_choice_requires_linear_modifier_and_prefers_xrgb() {
+        let c = BufferConstraints {
+            width: 2732,
+            height: 2048,
+            shm_formats: Vec::new(),
+            dmabuf_formats: vec![
+                (DRM_FORMAT_XRGB8888, vec![0x0100_0000_0000_0001]), // tiled only
+                (DRM_FORMAT_XBGR8888, vec![DRM_FORMAT_MOD_LINEAR]),
+            ],
+        };
+        assert_eq!(c.choose_dmabuf_format(), Some(PixelFormat::Xbgr8888));
+        assert!(c.is_usable(true));
+        assert!(!c.is_usable(false));
+
+        let c_linear_xrgb = BufferConstraints {
+            width: 2732,
+            height: 2048,
+            shm_formats: Vec::new(),
+            dmabuf_formats: vec![
+                (DRM_FORMAT_XBGR8888, vec![DRM_FORMAT_MOD_LINEAR]),
+                (
+                    DRM_FORMAT_XRGB8888,
+                    vec![0x0100_0000_0000_0001, DRM_FORMAT_MOD_LINEAR],
+                ),
+            ],
+        };
+        assert_eq!(
+            c_linear_xrgb.choose_dmabuf_format(),
+            Some(PixelFormat::Xrgb8888)
+        );
+
+        let c_tiled_only = BufferConstraints {
+            width: 2732,
+            height: 2048,
+            shm_formats: Vec::new(),
+            dmabuf_formats: vec![(DRM_FORMAT_XRGB8888, vec![0x0100_0000_0000_0001])],
+        };
+        assert_eq!(c_tiled_only.choose_dmabuf_format(), None);
+        assert!(!c_tiled_only.is_usable(true));
     }
 
     #[test]
@@ -769,9 +1018,10 @@ mod tests {
             width: 100,
             height: 100,
             shm_formats: vec![wl_shm::Format::Rgb565],
+            dmabuf_formats: Vec::new(),
         };
         assert_eq!(c.choose_format(), None);
-        assert!(!c.is_usable());
+        assert!(!c.is_usable(true));
     }
 
     #[test]
@@ -780,7 +1030,8 @@ mod tests {
             width: 0,
             height: 1080,
             shm_formats: vec![wl_shm::Format::Xrgb8888],
+            dmabuf_formats: Vec::new(),
         };
-        assert!(!c.is_usable());
+        assert!(!c.is_usable(true));
     }
 }

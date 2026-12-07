@@ -41,6 +41,8 @@ Item {
   property double pairingExpiresMs: 0
   property var pairingCandidate: null
   property string pairingError: ""
+  readonly property bool pairingHasUri: pairingState === "qr" && pairingSecret.uri.length > 0
+  readonly property bool pairingUriCopied: pairingState === "qr" && pairingSecret.copied
   property var pairedReceivers: []
   property double sessionStartedMs: 0
   readonly property var view: Model.deriveView(snapshot())
@@ -123,6 +125,9 @@ Item {
   Component.onDestruction: {
     disposing = true
     cancelPairing()
+    uriClipboardTimeout.stop()
+    if (uriClipboard.running) uriClipboard.signal(15)
+    uriClipboard.stdinEnabled = false
     // Do not send stop: destroying the Socket relinquishes the backend Lease.
   }
 
@@ -924,6 +929,13 @@ Item {
   }
 
   function clearPairingDetails() {
+    pairingCopiedTimer.stop()
+    uriClipboardTimeout.stop()
+    pairingSecret.uri = ""
+    pairingSecret.pendingCopy = ""
+    pairingSecret.copied = false
+    if (uriClipboard.running) uriClipboard.signal(15)
+    uriClipboard.stdinEnabled = false
     pairingTxId = ""
     pairingQrMatrix = []
     pairingSenderFpShort = ""
@@ -944,6 +956,16 @@ Item {
     clearPairingDetails()
     pairingError = ""
     pairingState = "idle"
+  }
+
+  function copyPairingUri() {
+    if (pairingState !== "qr" || !pairingHasUri || Date.now() >= pairingExpiresMs) return false
+    if (uriClipboard.running) return false
+    pairingSecret.pendingCopy = pairingSecret.uri
+    uriClipboard.stdinEnabled = true
+    uriClipboardTimeout.restart()
+    uriClipboard.exec([sysBin("wl-copy"), "--sensitive", "--type", "text/plain"])
+    return true
   }
 
   function confirmPairing() {
@@ -986,8 +1008,66 @@ Item {
   }
 
   onWifiAvailableChanged: if (!wifiAvailable) {
-    if (pairingState !== "idle") cancelPairing()
+    if (pairingState !== "idle" || pairingSecret.uri !== "") cancelPairing()
     pairedReceivers = []
+  }
+
+  QtObject {
+    id: pairingSecret
+    property string uri: ""
+    property string pendingCopy: ""
+    property bool copied: false
+  }
+
+  Timer {
+    id: pairingCopiedTimer
+    interval: 2500
+    onTriggered: pairingSecret.copied = false
+  }
+
+  Timer {
+    id: uriClipboardTimeout
+    interval: 3000
+    onTriggered: {
+      pairingSecret.pendingCopy = ""
+      if (uriClipboard.running) uriClipboard.signal(15)
+      uriClipboard.stdinEnabled = false
+    }
+  }
+
+  Process {
+    id: uriClipboard
+    stdinEnabled: true
+    onStarted: {
+      const payload = pairingSecret.pendingCopy
+      pairingSecret.pendingCopy = ""
+      if (!payload) {
+        signal(15)
+        stdinEnabled = false
+        return
+      }
+      if (stdinEnabled) write(payload)
+      stdinEnabled = false
+    }
+    onRunningChanged: {
+      if (!running) {
+        uriClipboardTimeout.stop()
+        pairingSecret.pendingCopy = ""
+        stdinEnabled = false
+      }
+    }
+    onExited: function(exitCode, exitStatus) {
+      uriClipboardTimeout.stop()
+      pairingSecret.pendingCopy = ""
+      stdinEnabled = false
+      if (exitCode === 0 && exitStatus === 0 && root.pairingState === "qr" && root.pairingHasUri) {
+        pairingSecret.copied = true
+        pairingCopiedTimer.restart()
+      } else {
+        pairingCopiedTimer.stop()
+        pairingSecret.copied = false
+      }
+    }
   }
 
   Lib.OneShot { id: pairedList }
@@ -996,6 +1076,11 @@ Item {
     id: pairChild
     onReady: function(event) {
       if (root.pairingState !== "starting") return
+      pairingCopiedTimer.stop()
+      uriClipboardTimeout.stop()
+      pairingSecret.uri = event.qr_uri || ""
+      pairingSecret.pendingCopy = ""
+      pairingSecret.copied = false
       root.pairingTxId = event.tx_id
       root.pairingQrMatrix = event.qr_matrix
       root.pairingSenderFpShort = event.sender_fp_short
@@ -1004,6 +1089,13 @@ Item {
     }
     onCandidate: function(event) {
       if (root.pairingState !== "qr") return
+      pairingCopiedTimer.stop()
+      uriClipboardTimeout.stop()
+      pairingSecret.uri = ""
+      pairingSecret.pendingCopy = ""
+      pairingSecret.copied = false
+      if (uriClipboard.running) uriClipboard.signal(15)
+      uriClipboard.stdinEnabled = false
       root.pairingQrMatrix = []
       root.pairingCandidate = event
       root.pairingState = "candidate"

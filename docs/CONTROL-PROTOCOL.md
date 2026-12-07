@@ -128,7 +128,10 @@ USB receiver that sends no id proceeds with
 
 `pair --qr --json` is interactive. Read one ASCII JSON event per line:
 `ready` contains `tx_id`, `qr_uri`, `qr_matrix` (rows of 0/1), `sender_fp_short`,
-and `expires_in_s`. Keep the URI and matrix in memory only. `candidate`
+and `expires_in_s`. Keep the URI and matrix in memory only (`tok`/`qr_uri` must
+never appear in CLI argv, logs, crash dumps, IPC, `settings.json`, or on-disk
+clipboard history; only user-initiated stdin-only copy marked `--sensitive` /
+`x-kde-passwordManagerHint` is permitted for paste-based pairing fallback). `candidate`
 contains the verified `receiver_id`, `name`, `peer_fp`, `peer_fp_short` and
 `address`. Send `{"type":"confirm","tx_id":"…"}` only after the user checks
 the fingerprint. `dial_manual` also requires `address` (literal `ip:port`).

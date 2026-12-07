@@ -44,17 +44,30 @@ Item {
     property double pairingExpiresMs: 0
     property var pairingCandidate: null
     property string pairingError: ""
+    property bool pairingHasUri: false
+    property bool pairingUriCopied: false
     property var pairedReceivers: []
     property int cancels: 0
+    property int copyUriCalls: 0
 
     function startQrPairing() {
       pairingQrMatrix = Array.from({ length: 21 }, function() { return Array(21).fill(1) })
+      pairingHasUri = true
+      pairingUriCopied = false
       pairingExpiresMs = Date.now() + 120000
       pairingState = "qr"
+    }
+    function copyPairingUri() {
+      if (pairingState !== "qr" || !pairingHasUri) return false
+      copyUriCalls++
+      pairingUriCopied = true
+      return true
     }
     function cancelPairing() {
       cancels++
       pairingQrMatrix = []
+      pairingHasUri = false
+      pairingUriCopied = false
       pairingState = "idle"
     }
 
@@ -378,10 +391,39 @@ Item {
         const dark = pixel(4 * unit, 4 * unit)
         assertTrue("qr.darkModule", pixel(0, 0) !== dark, "module and margin both " + dark)
       } else assertTrue("qr.painted", false)
+      const copyBtn = named(panel, "copyPairingUriButton")
+      const manualBtn = named(panel, "manualDialToggle")
+      const manualHint = named(panel, "manualDialHint")
+      assertTrue("copyUri.visibleInQr", copyBtn && copyBtn.visible)
+      assertEq("copyUri.enabledInQr", copyBtn.enabled, true)
+      assertEq("copyUri.initialText", copyBtn.text, "action.copyPairingUri")
+      copyBtn.clicked()
+      assertEq("copyUri.called", fakeService.copyUriCalls, 1)
+      assertEq("copyUri.copiedText", copyBtn.text, "action.copied")
+
+      assertTrue("manualHint.hiddenInitially", manualHint && !manualHint.visible)
+      manualBtn.clicked()
+      assertEq("manualHint.visibleWhenExpanded", manualHint.visible, true)
+      assertEq("manualHint.text", manualHint.text, "pair.manualHint")
+
+      fakeService.pairingCandidate = { name: "Test iPad", peer_fp_short: "0000-0000" }
+      fakeService.pairingHasUri = false
+      fakeService.pairingUriCopied = false
+      fakeService.pairingState = "candidate"
+      assertEq("copyUri.hiddenInCandidate", copyBtn.visible, false)
+      assertEq("manualHint.hiddenInCandidate", manualHint.visible, false)
+
+      fakeService.pairingState = "done"
+      assertEq("copyUri.hiddenInDone", copyBtn.visible, false)
+
+      fakeService.pairingState = "qr"
+      fakeService.pairingHasUri = false
+      assertEq("copyUri.hiddenWithoutUri", copyBtn.visible, false)
+
       panel.opened = false
       assertEq("pair.cancel", fakeService.cancels, 1)
       assertEq("pair.matrixCleared", fakeService.pairingQrMatrix.length, 0)
-      recordTest("qr_quiet_zone_and_panel_close", before === failures.length)
+      recordTest("qr_quiet_zone_copy_uri_and_panel_close", before === failures.length)
     } else if (stepIndex === 15) {
       const before = failures.length
       panel.opened = true

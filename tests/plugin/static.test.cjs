@@ -113,6 +113,7 @@ test('multiline labels with receiver or backend text use word wrap with long-tok
   const bindings = {
     'ui/ConditionNotice.qml': ['root.titleText', 'root.bodyText', 'root.versionLine', 'root.detailLine', 'root.commandText'],
     'ui/PanelContent.qml': ['receiver.not_found_detail'],
+    'ui/PairingSheet.qml': ['pair.manualHint'],
     'ui/SessionBlock.qml': ['root.receiverText', 'root.outputText', 'root.encoderText']
   }
   for (const [file, markers] of Object.entries(bindings)) {
@@ -151,11 +152,30 @@ test('UI QML files use Omarchy theme tokens rather than hardcoded hex colors', (
   }
 })
 
-test('interactive QR data stays out of IPC, clipboard, logs, and inline settings', () => {
+test('interactive QR data stays out of IPC, clipboard argv, logs, and inline settings', () => {
   for (const name of ['lib/PairingSession.qml', 'ui/PairingSheet.qml']) {
     const code = stripCommentsAndStrings(fs.readFileSync(path.join(ROOT, name), 'utf8'))
     assert.doesNotMatch(code, /\b(qr_uri|tok|console|copyCommand|updateEntryInline|OneShot|IpcHandler)\b/)
   }
+  const serviceCode = stripCommentsAndStrings(fs.readFileSync(path.join(ROOT, 'Service.qml'), 'utf8'))
+  const secretTokenRe = /\b(qr_uri|tok|pairingSecret)\b/
+  for (const line of serviceCode.split('\n')) {
+    if (/\b(console|updateEntryInline|execDetached|exec)\b/.test(line)) {
+      assert.doesNotMatch(line, secretTokenRe, `Service.qml sensitive sink must not reference pairing secrets: ${line.trim()}`)
+    }
+  }
+  for (const fnName of ['snapshot', 'persist', 'copyCommand', 'notifyEnded', 'openLogs']) {
+    const blocks = extractBlocks(serviceCode, new RegExp(`\\bfunction\\s+${fnName}\\s*\\([^)]*\\)\\s*\\{`, 'g'))
+    assert.ok(blocks.length === 1, `Expected Service.qml function ${fnName}`)
+    assert.doesNotMatch(blocks[0], secretTokenRe, `Service.qml ${fnName}() must not reference pairing secrets`)
+  }
+  for (const ipcBlock of extractBlocks(serviceCode, /\bIpcHandler\s*\{/g)) {
+    assert.doesNotMatch(ipcBlock, secretTokenRe, 'Service.qml IpcHandler must not reference pairing secrets')
+  }
+  const modelCode = stripCommentsAndStrings(fs.readFileSync(path.join(ROOT, 'lib/Model.js'), 'utf8'))
+  const statusBlocks = extractBlocks(modelCode, /\bfunction\s+buildStatusJson\s*\([^)]*\)\s*\{/g)
+  assert.equal(statusBlocks.length, 1, 'Expected lib/Model.js buildStatusJson()')
+  assert.doesNotMatch(statusBlocks[0], /\b(qr_uri|tok)\b/, 'buildStatusJson() must not expose qr_uri or tok')
   assert.equal(JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'))).version, '0.1.2')
 })
 

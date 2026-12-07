@@ -16,6 +16,12 @@ HERE = Path(__file__).resolve().parent
 PLUGIN = "dev.shuv.sidecarchy"
 HARNESS = "sidecarchy.harness"
 CLEAN_EXIT = "Result=success\nExecMainCode=1\nExecMainStatus=0\n"
+TEST_PAIR_URI = (
+    "sidecarchy://pair?v=1&sid=test-sender-01"
+    "&sfp=xqRfj6KFR_jWV771835IYLqcI7eJFiraxeqGyxH7WG0"
+    "&tok=AAECAwQFBgcICQoLDA0ODw"
+)
+TEST_PAIR_TOK = "AAECAwQFBgcICQoLDA0ODw"
 
 
 def receiver(udid="test-usb"):
@@ -267,10 +273,119 @@ class ControllerTests(unittest.TestCase):
                 rig.wait_status("idle")
             expected = "done" if finish == "confirm" else "idle"
             await_value(lambda: rig.harness("pairState") == expected, expected)
-            self.assertNotIn("fixture-do-not-expose", rig.ipc("status") + rig.harness("writes") + rig.log.read_text())
+            leaked_surfaces = rig.ipc("status") + rig.harness("writes") + rig.log.read_text()
+            self.assertNotIn(TEST_PAIR_URI, leaked_surfaces)
+            self.assertNotIn(TEST_PAIR_TOK, leaked_surfaces)
+            self.assertNotIn("qr_uri", rig.ipc("status") + rig.harness("writes"))
             self.assertNotIn("qr_matrix", rig.ipc("status") + rig.harness("writes"))
         self.assertEqual(rig.events("pair-command").count("confirm"), 1)
         self.assertIn("cancel", rig.events("pair-command"))
+
+    def test_copy_pairing_uri_uses_stdin_only_and_clears_after_qr(self):
+        expected_argv = ["--sensitive", "--type", "text/plain"]
+        rig = self.rig(proto=2, caps_features=["usb", "wifi-mtls"]).start_shell()
+        rig.wait_status("idle")
+        self.assertEqual(rig.harness("pairHasUri"), "false")
+        self.assertEqual(rig.harness("copyPairingUri"), "false")
+        self.assertEqual(rig.events("wl-copy"), [])
+
+        self.assertEqual(rig.harness("pair"), "true")
+        await_value(lambda: rig.harness("pairState") == "qr", "pairing ready")
+        self.assertEqual(rig.harness("pairHasUri"), "true")
+        self.assertEqual(rig.harness("pairUriCopied"), "false")
+
+        # Missing wl-copy binary (FailedToStart) must NOT set pairUriCopied or lock out later copies.
+        rig.harness("setSystemBinDir", str(rig.path / "no-such-bin"))
+        self.assertEqual(rig.harness("copyPairingUri"), "true")
+        time.sleep(0.2)
+        self.assertEqual(rig.harness("pairUriCopied"), "false")
+        self.assertEqual(rig.events("wl-copy"), [])
+        rig.harness("setSystemBinDir", "")
+
+        # Failing wl-copy (non-zero exit) must NOT set pairUriCopied.
+        rig.update(wl_copy_exit=1)
+        self.assertEqual(rig.harness("copyPairingUri"), "true")
+        fail_copies = await_value(lambda: rig.events("wl-copy-stdin"), "failing wl-copy stdin capture")
+        self.assertEqual(fail_copies[0]["argv"], expected_argv)
+        self.assertEqual(fail_copies[0]["stdin"], TEST_PAIR_URI)
+        fail_pid = rig.events("process")[-1]
+        await_value(lambda: not Path(f"/proc/{fail_pid}").exists(), "failing wl-copy exited")
+        time.sleep(0.1)
+        self.assertEqual(rig.harness("pairUriCopied"), "false")
+
+        # Successful wl-copy passes --sensitive, delivers URI only via stdin, and sets pairUriCopied on exit 0.
+        rig.update(wl_copy_exit=0)
+        await_value(lambda: rig.harness("copyPairingUri") == "true", "copy after failing wl-copy exits")
+        copies = await_value(lambda: rig.events("wl-copy-stdin") if len(rig.events("wl-copy-stdin")) == 2 else None,
+                             "wl-copy stdin capture")
+        self.assertEqual(copies[1]["argv"], expected_argv)
+        self.assertEqual(copies[1]["stdin"], TEST_PAIR_URI)
+        self.assertNotIn(TEST_PAIR_TOK, " ".join(copies[1]["argv"]))
+        self.assertEqual(rig.events("wl-copy"), [expected_argv, expected_argv])
+        await_value(lambda: rig.harness("pairUriCopied") == "true", "copied indicator after wl-copy exits 0")
+
+        # Wait for wl-copy process to finish, then verify a second successful copy works too.
+        await_value(lambda: rig.harness("copyPairingUri") == "true", "second copy after first wl-copy exits")
+        copies2 = await_value(lambda: rig.events("wl-copy-stdin") if len(rig.events("wl-copy-stdin")) == 3 else None,
+                              "second wl-copy stdin capture")
+        self.assertEqual(copies2[2]["argv"], expected_argv)
+        self.assertEqual(copies2[2]["stdin"], TEST_PAIR_URI)
+        await_value(lambda: rig.harness("pairUriCopied") == "true", "copied indicator after second wl-copy")
+
+        # Transitioning to candidate must immediately wipe the URI and disallow copying.
+        self.assertEqual(rig.harness("dial"), "true")
+        await_value(lambda: rig.harness("pairState") == "candidate", "candidate transition")
+        self.assertEqual(rig.harness("pairHasUri"), "false")
+        self.assertEqual(rig.harness("pairUriCopied"), "false")
+        self.assertEqual(rig.harness("copyPairingUri"), "false")
+        self.assertEqual(len(rig.events("wl-copy")), 3)
+
+        pid = rig.events("pair-child")[-1]
+        rig.harness("cancel")
+        await_value(lambda: not Path(f"/proc/{pid}").exists(), "pair child reaped after cancel")
+        await_value(lambda: rig.harness("pairState") == "idle", "idle after cancel")
+        self.assertEqual(rig.harness("pairHasUri"), "false")
+        self.assertEqual(rig.harness("copyPairingUri"), "false")
+
+        # Direct cancel from qr stage also wipes the URI and disallows copying.
+        self.assertEqual(rig.harness("pair"), "true")
+        await_value(lambda: rig.harness("pairState") == "qr", "second pairing ready")
+        self.assertEqual(rig.harness("pairHasUri"), "true")
+        pid2 = rig.events("pair-child")[-1]
+        rig.harness("cancel")
+        await_value(lambda: not Path(f"/proc/{pid2}").exists(), "second pair child reaped")
+        await_value(lambda: rig.harness("pairState") == "idle", "idle after direct cancel")
+        self.assertEqual(rig.harness("pairHasUri"), "false")
+        self.assertEqual(rig.harness("pairUriCopied"), "false")
+        self.assertEqual(rig.harness("copyPairingUri"), "false")
+
+        # Expired pairing (both local deadline and backend terminal:expired) disallows copying.
+        self.assertEqual(rig.harness("pair"), "true")
+        await_value(lambda: rig.harness("pairState") == "qr", "third pairing ready")
+        self.assertEqual(rig.harness("pairHasUri"), "true")
+        rig.harness("expirePairing")
+        self.assertEqual(rig.harness("copyPairingUri"), "false")
+        self.assertEqual(len(rig.events("wl-copy")), 3)
+        rig.update(pair_terminal_on_dial="expired")
+        # Restore expiry momentarily so dialManualPairing can trigger backend terminal:expired.
+        pid3 = rig.events("pair-child")[-1]
+        rig.harness("cancel")
+        await_value(lambda: not Path(f"/proc/{pid3}").exists(), "third pair child reaped")
+        self.assertEqual(rig.harness("pair"), "true")
+        await_value(lambda: rig.harness("pairState") == "qr", "fourth pairing ready")
+        pid4 = rig.events("pair-child")[-1]
+        self.assertEqual(rig.harness("dial"), "true")
+        await_value(lambda: rig.harness("pairState") == "error", "terminal expired state")
+        await_value(lambda: not Path(f"/proc/{pid4}").exists(), "expired pair child reaped")
+        self.assertEqual(rig.harness("pairHasUri"), "false")
+        self.assertEqual(rig.harness("pairUriCopied"), "false")
+        self.assertEqual(rig.harness("copyPairingUri"), "false")
+        self.assertEqual(len(rig.events("wl-copy")), 3)
+
+        leaked_surfaces = rig.ipc("status") + rig.harness("writes") + rig.harness("view") + rig.log.read_text()
+        self.assertNotIn(TEST_PAIR_URI, leaked_surfaces)
+        self.assertNotIn(TEST_PAIR_TOK, leaked_surfaces)
+        self.assertNotIn("qr_uri", rig.ipc("status") + rig.harness("writes") + rig.harness("view"))
 
     def test_offline_pair_management_uses_trust_store_and_argv(self):
         rig = self.rig(proto=2, caps_features=["usb", "wifi-mtls"], receivers=[],

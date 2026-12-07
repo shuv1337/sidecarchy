@@ -16,7 +16,7 @@ use crate::compositor::hypr::{HyprCompositor, OutputGuard};
 use crate::compositor::{Compositor, CompositorEvent, OutputHandle, WorkspaceSnapshot};
 use crate::config::{Config, DevicePreference, DevicePreferences, EncoderKind};
 use crate::control::{EncoderInfo, OutputInfo, Position, Status};
-use crate::encode::{Encoder, FfmpegEncoder, capture_to_bgra, select_backend};
+use crate::encode::{FfmpegEncoder, select_backend};
 use crate::input::pointer::{PointerConfig, VirtualPointer};
 use crate::input::{self, PencilPhase, TouchPhase};
 use crate::session::{SenderHealth, SessionHandler};
@@ -631,9 +631,10 @@ impl RuntimeActor {
 fn wait_for_capture(
     runtime: &tokio::runtime::Runtime,
     rx: &mut tokio::sync::watch::Receiver<Option<Arc<capture::RawFrame>>>,
+    timeout: Duration,
 ) -> Result<Result<(), tokio::sync::watch::error::RecvError>, tokio::time::error::Elapsed> {
     // Construct the timer while polling inside the runtime, not on the plain encoder thread.
-    runtime.block_on(async { tokio::time::timeout(Duration::from_millis(25), rx.changed()).await })
+    runtime.block_on(async { tokio::time::timeout(timeout, rx.changed()).await })
 }
 
 struct EncoderWorker {
@@ -676,10 +677,23 @@ impl EncoderWorker {
                 );
                 let mut encoder: Option<FfmpegEncoder> = None;
                 let mut input_size = None;
-                let mut bgra = Vec::new();
                 let mut raw_pending = false;
+                let mut last_writer_drops: u64 = 0;
                 while !thread_stop.load(Ordering::Acquire) {
-                    let changed = wait_for_capture(&runtime, &mut rx);
+                    let has_writer = shared
+                        .writer
+                        .lock()
+                        .expect("writer mutex")
+                        .as_ref()
+                        .is_some_and(|writer| !writer.is_closed());
+                    let pending_idr = shared.idr_requested.load(Ordering::Acquire)
+                        != shared.idr_sent.load(Ordering::Acquire);
+                    let wait_timeout = if has_writer && (raw_pending || pending_idr) {
+                        Duration::from_millis(5)
+                    } else {
+                        Duration::from_millis(25)
+                    };
+                    let changed = wait_for_capture(&runtime, &mut rx, wait_timeout);
                     if matches!(changed, Ok(Err(_))) {
                         break;
                     }
@@ -700,20 +714,30 @@ impl EncoderWorker {
                     }
                     let writer = shared.writer.lock().expect("writer mutex").clone();
                     let Some(writer) = writer.filter(|writer| !writer.is_closed()) else {
+                        raw_pending = false;
+                        last_writer_drops = 0;
                         continue;
                     };
+                    let writer_drops = writer.stats().video_drops;
+                    if writer_drops > last_writer_drops {
+                        // A queued inter-frame was replaced before transmission;
+                        // force an IDR so the decoder reference chain never stalls.
+                        shared.idr_requested.fetch_add(1, Ordering::AcqRel);
+                    }
+                    last_writer_drops = writer_drops;
                     if !writer.can_accept_video(max_pending) {
-                        shared.enc_drops.fetch_add(1, Ordering::Relaxed);
+                        if !raw_pending || changed.is_ok() {
+                            shared.enc_drops.fetch_add(1, Ordering::Relaxed);
+                        }
                         raw_pending = true;
                         continue;
                     }
                     raw_pending = false;
-                    let raw = capture_to_bgra(&frame, std::mem::take(&mut bgra));
-                    if input_size != Some((raw.width, raw.height)) {
+                    if input_size != Some((frame.width, frame.height)) {
                         match FfmpegEncoder::new_scaled(
                             backend,
-                            raw.width,
-                            raw.height,
+                            frame.width,
+                            frame.height,
                             video_size.0,
                             video_size.1,
                             fps,
@@ -721,7 +745,7 @@ impl EncoderWorker {
                         ) {
                             Ok(value) => {
                                 encoder = Some(value);
-                                input_size = Some((raw.width, raw.height));
+                                input_size = Some((frame.width, frame.height));
                                 shared.idr_requested.fetch_add(1, Ordering::AcqRel);
                             }
                             Err(error) => {
@@ -733,7 +757,7 @@ impl EncoderWorker {
                     let encoder = encoder.as_mut().expect("encoder initialized");
                     let requested_epoch = shared.idr_requested.load(Ordering::Acquire);
                     let force = requested_epoch != shared.idr_sent.load(Ordering::Acquire);
-                    match encoder.encode(&raw, force) {
+                    match encoder.encode_capture(&frame, force) {
                         Ok(units) => {
                             let mut awaiting_idr = force;
                             for unit in units {
@@ -755,7 +779,6 @@ impl EncoderWorker {
                         }
                         Err(error) => tracing::error!(%error, "encoding frame failed"),
                     }
-                    bgra = raw.bgra;
                 }
             })
             .expect("spawning encoder thread");
@@ -876,11 +899,18 @@ mod tests {
                 .build()
                 .unwrap();
             let (tx, mut rx) = tokio::sync::watch::channel(None);
-            assert!(wait_for_capture(&runtime, &mut rx).is_err());
+            let timeout = Duration::from_millis(25);
+            assert!(wait_for_capture(&runtime, &mut rx, timeout).is_err());
             tx.send(None).unwrap();
-            assert!(matches!(wait_for_capture(&runtime, &mut rx), Ok(Ok(()))));
+            assert!(matches!(
+                wait_for_capture(&runtime, &mut rx, timeout),
+                Ok(Ok(()))
+            ));
             drop(tx);
-            assert!(matches!(wait_for_capture(&runtime, &mut rx), Ok(Err(_))));
+            assert!(matches!(
+                wait_for_capture(&runtime, &mut rx, timeout),
+                Ok(Err(_))
+            ));
         })
         .join()
         .unwrap();

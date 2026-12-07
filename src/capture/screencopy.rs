@@ -241,6 +241,7 @@ fn capture_loop(config: CaptureConfig, setup: Setup, sink: &mut CaptureSink) -> 
         state.outcome = FrameOutcome::Pending;
         state.y_invert = false;
 
+        sink.note_request();
         let frame = manager.capture_output(overlay_cursor, &output, &qh, ());
         // Wait for the buffer description. On v3 that ends with `buffer_done`;
         // on v1/v2 a single `buffer` event is all we get, which `Described`

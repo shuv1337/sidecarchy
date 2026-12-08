@@ -23,11 +23,11 @@
 //! inherent to `zwlr_virtual_pointer_v1` and is documented rather than worked
 //! around.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_output::WlOutput, wl_pointer, wl_registry::WlRegistry, wl_seat::WlSeat,
@@ -471,10 +471,139 @@ enum Contact {
 // Wayland side
 // ---------------------------------------------------------------------------
 
+/// Maximum queued input events per virtual pointer before excess events are dropped.
+pub const MAX_PENDING_EVENTS: usize = 256;
+
+struct QueueState {
+    events: VecDeque<(InputEvent, Instant)>,
+    pending_reconfigure: Option<Box<PointerConfig>>,
+    pending_release_all: bool,
+    closed: bool,
+    dropped_events: u64,
+}
+
+struct PointerQueue {
+    max_events: usize,
+    state: Mutex<QueueState>,
+    cv: Condvar,
+}
+
+enum QueueItem {
+    Command(Command),
+    Timeout,
+    Closed,
+}
+
+impl PointerQueue {
+    fn new(max_events: usize) -> Self {
+        Self {
+            max_events,
+            state: Mutex::new(QueueState {
+                events: VecDeque::with_capacity(max_events),
+                pending_reconfigure: None,
+                pending_release_all: false,
+                closed: false,
+                dropped_events: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push_event(&self, event: InputEvent, at: Instant) -> Result<()> {
+        let mut state = self.state.lock().expect("pointer queue mutex");
+        if state.closed {
+            bail!("the virtual pointer thread has stopped");
+        }
+        if state.events.len() >= self.max_events {
+            state.dropped_events = state.dropped_events.saturating_add(1);
+            let dropped = state.dropped_events;
+            if dropped == 1 || dropped.is_multiple_of(1024) {
+                tracing::debug!(
+                    dropped,
+                    capacity = self.max_events,
+                    "virtual pointer queue full; dropping excess input event"
+                );
+            }
+            return Ok(());
+        }
+        state.events.push_back((event, at));
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn reconfigure(&self, config: PointerConfig) -> Result<()> {
+        let mut state = self.state.lock().expect("pointer queue mutex");
+        if state.closed {
+            bail!("the virtual pointer thread has stopped");
+        }
+        state.events.clear();
+        state.pending_reconfigure = Some(Box::new(config));
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn release_all(&self) -> Result<()> {
+        let mut state = self.state.lock().expect("pointer queue mutex");
+        if state.closed {
+            bail!("the virtual pointer thread has stopped");
+        }
+        state.events.clear();
+        state.pending_release_all = true;
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().expect("pointer queue mutex");
+        state.closed = true;
+        state.events.clear();
+        state.pending_release_all = true;
+        self.cv.notify_all();
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> QueueItem {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().expect("pointer queue mutex");
+        loop {
+            if state.closed {
+                return QueueItem::Closed;
+            }
+            if let Some(config) = state.pending_reconfigure.take() {
+                return QueueItem::Command(Command::Reconfigure(config));
+            }
+            if state.pending_release_all {
+                state.pending_release_all = false;
+                return QueueItem::Command(Command::ReleaseAll);
+            }
+            if let Some((event, at)) = state.events.pop_front() {
+                return QueueItem::Command(Command::Event(event, at));
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return QueueItem::Timeout;
+            };
+            if remaining.is_zero() {
+                return QueueItem::Timeout;
+            }
+            let (guard, wait_res) = self
+                .cv
+                .wait_timeout(state, remaining)
+                .expect("pointer queue condvar");
+            state = guard;
+            if wait_res.timed_out()
+                && !state.closed
+                && state.pending_reconfigure.is_none()
+                && !state.pending_release_all
+                && state.events.is_empty()
+            {
+                return QueueItem::Timeout;
+            }
+        }
+    }
+}
+
 /// Handle on the injection thread.
 pub struct VirtualPointer {
-    tx: mpsc::Sender<Command>,
-    stop: Arc<AtomicBool>,
+    queue: Arc<PointerQueue>,
     join: Option<std::thread::JoinHandle<()>>,
     /// True when the compositor accepted an output-bound pointer.
     output_bound: bool,
@@ -494,38 +623,36 @@ impl VirtualPointer {
     /// should supply a layout-bound [`AbsoluteMapping`] instead; the returned
     /// [`VirtualPointer::is_output_bound`] says which happened.
     pub fn spawn(config: PointerConfig) -> Result<Self> {
-        let (tx, rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
+        let queue = Arc::new(PointerQueue::new(MAX_PENDING_EVENTS));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<bool>>();
 
-        let thread_stop = Arc::clone(&stop);
+        let thread_queue = Arc::clone(&queue);
         let join = std::thread::Builder::new()
             .name("od-pointer".into())
             .spawn(move || {
-                if let Err(err) = run(config, rx, Arc::clone(&thread_stop), ready_tx) {
+                if let Err(err) = run(config, Arc::clone(&thread_queue), ready_tx) {
                     tracing::error!(error = ?err, "virtual pointer thread exited with an error");
                 }
-                thread_stop.store(true, Ordering::Relaxed);
+                thread_queue.close();
             })
             .context("spawning the virtual pointer thread")?;
 
         let output_bound = match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(bound)) => bound,
             Ok(Err(err)) => {
-                stop.store(true, Ordering::Relaxed);
+                queue.close();
                 let _ = join.join();
                 return Err(err);
             }
             Err(_) => {
-                stop.store(true, Ordering::Relaxed);
+                queue.close();
                 let _ = join.join();
                 bail!("virtual pointer did not initialise within 5s");
             }
         };
 
         Ok(Self {
-            tx,
-            stop,
+            queue,
             join: Some(join),
             output_bound,
         })
@@ -537,33 +664,27 @@ impl VirtualPointer {
         self.output_bound
     }
 
-    /// Queue one wire event. Never blocks on the compositor.
+    /// Queue one wire event. Never blocks on the compositor; drops excess
+    /// events when the bounded queue is full.
     pub fn send(&self, event: InputEvent) -> Result<()> {
-        self.tx
-            .send(Command::Event(event, Instant::now()))
-            .map_err(|_| anyhow!("the virtual pointer thread has stopped"))
+        self.queue.push_event(event, Instant::now())
     }
 
     /// Replace the geometry after a rotation or encode-size change.
     pub fn reconfigure(&self, config: PointerConfig) -> Result<()> {
-        self.tx
-            .send(Command::Reconfigure(Box::new(config)))
-            .map_err(|_| anyhow!("the virtual pointer thread has stopped"))
+        self.queue.reconfigure(config)
     }
 
     /// Release any held button and stop any scroll. Called when the device
     /// sleeps or the session ends, so a drag is never left latched.
     pub fn release_all(&self) -> Result<()> {
-        self.tx
-            .send(Command::ReleaseAll)
-            .map_err(|_| anyhow!("the virtual pointer thread has stopped"))
+        self.queue.release_all()
     }
 }
 
 impl Drop for VirtualPointer {
     fn drop(&mut self) {
-        let _ = self.tx.send(Command::ReleaseAll);
-        self.stop.store(true, Ordering::Relaxed);
+        self.queue.close();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -577,8 +698,7 @@ struct State {
 
 fn run(
     config: PointerConfig,
-    rx: mpsc::Receiver<Command>,
-    stop: Arc<AtomicBool>,
+    cmd_queue: Arc<PointerQueue>,
     ready: mpsc::Sender<Result<bool>>,
 ) -> Result<()> {
     // `_conn` is held for the lifetime of the thread: dropping it would tear
@@ -618,23 +738,21 @@ fn run(
 
     let mut logic = PointerLogic::new(config);
 
-    while !stop.load(Ordering::Relaxed) {
+    loop {
         // Wake either on a new event or in time to emit the synthetic
         // `axis_stop`; without the second, a scroll never settles.
         let wait = logic
             .next_tick(Instant::now())
             .unwrap_or(Duration::from_millis(200))
             .min(Duration::from_millis(200));
-        let actions = match rx.recv_timeout(wait) {
-            Ok(Command::Event(event, at)) => logic.handle(event, at),
-            Ok(Command::Reconfigure(config)) => logic.reconfigure(*config, Instant::now()),
-            Ok(Command::ReleaseAll) => logic.release_all(Instant::now()),
-            Err(mpsc::RecvTimeoutError::Timeout) => logic.tick(Instant::now()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let final_actions = logic.release_all(Instant::now());
-                apply(&pointer, &final_actions);
-                break;
+        let actions = match cmd_queue.recv_timeout(wait) {
+            QueueItem::Command(Command::Event(event, at)) => logic.handle(event, at),
+            QueueItem::Command(Command::Reconfigure(config)) => {
+                logic.reconfigure(*config, Instant::now())
             }
+            QueueItem::Command(Command::ReleaseAll) => logic.release_all(Instant::now()),
+            QueueItem::Timeout => logic.tick(Instant::now()),
+            QueueItem::Closed => break,
         };
         apply(&pointer, &actions);
         queue
@@ -1348,6 +1466,67 @@ mod tests {
     fn a_one_pixel_output_does_not_underflow() {
         let m = AbsoluteMapping::output_bound(1, 1);
         assert_eq!(m.map(1.0, 1.0), (0, 0));
+    }
+
+    #[test]
+    fn pointer_queue_drops_excess_events_and_preserves_control_commands() {
+        let queue = Arc::new(PointerQueue::new(MAX_PENDING_EVENTS));
+        let now = Instant::now();
+        for i in 0..(MAX_PENDING_EVENTS + 100) {
+            queue
+                .push_event(
+                    InputEvent::Touch {
+                        phase: TouchPhase::Moved,
+                        x: (i % 100) as f64 / 100.0,
+                        y: 0.5,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        {
+            let state = queue.state.lock().unwrap();
+            assert_eq!(state.events.len(), MAX_PENDING_EVENTS);
+            assert_eq!(state.dropped_events, 100);
+        }
+
+        // Control commands must never be dropped even when the queue is full.
+        let new_cfg = PointerConfig::new("HEADLESS-2", (1024, 1366), (2048, 2732));
+        queue.reconfigure(new_cfg.clone()).unwrap();
+        queue.release_all().unwrap();
+
+        match queue.recv_timeout(Duration::from_millis(10)) {
+            QueueItem::Command(Command::Reconfigure(cfg)) => {
+                assert_eq!(cfg.output, "HEADLESS-2");
+                assert_eq!(cfg.logical_size, (1024, 1366));
+            }
+            _ => panic!("expected reconfigure command"),
+        }
+        assert!(matches!(
+            queue.recv_timeout(Duration::from_millis(10)),
+            QueueItem::Command(Command::ReleaseAll)
+        ));
+
+        // Closing wakes a blocked receiver immediately and rejects new sends.
+        let waiter_queue = Arc::clone(&queue);
+        let waiter = std::thread::spawn(move || waiter_queue.recv_timeout(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(20));
+        queue.close();
+        assert!(matches!(waiter.join().unwrap(), QueueItem::Closed));
+        assert!(
+            queue
+                .push_event(
+                    InputEvent::Touch {
+                        phase: TouchPhase::Ended,
+                        x: 0.0,
+                        y: 0.0,
+                    },
+                    now,
+                )
+                .is_err()
+        );
+        assert!(queue.reconfigure(new_cfg).is_err());
+        assert!(queue.release_all().is_err());
     }
 
     /// Does Hyprland honour `create_virtual_pointer_with_output`?

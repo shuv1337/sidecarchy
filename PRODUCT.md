@@ -22,7 +22,7 @@ Says exactly what state the stream is in, in Omarchy's own visual vocabulary, an
 
 ## Anti-references
 
-- Not a macOS Sidecar / glassmorphism imitation.
+- Not a macOS built-in extended display / glassmorphism imitation.
 - Not a dashboard with a big-number stats hero.
 - Not a grid of identical device cards.
 - No marketing tone, taglines, or logo moments inside the shell.

@@ -1,7 +1,7 @@
 pkgname=opendisplay-hypr
-pkgver=0.1.2
+pkgver=0.2.0
 pkgrel=1
-pkgdesc='Sidecarchy backend: Apple Sidecar for Omarchy — iPad extended display for Hyprland over USB-C'
+pkgdesc='Sidecarchy backend: use an iPad as an extended Hyprland display over USB-C or encrypted mTLS Wi-Fi'
 arch=('x86_64' 'aarch64')
 url='https://github.com/shuv1337/sidecarchy'
 license=('GPL-3.0-only')
@@ -9,25 +9,43 @@ depends=('hyprland' 'ffmpeg' 'usbmuxd')
 optdepends=('nvidia-utils: NVENC hardware encoding'
             'libimobiledevice: USB pairing diagnostics'
             'wayland-utils: Wayland protocol diagnostics')
-makedepends=('cargo' 'git' 'clang' 'pkgconf')
+makedepends=('cargo' 'clang' 'pkgconf')
 conflicts=('opendisplay-hypr-git')
 replaces=('opendisplay-hypr-git')
-source=("opendisplay-hypr::git+${url}.git#tag=v${pkgver}")
-sha256sums=('SKIP')
+options=('!debug')
+source=()
+sha256sums=()
+
+_repo_root() {
+  local root
+  root="$(cd "${startdir}/../.." && pwd)"
+  if [[ ! -f "${root}/Cargo.toml" ]]; then
+    echo "error: expected Cargo.toml at ${root}/Cargo.toml" >&2
+    return 1
+  fi
+  if ! grep -Fxq "version = \"${pkgver}\"" "${root}/Cargo.toml"; then
+    echo "error: ${root}/Cargo.toml version does not match pkgver=${pkgver}" >&2
+    return 1
+  fi
+  printf '%s\n' "${root}"
+}
 
 build() {
-  cd opendisplay-hypr
-  CARGO_TARGET_DIR=target cargo build --release --locked
+  local repo
+  repo="$(_repo_root)"
+  CARGO_TARGET_DIR="${srcdir}/target" cargo build --manifest-path "${repo}/Cargo.toml" --release --locked
 }
 
 check() {
-  cd opendisplay-hypr
-  TMPDIR=/tmp CARGO_TARGET_DIR=target cargo test --locked
+  local repo
+  repo="$(_repo_root)"
+  TMPDIR=/tmp CARGO_TARGET_DIR="${srcdir}/target" cargo test --manifest-path "${repo}/Cargo.toml" --locked
 }
 
 package() {
-  cd opendisplay-hypr
-  install -Dm755 target/release/opendisplay-hypr "$pkgdir/usr/bin/opendisplay-hypr"
-  install -Dm644 README.md "$pkgdir/usr/share/doc/opendisplay-hypr/README.md"
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/opendisplay-hypr/LICENSE"
+  local repo
+  repo="$(_repo_root)"
+  install -Dm755 "${srcdir}/target/release/opendisplay-hypr" "${pkgdir}/usr/bin/opendisplay-hypr"
+  install -Dm644 "${repo}/README.md" "${pkgdir}/usr/share/doc/opendisplay-hypr/README.md"
+  install -Dm644 "${repo}/LICENSE" "${pkgdir}/usr/share/licenses/opendisplay-hypr/LICENSE"
 }

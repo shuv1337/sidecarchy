@@ -17,7 +17,7 @@ const usb = (udid = 'test-usb-serial', id = 'ipad-1') => ({
 })
 const selection = { transport: 'wifi', key: 'ipad-1', name: 'My iPad' }
 const list = (receivers, errors = { wifi: null, usb: null }) => JSON.stringify({ schema: 1, receivers, errors })
-const hello = (proto = 1) => ({ type: 'hello', proto, pid: 321, backend_version: '0.1.2', features: ['usb'] })
+const hello = (proto = 1) => ({ type: 'hello', proto, pid: 321, backend_version: '0.2.0', features: ['usb'] })
 const wire = (doc) => parseLine(JSON.stringify(doc))
 const line = (state, rest = {}) => wire({ type: 'state', state, ...rest })
 

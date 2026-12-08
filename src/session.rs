@@ -17,6 +17,20 @@ use crate::wire::{
     Outbound, PROTOCOL_VERSION, PingHealth, encode_control, parse_inbound,
 };
 
+pub const MAX_UNKNOWN_TYPES: usize = 64;
+const MAX_UNKNOWN_TYPE_LEN: usize = 128;
+
+pub(crate) fn bounded_unknown_key(type_name: &str) -> String {
+    if type_name.len() <= MAX_UNKNOWN_TYPE_LEN {
+        return type_name.to_owned();
+    }
+    let mut end = MAX_UNKNOWN_TYPE_LEN;
+    while !type_name.is_char_boundary(end) {
+        end -= 1;
+    }
+    type_name[..end].to_owned()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Dialing,
@@ -358,10 +372,14 @@ impl Machine {
             Inbound::Closing => self.end(EndReason::Closing),
             Inbound::CursorAck => Vec::new(),
             Inbound::Unknown { type_name, .. } => {
-                if self.unknown_types.insert(type_name.clone()) {
-                    vec![Action::LogUnknownType(type_name)]
-                } else {
+                let key = bounded_unknown_key(&type_name);
+                if self.unknown_types.contains(&key)
+                    || self.unknown_types.len() >= MAX_UNKNOWN_TYPES
+                {
                     Vec::new()
+                } else {
+                    self.unknown_types.insert(key.clone());
+                    vec![Action::LogUnknownType(key)]
                 }
             }
         }
@@ -1350,5 +1368,31 @@ mod tests {
         }
         server.await.unwrap();
         assert_eq!(handler.hellos, vec![(2732, 2048)]);
+    }
+
+    #[test]
+    fn unknown_message_types_are_bounded() {
+        let mut machine = Machine::new(SessionConfig::default());
+        let now = Instant::now();
+        machine.handle(Event::Connected, now);
+        let mut logged = 0usize;
+        for i in 0..(MAX_UNKNOWN_TYPES + 200) {
+            let type_name = format!("custom_unknown_{i}_{}", "x".repeat(200));
+            let actions = machine.handle(
+                Event::Inbound(Inbound::Unknown {
+                    type_name,
+                    raw: serde_json::json!({}),
+                }),
+                now,
+            );
+            for action in actions {
+                if let Action::LogUnknownType(key) = action {
+                    assert!(key.len() <= MAX_UNKNOWN_TYPE_LEN);
+                    logged += 1;
+                }
+            }
+        }
+        assert_eq!(logged, MAX_UNKNOWN_TYPES);
+        assert_eq!(machine.unknown_types.len(), MAX_UNKNOWN_TYPES);
     }
 }

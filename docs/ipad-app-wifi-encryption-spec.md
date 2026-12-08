@@ -53,7 +53,7 @@ The stock third-party [OpenDisplay](https://github.com/peetzweg/opendisplay) iPa
 | **Repository separation** | Dedicated public repository **`shuv1337/sidecarchy-ipad`** under **MIT** (Decision D1), strictly separate from `shuv1337/sidecarchy` (`GPL-3.0-only`). |
 | **Independent-implementation provenance** | Implement all Swift/Metal/UIKit code independently from an **owner-authored, facts-only, MIT-licensed `WIRE-PROTOCOL.md`** (derived from our own `src/wire/` framing/message definitions) plus Apple public SDK docs. Maintain a `PROVENANCE.md` log in the iPad repo. **Hard engineering rule:** contributors and AI agents working on the iPad repository MUST NOT open, read, copy, or adapt `peetzweg/opendisplay`'s `iOS/`, `Shared/`, or `Mac/` source files. |
 | **Copyright & App Store eligibility** | Project owner retains 100% copyright of `sidecarchy-ipad` (MIT), avoiding the GPLv3-vs-App-Store-DRM restriction that blocks third-party GPLv3 forks from App Store distribution. |
-| **Display name & trademark rule (D0)** | Display name locked to **`Sidecarchy`**. Because **"Sidecar®"** is an Apple registered trademark (US Reg. 7287273), **strictly scrub and avoid ANY direct reference to `"Apple Sidecar"` in iPad app copy, UI strings, App Store metadata, and the `sidecarchy-ipad` README**. |
+| **Display name & trademark rule (D0)** | Display name locked to **`Sidecarchy`**. Because Apple holds a registered trademark (US Reg. 7287273) on its own display-extension feature, **strictly scrub and avoid ANY direct reference to Apple's trademarked display-extension brand name in iPad app copy, UI strings, App Store metadata, and the `sidecarchy-ipad` README**. |
 | **Zero third-party iPadOS packages** | Phase 1 uses only Apple system frameworks (`Network`, `Security`, `CryptoKit`, `VideoToolbox`, `CoreMedia`, `CoreVideo`, `Metal`, `QuartzCore`, `SwiftUI`, `UIKit`, `VisionKit`). |
 
 ### 1.5 Dual-Mode Transport Compatibility Contract
@@ -430,7 +430,7 @@ Security acceptance and video-performance benchmarks are tracked separately (cur
 
 | # | Decision | Locked Choice | Notes |
 |---|---|---|---|
-| **D0** | **App Store display name** | **`Sidecarchy`** | Keep `Sidecarchy`; strictly scrub/avoid any direct reference to `"Apple Sidecar"` in iPad app copy, UI strings, App Store metadata, and the `sidecarchy-ipad` README. |
+| **D0** | **App Store display name** | **`Sidecarchy`** | Keep `Sidecarchy`; strictly scrub/avoid any direct reference to Apple's trademarked display-extension brand name in iPad app copy, UI strings, App Store metadata, and the `sidecarchy-ipad` README. |
 | **D1** | **iPad repo & license** | Public **`shuv1337/sidecarchy-ipad`** under **MIT** | Clean boundary from `GPL-3.0-only` `shuv1337/sidecarchy`; full owner copyright for App Store distribution. |
 | **D2** | **Distribution & pricing** | **TestFlight (Phase 1 QA) → Free App Store release** | Zero-friction onboarding for Omarchy users. |
 | **D3** | **TLS ALPN identifiers** | **`sidecarchy-od/3`** (streaming) + **`sidecarchy-pair/1`** (pairing) | Prevents collision with upstream `peetzweg/opendisplay#16`. |

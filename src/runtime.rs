@@ -55,28 +55,43 @@ impl Shared {
     }
 }
 
-enum RuntimeEvent {
+const MAX_PENDING_LIFECYCLE_EVENTS: usize = 256;
+const MAX_PENDING_INPUT_EVENTS: usize = 256;
+
+enum LifecycleEvent {
     UsbIdentity(Option<UsbIdentity>),
     Create(Hello),
     Ensure { hello: Hello, settled: bool },
     Resize(Hello),
     Sleep,
     Wake(Hello),
-    Input(wire::InputEvent),
-    Compositor(CompositorEvent),
-    Shutdown(oneshot::Sender<Result<()>>),
 }
 
 pub struct RuntimeHandler {
-    tx: mpsc::UnboundedSender<RuntimeEvent>,
+    lifecycle_tx: mpsc::Sender<LifecycleEvent>,
+    input_tx: mpsc::Sender<wire::InputEvent>,
     shared: Arc<Shared>,
     pending_writer: Option<WriterHandle>,
     unknown: HashSet<String>,
+    dropped_input: u64,
+    dropped_lifecycle: u64,
 }
 
 impl RuntimeHandler {
     fn activate_writer(&mut self) {
         *self.shared.writer.lock().expect("writer mutex") = self.pending_writer.clone();
+    }
+
+    fn send_lifecycle(&mut self, event: LifecycleEvent) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.lifecycle_tx.try_send(event) {
+            self.dropped_lifecycle = self.dropped_lifecycle.saturating_add(1);
+            if self.dropped_lifecycle == 1 || self.dropped_lifecycle.is_multiple_of(128) {
+                tracing::warn!(
+                    dropped = self.dropped_lifecycle,
+                    "runtime lifecycle queue full; dropping excess event"
+                );
+            }
+        }
     }
 }
 
@@ -86,7 +101,7 @@ impl SessionHandler for RuntimeHandler {
             udid: udid.to_owned(),
             name: name.map(str::to_owned),
         });
-        let _ = self.tx.send(RuntimeEvent::UsbIdentity(identity));
+        self.send_lifecycle(LifecycleEvent::UsbIdentity(identity));
     }
 
     fn on_writer(&mut self, writer: Option<WriterHandle>) {
@@ -104,7 +119,7 @@ impl SessionHandler for RuntimeHandler {
 
     fn on_peer_hello(&mut self, hello: &Hello, settled: bool) {
         self.activate_writer();
-        let _ = self.tx.send(RuntimeEvent::Ensure {
+        self.send_lifecycle(LifecycleEvent::Ensure {
             hello: hello.clone(),
             settled,
         });
@@ -116,25 +131,33 @@ impl SessionHandler for RuntimeHandler {
 
     fn on_hello(&mut self, hello: &Hello) {
         self.activate_writer();
-        let _ = self.tx.send(RuntimeEvent::Create(hello.clone()));
+        self.send_lifecycle(LifecycleEvent::Create(hello.clone()));
     }
 
     fn on_rebuild(&mut self, hello: &Hello) {
         self.activate_writer();
-        let _ = self.tx.send(RuntimeEvent::Resize(hello.clone()));
+        self.send_lifecycle(LifecycleEvent::Resize(hello.clone()));
     }
 
     fn on_sleeping(&mut self) {
-        let _ = self.tx.send(RuntimeEvent::Sleep);
+        self.send_lifecycle(LifecycleEvent::Sleep);
     }
 
     fn on_waking(&mut self, hello: &Hello) {
         self.activate_writer();
-        let _ = self.tx.send(RuntimeEvent::Wake(hello.clone()));
+        self.send_lifecycle(LifecycleEvent::Wake(hello.clone()));
     }
 
     fn on_input(&mut self, event: wire::InputEvent) {
-        let _ = self.tx.send(RuntimeEvent::Input(event));
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.input_tx.try_send(event) {
+            self.dropped_input = self.dropped_input.saturating_add(1);
+            if self.dropped_input == 1 || self.dropped_input.is_multiple_of(1024) {
+                tracing::debug!(
+                    dropped = self.dropped_input,
+                    "runtime input queue full; dropping excess receiver input"
+                );
+            }
+        }
     }
 
     fn on_stats(&mut self, value: &serde_json::Value) {
@@ -142,9 +165,12 @@ impl SessionHandler for RuntimeHandler {
     }
 
     fn on_unknown(&mut self, type_name: &str) {
-        if self.unknown.insert(type_name.to_owned()) {
+        let key = crate::session::bounded_unknown_key(type_name);
+        if self.unknown.len() < crate::session::MAX_UNKNOWN_TYPES
+            && self.unknown.insert(key.clone())
+        {
             tracing::debug!(
-                message_type = type_name,
+                message_type = %key,
                 "ignoring unknown receiver message"
             );
         }
@@ -175,7 +201,7 @@ impl SessionHandler for RuntimeHandler {
 const REMOVE_READBACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Runtime {
-    tx: mpsc::UnboundedSender<RuntimeEvent>,
+    shutdown_tx: Option<oneshot::Sender<oneshot::Sender<Result<()>>>>,
     join: tokio::task::JoinHandle<()>,
 }
 
@@ -188,16 +214,10 @@ impl Runtime {
         status: Status,
     ) -> Result<(Self, RuntimeHandler)> {
         let shared = Arc::new(Shared::new());
-        let (tx, rx) = mpsc::unbounded_channel();
-        let mut compositor_events = compositor.events().await?;
-        let event_tx = tx.clone();
-        tokio::spawn(async move {
-            while let Some(event) = compositor_events.recv().await {
-                if event_tx.send(RuntimeEvent::Compositor(event)).is_err() {
-                    break;
-                }
-            }
-        });
+        let (lifecycle_tx, lifecycle_rx) = mpsc::channel(MAX_PENDING_LIFECYCLE_EVENTS);
+        let (input_tx, input_rx) = mpsc::channel(MAX_PENDING_INPUT_EVENTS);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let compositor_events = compositor.events().await?;
         let actor = RuntimeActor {
             config,
             compositor,
@@ -213,24 +233,29 @@ impl Runtime {
             parked: None,
             hello: None,
         };
-        let join = tokio::spawn(actor.run(rx));
+        let join = tokio::spawn(actor.run(lifecycle_rx, input_rx, compositor_events, shutdown_rx));
         Ok((
             Self {
-                tx: tx.clone(),
+                shutdown_tx: Some(shutdown_tx),
                 join,
             },
             RuntimeHandler {
-                tx,
+                lifecycle_tx,
+                input_tx,
                 shared,
                 unknown: HashSet::new(),
                 pending_writer: None,
+                dropped_input: 0,
+                dropped_lifecycle: 0,
             },
         ))
     }
 
-    pub async fn shutdown(self) -> Result<()> {
+    pub async fn shutdown(mut self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.tx.send(RuntimeEvent::Shutdown(tx));
+        if let Some(shutdown_tx) = self.shutdown_tx.take() {
+            let _ = shutdown_tx.send(tx);
+        }
         let result = rx.await.unwrap_or_else(|_| Ok(()));
         let _ = self.join.await;
         result
@@ -254,45 +279,78 @@ struct RuntimeActor {
 }
 
 impl RuntimeActor {
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<RuntimeEvent>) {
-        while let Some(event) = rx.recv().await {
-            let result = match event {
-                RuntimeEvent::UsbIdentity(identity) => {
-                    self.usb = identity;
-                    Ok(())
-                }
-                RuntimeEvent::Create(hello) => self.create(hello, false).await,
-                RuntimeEvent::Ensure { hello, settled } => {
-                    if self.output.is_none() {
-                        self.create(hello, false).await
-                    } else if settled
-                        && self.hello.as_ref().is_some_and(|current| {
-                            display_geometry(current) != display_geometry(&hello)
-                        })
-                    {
-                        self.resize(hello).await
-                    } else if self.capture.is_none() {
-                        self.start_pipeline(&hello)
-                    } else {
-                        self.associate_device(&hello)
+    async fn run(
+        mut self,
+        mut lifecycle_rx: mpsc::Receiver<LifecycleEvent>,
+        mut input_rx: mpsc::Receiver<wire::InputEvent>,
+        mut compositor_rx: mpsc::Receiver<CompositorEvent>,
+        mut shutdown_rx: oneshot::Receiver<oneshot::Sender<Result<()>>>,
+    ) {
+        let mut compositor_open = true;
+        let mut input_open = true;
+        let mut shutdown_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                reply = &mut shutdown_rx, if shutdown_open => {
+                    match reply {
+                        Ok(reply) => {
+                            let result = self.teardown().await;
+                            let _ = reply.send(result);
+                            return;
+                        }
+                        Err(_) => shutdown_open = false,
                     }
                 }
-                RuntimeEvent::Resize(hello) => self.resize(hello).await,
-                RuntimeEvent::Sleep => self.sleep().await,
-                RuntimeEvent::Wake(hello) => self.create(hello, true).await,
-                RuntimeEvent::Input(event) => {
-                    self.inject(event);
-                    Ok(())
+                event = lifecycle_rx.recv() => {
+                    let Some(event) = event else {
+                        break;
+                    };
+                    let result = match event {
+                        LifecycleEvent::UsbIdentity(identity) => {
+                            self.usb = identity;
+                            Ok(())
+                        }
+                        LifecycleEvent::Create(hello) => self.create(hello, false).await,
+                        LifecycleEvent::Ensure { hello, settled } => {
+                            if self.output.is_none() {
+                                self.create(hello, false).await
+                            } else if settled
+                                && self.hello.as_ref().is_some_and(|current| {
+                                    display_geometry(current) != display_geometry(&hello)
+                                })
+                            {
+                                self.resize(hello).await
+                            } else if self.capture.is_none() {
+                                self.start_pipeline(&hello)
+                            } else {
+                                self.associate_device(&hello)
+                            }
+                        }
+                        LifecycleEvent::Resize(hello) => self.resize(hello).await,
+                        LifecycleEvent::Sleep => self.sleep().await,
+                        LifecycleEvent::Wake(hello) => self.create(hello, true).await,
+                    };
+                    if let Err(error) = result {
+                        tracing::error!(%error, "runtime action failed");
+                    }
                 }
-                RuntimeEvent::Compositor(event) => self.compositor_event(event).await,
-                RuntimeEvent::Shutdown(reply) => {
-                    let result = self.teardown().await;
-                    let _ = reply.send(result);
-                    return;
+                event = compositor_rx.recv(), if compositor_open => {
+                    match event {
+                        Some(event) => {
+                            if let Err(error) = self.compositor_event(event).await {
+                                tracing::error!(%error, "runtime action failed");
+                            }
+                        }
+                        None => compositor_open = false,
+                    }
                 }
-            };
-            if let Err(error) = result {
-                tracing::error!(%error, "runtime action failed");
+                event = input_rx.recv(), if input_open => {
+                    match event {
+                        Some(event) => self.inject(event),
+                        None => input_open = false,
+                    }
+                }
             }
         }
         let _ = self.teardown().await;
@@ -930,5 +988,45 @@ mod tests {
             parse_placement("5120,0").unwrap(),
             Placement::Manual { x: 5120, y: 0 }
         );
+    }
+
+    #[test]
+    fn runtime_handler_caps_unknown_history_and_bounds_input_queue() {
+        let (lifecycle_tx, mut lifecycle_rx) = mpsc::channel(MAX_PENDING_LIFECYCLE_EVENTS);
+        let (input_tx, mut input_rx) = mpsc::channel(MAX_PENDING_INPUT_EVENTS);
+        let mut handler = RuntimeHandler {
+            lifecycle_tx,
+            input_tx,
+            shared: Arc::new(Shared::new()),
+            pending_writer: None,
+            unknown: HashSet::new(),
+            dropped_input: 0,
+            dropped_lifecycle: 0,
+        };
+
+        for i in 0..(crate::session::MAX_UNKNOWN_TYPES + 200) {
+            handler.on_unknown(&format!("unknown_msg_{i}"));
+        }
+        assert_eq!(handler.unknown.len(), crate::session::MAX_UNKNOWN_TYPES);
+
+        for i in 0..(MAX_PENDING_INPUT_EVENTS + 100) {
+            handler.on_input(wire::InputEvent::Touch(wire::Touch {
+                phase: wire::TouchPhase::Moved,
+                x: (i % 100) as f64 / 100.0,
+                y: 0.5,
+                t: None,
+            }));
+        }
+        assert_eq!(handler.dropped_input, 100);
+
+        // Lifecycle messages remain deliverable even when input queue is full.
+        handler.on_sleeping();
+        assert!(matches!(lifecycle_rx.try_recv(), Ok(LifecycleEvent::Sleep)));
+
+        let mut received = 0usize;
+        while input_rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, MAX_PENDING_INPUT_EVENTS);
     }
 }

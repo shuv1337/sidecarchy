@@ -230,7 +230,10 @@ class ControllerTests(unittest.TestCase):
     def test_wifi_capable_executable_never_scans_or_checks_the_unit(self):
         rig = self.rig(caps_features=["wifi", "usb"]).start_shell()
         doc = rig.wait_status("incompatible", reason="incompatible")
-        self.assertIn("v0.1.2", doc["notice"]["command"])
+        self.assertIn("omarchy plugin update dev.shuv.sidecarchy", doc["notice"]["command"])
+        self.assertIn("makepkg -Csic", doc["notice"]["command"])
+        self.assertNotIn("git clone", doc["notice"]["command"])
+        self.assertNotIn("git checkout", doc["notice"]["command"])
         rig.ipc("rescan")
         rig.harness("panelOpened")
         await_value(lambda: rig.calls("--capabilities") == 2, "panel re-probe")

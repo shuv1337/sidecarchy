@@ -167,23 +167,37 @@ pub async fn stop_revoked(id: &str) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
+    stop_revoked_on_stream(stream, id).await
+}
+
+async fn stop_revoked_on_stream(stream: UnixStream, id: &str) -> Result<()> {
     let (r, mut w) = stream.into_split();
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut lines = BufReader::new(r).lines();
+        let mut saw_state = false;
         while let Some(line) = lines.next_line().await? {
             let doc: Value = serde_json::from_str(&line)?;
             if doc["type"] == "state" {
+                saw_state = true;
                 if doc["receiver"]["transport"] == "wifi" && doc["receiver"]["paired_id"] == id {
                     write_line(&mut w, r#"{"type":"stop"}"#).await?;
-                    // Hold this connection until the session has actually stopped.
+                    // Hold this connection until the session confirms shutdown with `bye`.
+                    let mut saw_bye = false;
                     while let Some(line) = lines.next_line().await? {
                         if serde_json::from_str::<Value>(&line)?["type"] == "bye" {
+                            saw_bye = true;
                             break;
                         }
+                    }
+                    if !saw_bye {
+                        bail!("control socket closed before confirming revoked session shutdown");
                     }
                 }
                 break;
             }
+        }
+        if !saw_state {
+            bail!("control socket closed before reporting active session state");
         }
         Ok::<_, anyhow::Error>(())
     })
@@ -1243,5 +1257,136 @@ mod tests {
         assert!(marker_write(fresh.path(), &huge).is_err());
         assert!(marker_write(fresh.path(), "[1, 2, 3]").is_err());
         assert!(marker_write(fresh.path(), "not-json").is_err());
+    }
+
+    #[tokio::test]
+    async fn stop_revoked_fails_on_eof_before_state() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            write_line(&mut server, &to_ascii_json_string(&hello_doc()))
+                .await
+                .unwrap();
+            drop(server);
+        });
+        let err = stop_revoked_on_stream(client, "ipad-1")
+            .await
+            .expect_err("EOF before state must fail closed");
+        assert!(
+            err.to_string()
+                .contains("control socket closed before reporting active session state"),
+            "unexpected error: {err}"
+        );
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_revoked_fails_on_eof_after_stop_before_bye() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (r, mut w) = server.into_split();
+            let mut lines = BufReader::new(r).lines();
+            write_line(&mut w, &to_ascii_json_string(&hello_doc()))
+                .await
+                .unwrap();
+            write_line(
+                &mut w,
+                &json!({
+                    "type": "state",
+                    "state": "streaming",
+                    "receiver": {"transport": "wifi", "paired_id": "ipad-1"}
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+            let cmd = lines.next_line().await.unwrap().expect("stop command");
+            assert_eq!(serde_json::from_str::<Value>(&cmd).unwrap()["type"], "stop");
+            // Drop without sending `bye`.
+            drop(w);
+        });
+        let err = stop_revoked_on_stream(client, "ipad-1")
+            .await
+            .expect_err("EOF before bye must fail closed");
+        assert!(
+            err.to_string()
+                .contains("control socket closed before confirming revoked session shutdown"),
+            "unexpected error: {err}"
+        );
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_revoked_succeeds_after_stop_and_bye() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (r, mut w) = server.into_split();
+            let mut lines = BufReader::new(r).lines();
+            write_line(&mut w, &to_ascii_json_string(&hello_doc()))
+                .await
+                .unwrap();
+            write_line(
+                &mut w,
+                &json!({
+                    "type": "state",
+                    "state": "streaming",
+                    "receiver": {"transport": "wifi", "paired_id": "ipad-1"}
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+            let cmd = lines.next_line().await.unwrap().expect("stop command");
+            assert_eq!(serde_json::from_str::<Value>(&cmd).unwrap()["type"], "stop");
+            write_line(
+                &mut w,
+                &json!({"type": "state", "state": "ended", "reason": "stopped"}).to_string(),
+            )
+            .await
+            .unwrap();
+            write_line(
+                &mut w,
+                &json!({"type": "bye", "reason": "stopped"}).to_string(),
+            )
+            .await
+            .unwrap();
+        });
+        stop_revoked_on_stream(client, "ipad-1")
+            .await
+            .expect("stop + bye confirms shutdown");
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_revoked_succeeds_without_stopping_other_receiver_or_usb() {
+        for receiver in [
+            json!({"transport": "wifi", "paired_id": "ipad-other"}),
+            json!({"transport": "usb", "paired_id": "ipad-1"}),
+        ] {
+            let (client, server) = UnixStream::pair().unwrap();
+            let server_task = tokio::spawn(async move {
+                let (r, mut w) = server.into_split();
+                let mut lines = BufReader::new(r).lines();
+                write_line(&mut w, &to_ascii_json_string(&hello_doc()))
+                    .await
+                    .unwrap();
+                write_line(
+                    &mut w,
+                    &json!({
+                        "type": "state",
+                        "state": "streaming",
+                        "receiver": receiver,
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+                // Client should close cleanly without sending stop.
+                assert!(lines.next_line().await.unwrap().is_none());
+            });
+            stop_revoked_on_stream(client, "ipad-1")
+                .await
+                .expect("non-matching active session returns Ok");
+            server_task.await.unwrap();
+        }
     }
 }

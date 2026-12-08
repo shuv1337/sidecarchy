@@ -155,11 +155,11 @@ observation and must not be inferred from unit tests:
 - Touch, Pencil fallback, reduced-resolution scrolling, and output mapping.
 - Lock/wake workspace restoration and receiver `closing` behavior.
 - USB app-port access before/after pairing and transport deduplication.
-- `makepkg -Csi` followed by a fresh-shell receiver session.
+- `makepkg -Csic` followed by a fresh-shell receiver session.
 
 The original `-git` package was validated with `makepkg --printsrcinfo` and
 with a locally staged source tree using `makepkg --noextract -f --noconfirm`.
-A fresh `makepkg -Csi` from the Sidecarchy repository has not been validated.
+A fresh `makepkg -Csic` from the Sidecarchy repository has not been validated.
 VA-API is likewise not accepted in v1: the current CPU-frame encoder path has
 no VAAPI hardware-frame upload context, so auto-selection skips it and explicit
 selection fails closed. NVENC and x264 are validated on the target machine.
@@ -191,7 +191,7 @@ laptop with Hyprland 0.57.2 and a physical iPad:
 
 - Live Hyprland 0.57.2 `omarchy-shell` panel interaction (mouse + full keyboard navigation, `Dropdown`, `ButtonGroup`, `ToggleSwitch`, RTL mirroring, `prefers-reduced-motion`).
 - A physical iPad USB session on v0.1.2 via the panel (discovery, explicit selection, Connect, streaming telemetry, iPad lock/wake workspace restoration, retrying, Disconnect readback confirmation, crash recovery, and shell restart within/beyond the 30 s lease).
-- Fresh `makepkg -Csi` from `https://github.com/shuv1337/sidecarchy` followed by `omarchy plugin add` / `enable` / `bar put` / `remove`.
+- Fresh `makepkg -Csic` from `https://github.com/shuv1337/sidecarchy` followed by `omarchy plugin add` / `enable` / `bar put` / `remove`.
 
 ## v0.1.1 release prep
 
@@ -276,7 +276,7 @@ Wi-Fi. v0.1.2 removes Wi-Fi discovery, Wi-Fi sessions and that fallback;
     exited 0.
   - `omarchy plugin validate .`: exited 0.
   - `makepkg --printsrcinfo` (from `packaging/arch`): exited 0 with `source=()`
-    (local-checkout build, no mutable git tag or `SKIP`).
+    and `options = !debug` (local-checkout build, no mutable git tag or `SKIP`).
   - Re-rendered `preview.png` (57 KiB, < 512 KiB) and `docs/images/panel-*.png`
     with `./tests/plugin/render_preview.sh`; `docs/images/panel-setup.png`
     reflects the local-checkout install command.

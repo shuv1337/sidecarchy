@@ -46,8 +46,8 @@ Item {
   property var pairedReceivers: []
   property double sessionStartedMs: 0
   readonly property var view: Model.deriveView(snapshot())
-  readonly property string installCommand: "cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csi"
-  readonly property string upgradeCommand: "omarchy plugin update dev.shuv.sidecarchy && cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csi"
+  readonly property string installCommand: "cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csic"
+  readonly property string upgradeCommand: "omarchy plugin update dev.shuv.sidecarchy && cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csic"
 
   // The controller is the sole writer; widgets can adopt, but do not persist.
   property bool initialized: false

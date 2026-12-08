@@ -12,6 +12,7 @@ optdepends=('nvidia-utils: NVENC hardware encoding'
 makedepends=('cargo' 'clang' 'pkgconf')
 conflicts=('opendisplay-hypr-git')
 replaces=('opendisplay-hypr-git')
+options=('!debug')
 source=()
 sha256sums=()
 

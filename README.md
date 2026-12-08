@@ -2,7 +2,7 @@
 
 > Use an iPad as an extended external display on Omarchy and Hyprland over USB-C or encrypted mTLS Wi-Fi.
 
-**TL;DR:** Sidecarchy turns an iPad into an extended external Hyprland monitor for your MacBook or Linux PC on Omarchy, with low-latency DMA-BUF capture, H.264 video, touch, and Apple Pencil input over **wired USB-C** or **encrypted, mutually authenticated Wi-Fi (TLS 1.3 mTLS)**. Add the plugin via `omarchy plugin add https://github.com/shuv1337/sidecarchy`, then build the native `opendisplay-hypr` backend directly from the verified local checkout with `makepkg -Csi`.
+**TL;DR:** Sidecarchy turns an iPad into an extended external Hyprland monitor for your MacBook or Linux PC on Omarchy, with low-latency DMA-BUF capture, H.264 video, touch, and Apple Pencil input over **wired USB-C** or **encrypted, mutually authenticated Wi-Fi (TLS 1.3 mTLS)**. Add the plugin via `omarchy plugin add https://github.com/shuv1337/sidecarchy`, then build the native `opendisplay-hypr` backend directly from the verified local checkout with `makepkg -Csic`.
 
 <!-- wtfm:revision -->
 > Documents **v0.2.0** (`faf2af7`) · Doc revision **2** · Updated 2026-12-07
@@ -112,7 +112,7 @@ Core packages are `hyprland`, `ffmpeg`, `usbmuxd`, and `systemd`. `nvidia-utils`
 Build and install `opendisplay-hypr` directly from the verified local plugin checkout (no remote tag re-fetch):
 
 ```sh
-cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csi
+cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csic
 ```
 
 If an older `opendisplay-hypr-git` package is installed, answer `y` when `pacman` asks to replace it.
@@ -126,7 +126,7 @@ idevicepair pair
 When upgrading an existing install, update the plugin and rebuild from the updated local checkout:
 
 ```sh
-omarchy plugin update dev.shuv.sidecarchy && cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csi
+omarchy plugin update dev.shuv.sidecarchy && cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csic
 ```
 
 ### Removal

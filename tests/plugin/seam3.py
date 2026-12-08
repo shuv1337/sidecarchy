@@ -231,7 +231,7 @@ class ControllerTests(unittest.TestCase):
         rig = self.rig(caps_features=["wifi", "usb"]).start_shell()
         doc = rig.wait_status("incompatible", reason="incompatible")
         self.assertIn("omarchy plugin update dev.shuv.sidecarchy", doc["notice"]["command"])
-        self.assertIn("makepkg -Csi", doc["notice"]["command"])
+        self.assertIn("makepkg -Csic", doc["notice"]["command"])
         self.assertNotIn("git clone", doc["notice"]["command"])
         self.assertNotIn("git checkout", doc["notice"]["command"])
         rig.ipc("rescan")

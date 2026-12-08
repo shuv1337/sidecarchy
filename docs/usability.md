@@ -47,7 +47,7 @@
 4. Build and install the `v0.2.0` native backend directly from the verified local plugin checkout:
 
    ```sh
-   cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csi
+   cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csic
    ```
 
 5. **Over USB-C:** Plug your iPad in, unlock it, and tap **Trust** if iOS prompts you.
@@ -124,7 +124,7 @@ _Everyday flow from plugging in the cable to cleanly removing the virtual monito
 1. Update the plugin and rebuild `opendisplay-hypr` `v0.2.0` from the verified local checkout:
 
    ```sh
-   omarchy plugin update dev.shuv.sidecarchy && cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csi
+   omarchy plugin update dev.shuv.sidecarchy && cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csic
    ```
 
 2. Legacy unencrypted Wi-Fi selections from `0.1.1` or older are never dialed automatically; pair your iPad over encrypted mTLS Wi-Fi (**Pair iPad (Wi-Fi)**) or select it over USB-C. If its install ID matches, your previous position/scale/FPS settings carry over automatically.

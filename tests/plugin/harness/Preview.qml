@@ -87,7 +87,7 @@ Ui.BorderSurface {
       bodyKey: "notice.missing.body",
       actions: ["recheck", "copyCommand", "openLogs"],
       detail: null,
-      command: "git clone --branch v0.1.2 --depth 1 https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi"
+      command: "cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csi"
     }) : null
     property double sessionStartedMs: 0
     readonly property var view: Model.deriveView({

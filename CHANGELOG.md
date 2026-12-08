@@ -7,6 +7,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 _No notable changes._
 
+## [0.2.0] - 2026-12-07
+
+### Added
+
+- **Encrypted Wi-Fi (mTLS):** Mutually authenticated TLS 1.3 Wi-Fi streaming (`ALPN=sidecarchy-od/3`, control `proto: 2`, `features: ["usb", "wifi-mtls"]`), QR pairing with `Copy Pairing URI` (`wl-copy --sensitive`), Bonjour `_sidecarchy._tcp` discovery, manual/Tailscale host overrides, and live receiver revocation.
+- **Companion iPad app support:** Full wired USB-C and encrypted Wi-Fi compatibility with the MIT-licensed companion [Sidecarchy](https://github.com/shuv1337/sidecarchy-ipad) iPad receiver, while keeping wired USB-C compatibility with OpenDisplay.
+- **Low-latency capture and encode pipeline:** `/dev/udmabuf` DMA-BUF capture (`~58.8 FPS` at native `2732×2048`), request-start frame pacing, zero-copy multi-threaded RGBX-to-NV12 conversion, and low-latency `libx264` tuning.
+
+### Fixed
+
+- **Security hardening (`omacom/omarchy-plugin-marketplace#16852`):**
+  - Fail closed in `stop_revoked` when the control socket closes before reporting active `state` or confirming revoked session shutdown with `bye`.
+  - Bound receiver-driven input queues (`Runtime` bounded input/lifecycle channels and bounded `VirtualPointer` queue preserving `reconfigure` and `release_all` delivery) and cap unknown receiver message-type diagnostic sets at 64 entries.
+  - Build `packaging/arch/PKGBUILD` strictly from the verified local checkout (`source=()`) and point `Service.qml` / docs install and upgrade commands at the local plugin checkout instead of a mutable remote git tag.
+
 ## [0.1.2] - 2026-12-02
 
 ### Changed

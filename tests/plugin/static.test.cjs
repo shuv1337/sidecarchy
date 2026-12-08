@@ -176,7 +176,7 @@ test('interactive QR data stays out of IPC, clipboard argv, logs, and inline set
   const statusBlocks = extractBlocks(modelCode, /\bfunction\s+buildStatusJson\s*\([^)]*\)\s*\{/g)
   assert.equal(statusBlocks.length, 1, 'Expected lib/Model.js buildStatusJson()')
   assert.doesNotMatch(statusBlocks[0], /\b(qr_uri|tok)\b/, 'buildStatusJson() must not expose qr_uri or tok')
-  assert.equal(JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'))).version, '0.1.2')
+  assert.equal(JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'))).version, '0.2.0')
 })
 
 test('repository contains zero symlinks outside .git and no root Panel.qml shadowing qs.Ui.Panel', () => {

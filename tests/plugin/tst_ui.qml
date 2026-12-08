@@ -33,7 +33,7 @@ Item {
     property bool scanning: false
     property var notice: null
     property var selection: null
-    property var backend: ({ phase: "ok", hello: { proto: 1, backend_version: "0.1.2", pid: 100, features: ["usb"] } })
+    property var backend: ({ phase: "ok", hello: { proto: 1, backend_version: "0.2.0", pid: 100, features: ["usb"] } })
     property var settings: Model.normalizeSettings({})
     property string expectedId: ""
     property var terminalState: null

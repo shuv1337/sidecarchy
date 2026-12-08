@@ -1,28 +1,28 @@
 {
   "docs": {
     "README.md": {
-      "commit": "fa854ca+dirty",
+      "commit": "faf2af7",
       "content_hash": "133075bbf7d6be60",
-      "last_note": "Explain Apple Sidecar for Omarchy and add multi-state UI screenshots",
-      "product_version": "0.1.2",
-      "revision": 1,
-      "updated": "2026-12-04"
+      "last_note": "Update to v0.2.0 with encrypted mTLS Wi-Fi, DMA-BUF capture, and local-checkout PKGBUILD",
+      "product_version": "0.2.0",
+      "revision": 2,
+      "updated": "2026-12-07"
     },
     "docs/implementation.md": {
-      "commit": "fa854ca+dirty",
+      "commit": "faf2af7",
       "content_hash": "4814cca5e45f65da",
-      "last_note": "Add maintainer architecture, protocol, and build guide",
-      "product_version": "0.1.2",
-      "revision": 1,
-      "updated": "2026-12-04"
+      "last_note": "Document v0.2.0 mTLS Wi-Fi, DMA-BUF capture, bounded queues, and local-checkout packaging",
+      "product_version": "0.2.0",
+      "revision": 2,
+      "updated": "2026-12-07"
     },
     "docs/usability.md": {
-      "commit": "fa854ca+dirty",
+      "commit": "faf2af7",
       "content_hash": "65d14fae8a90af02",
-      "last_note": "Add end-user iPad setup, workflow, and troubleshooting guide",
-      "product_version": "0.1.2",
-      "revision": 1,
-      "updated": "2026-12-04"
+      "last_note": "Document v0.2.0 USB-C and encrypted Wi-Fi QR pairing workflows",
+      "product_version": "0.2.0",
+      "revision": 2,
+      "updated": "2026-12-07"
     }
   },
   "schema": 1

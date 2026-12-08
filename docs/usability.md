@@ -1,15 +1,17 @@
 # Sidecarchy User Guide
 
-**TL;DR:** Connect an iPad running the free OpenDisplay app to your MacBook (or any Hyprland PC) running Omarchy over USB-C, click the Sidecarchy icon in the top bar, and use the iPad as an extended display with touch and Apple Pencil input.
+**TL;DR:** Connect an iPad running the companion [Sidecarchy](https://github.com/shuv1337/sidecarchy-ipad) app (USB-C or encrypted mTLS Wi-Fi) or the free OpenDisplay app (USB-C) to your MacBook or Hyprland PC running Omarchy, click the Sidecarchy icon in the top bar, and use the iPad as an extended display with touch and Apple Pencil input.
 
 <!-- wtfm:revision -->
-> Documents **v0.1.2** (`fa854ca+dirty`) · Doc revision **1** · Updated 2026-12-04
-> Latest change: Add end-user iPad setup, workflow, and troubleshooting guide
+> Documents **v0.2.0** (`faf2af7`) · Doc revision **2** · Updated 2026-12-07
+> Latest change: Document v0.2.0 USB-C and encrypted Wi-Fi QR pairing workflows
 <!-- /wtfm:revision -->
 
 ## What you can do
 
-- Extend your Hyprland desktop onto an iPad over USB-C without a Wayland screen-share portal picker.
+- Extend your Hyprland desktop onto an iPad over **wired USB-C** or **encrypted TLS 1.3 mTLS Wi-Fi** without a Wayland screen-share portal picker.
+- Pair an iPad for encrypted Wi-Fi via an in-panel QR code or `Copy Pairing URI` (`wl-copy --sensitive`), set an optional manual/Tailscale host override, and revoke trust live from the panel.
+- Capture frames at low latency using `/dev/udmabuf` DMA-BUF (`~58.8 FPS` at native `2732×2048`) with request-start frame pacing and low-latency H.264 encoding.
 - Position the iPad to the left, right, above, or below your laptop screen and pick `1×` or `2×` scaling.
 - Tap, drag, scroll, and draw with Apple Pencil directly on the iPad screen.
 - Switch between `15`, `24`, `30`, `45`, and `60` fps and `8`, `12`, or `18` Mbps per iPad.
@@ -19,27 +21,16 @@
 ## Before you start
 
 - **Host computer:** Arch Linux / Omarchy running Hyprland (tested on x86_64 with NVIDIA NVENC and on Apple Silicon MacBooks running ARM64 Omarchy with `x264`).
-- **iPad:** Any iPad running the free unmodified **OpenDisplay** app from the App Store.
-- **Cable:** A USB-C (or USB-C to Lightning) data cable.
-  - Wired USB-C is the only supported transport in `v0.1.2`. Unencrypted Wi-Fi was removed for security; encrypted Wi-Fi is tracked in [#6](https://github.com/shuv1337/sidecarchy/issues/6).
+- **iPad:** Any iPad running the companion MIT-licensed [**Sidecarchy** iPad receiver](https://github.com/shuv1337/sidecarchy-ipad) (supports USB-C + encrypted Wi-Fi) or the free unmodified **OpenDisplay** app (USB-C).
+- **Connection:**
+  - **Wired USB-C:** A USB-C (or USB-C to Lightning) data cable (default transport).
+  - **Encrypted Wi-Fi (`v0.2.0`):** Both devices on the same LAN or Tailscale/VPN with TLS 1.3 mTLS QR pairing (`ALPN=sidecarchy-od/3`). Unencrypted Wi-Fi remains disabled.
 - **Packages:** `hyprland`, `ffmpeg`, `usbmuxd`, `systemd`, plus optional `nvidia-utils` (NVENC), `libimobiledevice` (`idevicepair`), and `wayland-utils` (`wayland-info`).
 
 ## Getting started
 
-1. Install OpenDisplay on your iPad and launch it.
-2. Install the runtime packages on Omarchy:
-
-   ```sh
-   sudo pacman -S --needed hyprland ffmpeg nvidia-utils usbmuxd libimobiledevice systemd wayland-utils
-   ```
-
-3. Build and install the `v0.1.2` native backend:
-
-   ```sh
-   git clone --branch v0.1.2 --depth 1 https://github.com/shuv1337/sidecarchy && cd sidecarchy/packaging/arch && makepkg -Csi
-   ```
-
-4. Add, enable, and place the plugin on your Omarchy bar:
+1. Install **Sidecarchy** (USB-C + encrypted Wi-Fi) or **OpenDisplay** (USB-C) on your iPad and launch it.
+2. Add, enable, and place the plugin on your Omarchy bar:
 
    ```sh
    omarchy plugin add https://github.com/shuv1337/sidecarchy
@@ -47,7 +38,20 @@
    omarchy bar put dev.shuv.sidecarchy --section right
    ```
 
-5. Plug your iPad in over USB-C, unlock it, and tap **Trust** if iOS prompts you.
+3. Install the runtime packages on Omarchy:
+
+   ```sh
+   sudo pacman -S --needed hyprland ffmpeg nvidia-utils usbmuxd libimobiledevice systemd wayland-utils
+   ```
+
+4. Build and install the `v0.2.0` native backend directly from the verified local plugin checkout:
+
+   ```sh
+   cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csi
+   ```
+
+5. **Over USB-C:** Plug your iPad in, unlock it, and tap **Trust** if iOS prompts you.
+   **Over encrypted Wi-Fi:** Open the Sidecarchy panel, click **Pair iPad (Wi-Fi)**, scan the QR code (or click **Copy Pairing URI**) in the Sidecarchy iPad app, and approve the pairing confirmation.
 6. Left-click the Sidecarchy icon in the Omarchy bar, choose your iPad, and click **Connect**.
 
 **Expected result:** Hyprland creates a new monitor next to your existing display, and your desktop appears on the iPad.
@@ -100,7 +104,7 @@ _Everyday flow from plugging in the cable to cleanly removing the virtual monito
 
 <img src="images/panel-setup.png" alt="Sidecarchy notice when opendisplay-hypr is not installed" width="380">
 
-- If `opendisplay-hypr` is missing or older than `0.1.2`, the panel disables Connect and shows the exact build command with **Copy command**, **Re-check**, and **Open logs**.
+- If `opendisplay-hypr` is missing or incompatible, the panel disables Connect and shows the exact local-checkout build command with **Copy command**, **Re-check**, and **Open logs**.
 
 ## Task guides
 
@@ -115,11 +119,15 @@ _Everyday flow from plugging in the cable to cleanly removing the virtual monito
 2. Reload Hyprland config.
 3. Press `SUPER + ALT + D` to open or close the Sidecarchy panel on the focused monitor.
 
-### Upgrade from an earlier Wi-Fi version (`0.1.1` or older)
+### Upgrade from an earlier version (`0.1.2` or older)
 
-1. Build and install `opendisplay-hypr` `v0.1.2` via `makepkg -Csi` first.
-2. Run `omarchy plugin update dev.shuv.sidecarchy`.
-3. If you had a saved Wi-Fi selection, Sidecarchy shows a **Wi-Fi streaming is off** notice. Plug your iPad in over USB-C and select it explicitly; if its install ID matches, your previous position/scale/FPS settings carry over automatically.
+1. Update the plugin and rebuild `opendisplay-hypr` `v0.2.0` from the verified local checkout:
+
+   ```sh
+   omarchy plugin update dev.shuv.sidecarchy && cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csi
+   ```
+
+2. Legacy unencrypted Wi-Fi selections from `0.1.1` or older are never dialed automatically; pair your iPad over encrypted mTLS Wi-Fi (**Pair iPad (Wi-Fi)**) or select it over USB-C. If its install ID matches, your previous position/scale/FPS settings carry over automatically.
 
 ## Common problems
 

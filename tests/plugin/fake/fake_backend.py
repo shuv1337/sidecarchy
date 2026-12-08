@@ -51,7 +51,7 @@ def wait_for_gate(path, seconds):
 
 def hello(proto=1, features=None):
     features = ["usb"] if features is None else features
-    version = "0.1.1-test" if "wifi" in features else "0.1.2-test"
+    version = "0.1.1-test" if "wifi" in features else "0.2.0-test"
     return dict(type="hello", proto=proto, backend_version=version, pid=os.getpid(), features=features)
 
 

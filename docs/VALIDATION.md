@@ -253,3 +253,31 @@ Wi-Fi. v0.1.2 removes Wi-Fi discovery, Wi-Fi sessions and that fallback;
 - Not yet run: a physical iPad session over USB on this revision.
 - Push annotated `v0.1.2` on the merge commit to make the pinned source and
   install commands available.
+
+## v0.2.0 release prep (encrypted mTLS Wi-Fi, DMA-BUF capture, and `#16852` hardening)
+
+- **Rust formatting, strict locked Clippy, and tests** (`cargo fmt --check`,
+  `cargo clippy --all-targets --locked -- -D warnings`,
+  `TMPDIR=/tmp cargo test --all-targets --locked`):
+  - `src/lib.rs`: 217 passed, 0 failed, 7 live compositor/capture tests ignored
+    (including new unit tests for `stop_revoked` fail-closed EOF handling,
+    bounded `unknown_types` / `unknown` sets, bounded `Runtime` input/lifecycle
+    channels, and bounded `VirtualPointer` queue preserving `reconfigure` and
+    `release_all` under flood).
+  - `tests/controlled.rs`: 15/15 passed.
+  - `tests/phase0_mtls.rs`: 15/15 passed.
+  - `tests/phase1_wifi_backend.rs`: 12/12 passed.
+- **Plugin & packaging verification**:
+  - Node model/static checks (`node --test tests/plugin/*.test.cjs`): 32/32 passed.
+  - Offscreen UI tests (`./tests/plugin/run_ui.sh`): 7/7 passed.
+  - Seam-3 headless Quickshell controller suite (`./tests/plugin/run.sh`): 35/35
+    passed with all spawned processes exited and reaped.
+  - Qt 6 `qmllint` (`/usr/lib/qt6/bin/qmllint BarWidget.qml Service.qml lib/*.qml ui/*.qml`):
+    exited 0.
+  - `omarchy plugin validate .`: exited 0.
+  - `makepkg --printsrcinfo` (from `packaging/arch`): exited 0 with `source=()`
+    (local-checkout build, no mutable git tag or `SKIP`).
+  - Re-rendered `preview.png` (57 KiB, < 512 KiB) and `docs/images/panel-*.png`
+    with `./tests/plugin/render_preview.sh`; `docs/images/panel-setup.png`
+    reflects the local-checkout install command.
+  - Trademark scrub check across the repository: 0 matches.

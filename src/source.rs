@@ -151,9 +151,12 @@ impl SessionHandler for TestPatternHandler {
     }
 
     fn on_unknown(&mut self, type_name: &str) {
-        if self.unknown.insert(type_name.to_owned()) {
+        let key = crate::session::bounded_unknown_key(type_name);
+        if self.unknown.len() < crate::session::MAX_UNKNOWN_TYPES
+            && self.unknown.insert(key.clone())
+        {
             tracing::debug!(
-                message_type = type_name,
+                message_type = %key,
                 "ignoring unknown receiver message"
             );
         }

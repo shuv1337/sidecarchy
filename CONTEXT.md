@@ -1,6 +1,6 @@
 # Sidecarchy
 
-The Omarchy plugin that turns an iPad running the OpenDisplay app into an extra Hyprland display, driven by the native Rust sender in this repository.
+The Omarchy plugin that turns an iPad running the companion [Sidecarchy](https://github.com/shuv1337/sidecarchy-ipad) iPad app (USB-C or encrypted mTLS Wi-Fi) or the OpenDisplay iPad app (USB-C) into an extra Hyprland display, driven by the native Rust sender in this repository.
 
 ## Language
 
@@ -13,7 +13,7 @@ The `opendisplay-hypr` Rust process that creates the virtual output, captures, e
 _Avoid_: sender daemon, the CLI (when meaning the running process)
 
 **Receiver**:
-An iPad running the OpenDisplay app, reachable over USB and identified after `hello` by its install ID.
+An iPad running the Sidecarchy or OpenDisplay app, reachable over USB-C or paired encrypted mTLS Wi-Fi and identified after `hello` by its install ID.
 _Avoid_: device, iPad (when meaning the protocol peer), client
 
 **Controller**:
@@ -53,13 +53,13 @@ A Backend started by hand from the CLI rather than by the Controller. Detected a
 _Avoid_: rogue process, foreign session
 
 **Selection key**:
-The stable identity Sidecarchy stores for a chosen Receiver: its USB UDID. Saved Wi-Fi selections from earlier versions require an explicit USB selection.
+The stable identity Sidecarchy stores for a chosen Receiver: its USB UDID (`udid:...`) or paired Wi-Fi receiver ID. Legacy unencrypted Wi-Fi selections require explicit pairing or USB selection.
 _Avoid_: device id (ambiguous with the transient usbmux handle), address
 
 **Install ID**:
-The per-install UUID an OpenDisplay receiver sends in `hello.id`. The only identity Sidecarchy verifies after connecting.
+The per-install UUID a receiver sends in `hello.id`. The identity Sidecarchy verifies after connecting (and binds to the pinned client certificate over mTLS Wi-Fi).
 _Avoid_: device UUID, hello id
 
 **Transport**:
-The path to a receiver: USB through usbmuxd. Wi-Fi has been disabled since v0.1.2 until an [authenticated, encrypted transport exists](https://github.com/shuv1337/sidecarchy/issues/6).
+The path to a receiver: wired USB-C through `usbmuxd` (default) or encrypted, mutually authenticated TLS 1.3 Wi-Fi (`--wifi-mtls`). Unencrypted Wi-Fi remains disabled and reconnect never switches transports.
 _Avoid_: connection type, mode

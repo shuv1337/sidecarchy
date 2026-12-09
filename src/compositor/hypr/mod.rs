@@ -32,8 +32,8 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::compositor::{
-    Compositor, CompositorEvent, MonitorInfo, MonitorSpec, OutputHandle, WorkspaceInfo,
-    WorkspaceSnapshot,
+    AutoPosition, Compositor, CompositorEvent, MonitorInfo, MonitorSpec, OutputHandle,
+    WorkspaceInfo, WorkspaceSnapshot,
 };
 use crate::state::LiveOutput;
 use ctl::{CursorPos, Hyprctl, MonitorRule};
@@ -113,15 +113,20 @@ impl HyprCompositor {
     /// mode is live: reading back immediately after a rotation sees the *old*
     /// mode. Verified against 0.56.2, where an unpolled readback fails with
     /// `mode 2732x2048 != 2048x2732`.
-    async fn await_readback(&self, handle: &OutputHandle) -> Result<()> {
+    async fn await_readback(&self, handle: &mut OutputHandle) -> Result<()> {
         let deadline = tokio::time::Instant::now() + CREATE_SETTLE_TIMEOUT;
         loop {
-            let last = verify_readback(&self.monitors().await?, handle);
-            if last.is_ok() {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return last;
+            match verify_readback(&self.monitors().await?, handle) {
+                Ok((realized_x, realized_y)) => {
+                    handle.spec.x = realized_x;
+                    handle.spec.y = realized_y;
+                    return Ok(());
+                }
+                Err(last) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(last);
+                    }
+                }
             }
             tokio::time::sleep(SETTLE_POLL).await;
         }
@@ -185,14 +190,14 @@ impl Compositor for HyprCompositor {
                     spec.name
                 );
             }
-            let handle = OutputHandle {
+            let mut handle = OutputHandle {
                 name: spec.name.clone(),
                 requested_name: spec.name.clone(),
                 name_preserved: true,
                 spec: spec.clone(),
             };
             self.reapply(&handle).await?;
-            self.await_readback(&handle).await?;
+            self.await_readback(&mut handle).await?;
             if had_layers {
                 self.await_layers(&handle.name).await;
             }
@@ -246,7 +251,7 @@ impl Compositor for HyprCompositor {
             name: info.name.clone(),
             ..spec.clone()
         };
-        let handle = OutputHandle {
+        let mut handle = OutputHandle {
             name: info.name.clone(),
             requested_name: spec.name.clone(),
             name_preserved,
@@ -256,7 +261,7 @@ impl Compositor for HyprCompositor {
         // Always (re-)apply against the real name: cheap when the name was
         // preserved, load-bearing when it was not.
         self.reapply(&handle).await?;
-        self.await_readback(&handle).await?;
+        self.await_readback(&mut handle).await?;
         if had_layers {
             self.await_layers(&handle.name).await;
         }
@@ -363,8 +368,9 @@ fn snapshot_from(output: &str, workspaces: &[WorkspaceInfo]) -> WorkspaceSnapsho
 }
 
 /// Confirm the compositor actually realised what we asked for (lifecycle step
-/// 2: readback of name, size, scale, position).
-fn verify_readback(monitors: &[MonitorInfo], handle: &OutputHandle) -> Result<()> {
+/// 2: readback of name, size, scale, position), returning the realised `(x, y)`
+/// coordinates so callers can keep [`OutputHandle::spec`] in sync.
+fn verify_readback(monitors: &[MonitorInfo], handle: &OutputHandle) -> Result<(i32, i32)> {
     let Some(m) = monitors.iter().find(|m| m.name == handle.name) else {
         bail!("output {} vanished before readback", handle.name);
     };
@@ -379,8 +385,42 @@ fn verify_readback(monitors: &[MonitorInfo], handle: &OutputHandle) -> Result<()
     if (m.scale - want.scale).abs() > 0.01 {
         problems.push(format!("scale {} != {}", m.scale, want.scale));
     }
-    if m.x != want.x || m.y != want.y {
-        problems.push(format!("position {}x{} != {}x{}", m.x, m.y, want.x, want.y));
+    match want.auto_position {
+        None => {
+            if m.x != want.x || m.y != want.y {
+                problems.push(format!("position {}x{} != {}x{}", m.x, m.y, want.x, want.y));
+            }
+        }
+        Some(dir) => {
+            let others: Vec<MonitorInfo> = monitors
+                .iter()
+                .filter(|other| other.name != handle.name && !other.disabled)
+                .cloned()
+                .collect();
+            if let Some(e) = layout::extent(&others) {
+                let ok = match dir {
+                    AutoPosition::Right | AutoPosition::CenterRight => m.x >= e.right(),
+                    AutoPosition::Left | AutoPosition::CenterLeft => m.right() <= e.x,
+                    AutoPosition::Up | AutoPosition::CenterUp => m.bottom() <= e.y,
+                    AutoPosition::Down | AutoPosition::CenterDown => m.y >= e.bottom(),
+                };
+                if !ok {
+                    let (mw, mh) = m.logical_size();
+                    problems.push(format!(
+                        "position {}x{} (size {}x{}) does not satisfy {} relative to other monitors extent {}x{}..{}x{}",
+                        m.x,
+                        m.y,
+                        mw,
+                        mh,
+                        dir.as_hypr_str(),
+                        e.x,
+                        e.y,
+                        e.right(),
+                        e.bottom(),
+                    ));
+                }
+            }
+        }
     }
     if m.transform != want.transform {
         problems.push(format!(
@@ -390,7 +430,7 @@ fn verify_readback(monitors: &[MonitorInfo], handle: &OutputHandle) -> Result<()
         ));
     }
     if problems.is_empty() {
-        Ok(())
+        Ok((m.x, m.y))
     } else {
         bail!(
             "output {} readback mismatch: {}",
@@ -489,6 +529,7 @@ mod tests {
             refresh_mhz: 60_000,
             x: 5120,
             y: 0,
+            auto_position: None,
             scale: 2.0,
             transform: Transform::Normal,
         };
@@ -498,6 +539,12 @@ mod tests {
             name_preserved: true,
             spec,
         }
+    }
+
+    fn auto_handle(dir: AutoPosition) -> OutputHandle {
+        let mut h = handle();
+        h.spec.auto_position = Some(dir);
+        h
     }
 
     #[test]
@@ -532,7 +579,7 @@ mod tests {
     #[test]
     fn readback_accepts_an_exact_match() {
         let mons = vec![mon("OD-a", 2732, 2048, 5120, 0, 2.0)];
-        verify_readback(&mons, &handle()).unwrap();
+        assert_eq!(verify_readback(&mons, &handle()).unwrap(), (5120, 0));
     }
 
     #[test]
@@ -562,7 +609,132 @@ mod tests {
     #[test]
     fn readback_tolerates_float_scale_noise() {
         let mons = vec![mon("OD-a", 2732, 2048, 5120, 0, 2.000001)];
-        verify_readback(&mons, &handle()).unwrap();
+        assert_eq!(verify_readback(&mons, &handle()).unwrap(), (5120, 0));
+    }
+
+    #[test]
+    fn readback_auto_right_passes_right_of_edp1_and_catches_shoved_edp1() {
+        // Primary laptop panel eDP-1: 3024x1964 @ 2.0 -> 1512x982 logical.
+        // iPad OD-a: 2732x2048 @ 2.0 -> 1366x1024 logical.
+        let good = vec![
+            mon("eDP-1", 3024, 1964, 0, 0, 2.0),
+            mon("OD-a", 2732, 2048, 1512, 0, 2.0),
+        ];
+        assert_eq!(
+            verify_readback(&good, &auto_handle(AutoPosition::Right)).unwrap(),
+            (1512, 0)
+        );
+        assert_eq!(
+            verify_readback(&good, &auto_handle(AutoPosition::CenterRight)).unwrap(),
+            (1512, 0)
+        );
+
+        // Regression case: Hyprland shoved auto-positioned eDP-1 right of OD-a
+        // to (2878, 0), leaving OD-a on the LEFT of eDP-1.
+        let shoved = vec![
+            mon("eDP-1", 3024, 1964, 2878, 0, 2.0),
+            mon("OD-a", 2732, 2048, 1512, 0, 2.0),
+        ];
+        for dir in [AutoPosition::Right, AutoPosition::CenterRight] {
+            let err = verify_readback(&shoved, &auto_handle(dir))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("1512x0"), "{err}");
+            assert!(err.contains("2878x0..4390x982"), "{err}");
+            assert!(err.contains(dir.as_hypr_str()), "{err}");
+        }
+    }
+
+    #[test]
+    fn readback_auto_left_up_down_and_centered_variants() {
+        // eDP-1 is 1512x982 logical at (0, 0); OD-a is 1366x1024 logical.
+        let edp = mon("eDP-1", 3024, 1964, 0, 0, 2.0);
+
+        for dir in [AutoPosition::Left, AutoPosition::CenterLeft] {
+            let good = vec![edp.clone(), mon("OD-a", 2732, 2048, -1366, 0, 2.0)];
+            assert_eq!(
+                verify_readback(&good, &auto_handle(dir)).unwrap(),
+                (-1366, 0)
+            );
+
+            let bad = vec![edp.clone(), mon("OD-a", 2732, 2048, 1512, 0, 2.0)];
+            assert!(verify_readback(&bad, &auto_handle(dir)).is_err());
+        }
+
+        for dir in [AutoPosition::Up, AutoPosition::CenterUp] {
+            let good = vec![edp.clone(), mon("OD-a", 2732, 2048, 0, -1024, 2.0)];
+            assert_eq!(
+                verify_readback(&good, &auto_handle(dir)).unwrap(),
+                (0, -1024)
+            );
+
+            let bad = vec![edp.clone(), mon("OD-a", 2732, 2048, 0, 982, 2.0)];
+            assert!(verify_readback(&bad, &auto_handle(dir)).is_err());
+        }
+
+        for dir in [AutoPosition::Down, AutoPosition::CenterDown] {
+            let good = vec![edp.clone(), mon("OD-a", 2732, 2048, 0, 982, 2.0)];
+            assert_eq!(verify_readback(&good, &auto_handle(dir)).unwrap(), (0, 982));
+
+            let bad = vec![edp.clone(), mon("OD-a", 2732, 2048, 0, -1024, 2.0)];
+            assert!(verify_readback(&bad, &auto_handle(dir)).is_err());
+        }
+    }
+
+    #[test]
+    fn readback_auto_ignores_disabled_others_and_accepts_solo_output() {
+        let disabled_edp = MonitorInfo {
+            disabled: true,
+            ..mon("eDP-1", 3024, 1964, 5000, 0, 2.0)
+        };
+        let solo_with_disabled = vec![disabled_edp, mon("OD-a", 2732, 2048, 0, 0, 2.0)];
+        assert_eq!(
+            verify_readback(&solo_with_disabled, &auto_handle(AutoPosition::Right)).unwrap(),
+            (0, 0)
+        );
+
+        let solo = vec![mon("OD-a", 2732, 2048, 42, -10, 2.0)];
+        assert_eq!(
+            verify_readback(&solo, &auto_handle(AutoPosition::Left)).unwrap(),
+            (42, -10)
+        );
+    }
+
+    #[tokio::test]
+    async fn await_readback_syncs_realized_coordinates_onto_handle() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join(".socket.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req = String::new();
+            stream.read_to_string(&mut req).await.unwrap();
+            assert_eq!(req, "j/monitors all");
+            let reply = r#"[
+                {"id":0,"name":"eDP-1","width":3024,"height":1964,"x":0,"y":0,"scale":2.0,"transform":0,"disabled":false},
+                {"id":1,"name":"OD-a","width":2732,"height":2048,"x":1512,"y":-21,"scale":2.0,"transform":0,"disabled":false}
+            ]"#;
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let hypr = HyprCompositor {
+            ctl: Hyprctl::for_test_socket(socket),
+            version: "test".into(),
+        };
+        let mut h = auto_handle(AutoPosition::CenterRight);
+        h.spec.x = 5120;
+        h.spec.y = 208;
+
+        hypr.await_readback(&mut h).await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!((h.spec.x, h.spec.y), (1512, -21));
+        assert_eq!(h.spec.auto_position, Some(AutoPosition::CenterRight));
     }
 
     /// End-to-end against the running compositor: create, rotate in place,

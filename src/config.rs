@@ -72,11 +72,11 @@ pub struct Config {
     #[arg(long)]
     pub scale: Option<f64>,
 
-    /// Placement: right, left, above, below, or logical X,Y coordinates.
+    /// Placement: right, left, above, below (Hyprland auto-* keywords), or explicit logical X,Y coordinates.
     #[arg(long)]
     pub position: Option<String>,
 
-    /// Alignment on the free axis: start, center, or end.
+    /// Alignment on the free axis: start, center, or end (end sends fixed X,Y coordinates).
     #[arg(long, default_value = "start")]
     pub align: String,
 

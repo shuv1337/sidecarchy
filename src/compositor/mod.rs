@@ -73,6 +73,40 @@ impl Transform {
     }
 }
 
+/// Hyprland relative auto-placement keyword (`auto-right`, `auto-center-up`, …).
+///
+/// When set on a [`MonitorSpec`], the compositor places the output relative to
+/// existing monitors instead of pinning explicit numeric coordinates, which
+/// avoids displacing `auto`-positioned physical monitors (such as laptop
+/// panels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoPosition {
+    Right,
+    Left,
+    Up,
+    Down,
+    CenterRight,
+    CenterLeft,
+    CenterUp,
+    CenterDown,
+}
+
+impl AutoPosition {
+    /// Exact keyword parsed by Hyprland's `CMonitorRuleParser::parsePosition`.
+    pub fn as_hypr_str(self) -> &'static str {
+        match self {
+            AutoPosition::Right => "auto-right",
+            AutoPosition::Left => "auto-left",
+            AutoPosition::Up => "auto-up",
+            AutoPosition::Down => "auto-down",
+            AutoPosition::CenterRight => "auto-center-right",
+            AutoPosition::CenterLeft => "auto-center-left",
+            AutoPosition::CenterUp => "auto-center-up",
+            AutoPosition::CenterDown => "auto-center-down",
+        }
+    }
+}
+
 /// The output configuration we want a compositor to realise.
 ///
 /// `width`/`height` are *physical* mode pixels (the iPad panel), `x`/`y` are
@@ -86,6 +120,9 @@ pub struct MonitorSpec {
     pub refresh_mhz: u32,
     pub x: i32,
     pub y: i32,
+    /// Relative auto-placement keyword, when the compositor should place this
+    /// output relative to existing monitors instead of pinning `(x, y)`.
+    pub auto_position: Option<AutoPosition>,
     pub scale: f64,
     pub transform: Transform,
 }
@@ -119,16 +156,29 @@ impl MonitorSpec {
 
 impl fmt::Display for MonitorSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} {} @ {}x{} scale {} transform {}",
-            self.name,
-            self.mode_string(),
-            self.x,
-            self.y,
-            self.scale,
-            self.transform.as_u32()
-        )
+        match self.auto_position {
+            Some(auto) => write!(
+                f,
+                "{} {} @ {}x{} ({}) scale {} transform {}",
+                self.name,
+                self.mode_string(),
+                self.x,
+                self.y,
+                auto.as_hypr_str(),
+                self.scale,
+                self.transform.as_u32()
+            ),
+            None => write!(
+                f,
+                "{} {} @ {}x{} scale {} transform {}",
+                self.name,
+                self.mode_string(),
+                self.x,
+                self.y,
+                self.scale,
+                self.transform.as_u32()
+            ),
+        }
     }
 }
 
@@ -364,6 +414,7 @@ mod tests {
             refresh_mhz: 60_000,
             x: 0,
             y: 0,
+            auto_position: None,
             scale: 2.0,
             transform: Transform::Normal,
         };
@@ -402,11 +453,13 @@ mod tests {
             refresh_mhz: 60_000,
             x: 0,
             y: 0,
+            auto_position: None,
             scale: 2.0,
             transform: Transform::Normal,
         };
         let moved = MonitorSpec {
             x: 5120,
+            auto_position: Some(AutoPosition::Right),
             ..a.clone()
         };
         let rotated = MonitorSpec {
@@ -416,6 +469,18 @@ mod tests {
         };
         assert!(a.same_dimensions(&moved));
         assert!(!a.same_dimensions(&rotated));
+    }
+
+    #[test]
+    fn auto_position_keywords_match_hyprland_parser() {
+        assert_eq!(AutoPosition::Right.as_hypr_str(), "auto-right");
+        assert_eq!(AutoPosition::Left.as_hypr_str(), "auto-left");
+        assert_eq!(AutoPosition::Up.as_hypr_str(), "auto-up");
+        assert_eq!(AutoPosition::Down.as_hypr_str(), "auto-down");
+        assert_eq!(AutoPosition::CenterRight.as_hypr_str(), "auto-center-right");
+        assert_eq!(AutoPosition::CenterLeft.as_hypr_str(), "auto-center-left");
+        assert_eq!(AutoPosition::CenterUp.as_hypr_str(), "auto-center-up");
+        assert_eq!(AutoPosition::CenterDown.as_hypr_str(), "auto-center-down");
     }
 
     #[test]

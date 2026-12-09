@@ -71,6 +71,14 @@ impl Hyprctl {
         &self.instance
     }
 
+    #[cfg(test)]
+    pub(super) fn for_test_socket(socket: PathBuf) -> Self {
+        Self {
+            socket,
+            instance: "test".to_owned(),
+        }
+    }
+
     /// Path of the event socket for the same instance.
     pub fn event_socket(&self) -> PathBuf {
         self.socket.with_file_name(".socket2.sock")
@@ -255,7 +263,7 @@ pub struct MonitorRule {
     pub output: String,
     /// `"2732x2048@60"`, `"preferred"`, `"disable"`, …
     pub mode: String,
-    /// `"5120x0"` or `"auto"`.
+    /// `"5120x0"`, `"auto"`, `"auto-right"`, …
     pub position: String,
     pub scale: f64,
     pub transform: Transform,
@@ -264,10 +272,14 @@ pub struct MonitorRule {
 impl MonitorRule {
     /// Build the rule that realises a [`crate::compositor::MonitorSpec`].
     pub fn from_spec(spec: &crate::compositor::MonitorSpec) -> Self {
+        let position = match spec.auto_position {
+            Some(auto) => auto.as_hypr_str().to_owned(),
+            None => format!("{}x{}", spec.x, spec.y),
+        };
         Self {
             output: spec.name.clone(),
             mode: spec.mode_string(),
-            position: format!("{}x{}", spec.x, spec.y),
+            position,
             scale: spec.scale,
             transform: spec.transform,
         }
@@ -431,7 +443,7 @@ fn runtime_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compositor::MonitorSpec;
+    use crate::compositor::{AutoPosition, MonitorSpec};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     fn spec() -> MonitorSpec {
@@ -442,6 +454,7 @@ mod tests {
             refresh_mhz: 60_000,
             x: 5120,
             y: 0,
+            auto_position: None,
             scale: 2.0,
             transform: Transform::Normal,
         }
@@ -508,6 +521,33 @@ mod tests {
             MonitorRule::from_spec(&spec()).to_lua(),
             r#"hl.monitor({output="OD-1a2b3c4d", mode="2732x2048@60", position="5120x0", scale=2})"#
         );
+    }
+
+    #[test]
+    fn relative_auto_positions_render_exact_hypr_keywords() {
+        let cases = [
+            (AutoPosition::Right, "auto-right"),
+            (AutoPosition::Left, "auto-left"),
+            (AutoPosition::Up, "auto-up"),
+            (AutoPosition::Down, "auto-down"),
+            (AutoPosition::CenterRight, "auto-center-right"),
+            (AutoPosition::CenterLeft, "auto-center-left"),
+            (AutoPosition::CenterUp, "auto-center-up"),
+            (AutoPosition::CenterDown, "auto-center-down"),
+        ];
+
+        for (auto, keyword) in cases {
+            let s = MonitorSpec {
+                auto_position: Some(auto),
+                ..spec()
+            };
+            assert_eq!(
+                MonitorRule::from_spec(&s).to_lua(),
+                format!(
+                    r#"hl.monitor({{output="OD-1a2b3c4d", mode="2732x2048@60", position="{keyword}", scale=2}})"#
+                ),
+            );
+        }
     }
 
     /// Moves only the empty workspace of a newly created output; never selects

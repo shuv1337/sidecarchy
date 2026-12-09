@@ -6,7 +6,7 @@
 //! Hyprland's `position` field means; physical mode pixels only appear in the
 //! mode string.
 
-use crate::compositor::{MonitorInfo, MonitorSpec, Transform, logical_size};
+use crate::compositor::{AutoPosition, MonitorInfo, MonitorSpec, Transform, logical_size};
 
 /// The iPad panel as described by `hello`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -193,6 +193,18 @@ pub fn plan(
         },
     };
 
+    let auto_position = match (prefs.placement, prefs.align) {
+        (Placement::Right, Align::Start) => Some(AutoPosition::Right),
+        (Placement::Left, Align::Start) => Some(AutoPosition::Left),
+        (Placement::Above, Align::Start) => Some(AutoPosition::Up),
+        (Placement::Below, Align::Start) => Some(AutoPosition::Down),
+        (Placement::Right, Align::Center) => Some(AutoPosition::CenterRight),
+        (Placement::Left, Align::Center) => Some(AutoPosition::CenterLeft),
+        (Placement::Above, Align::Center) => Some(AutoPosition::CenterUp),
+        (Placement::Below, Align::Center) => Some(AutoPosition::CenterDown),
+        (Placement::Manual { .. }, _) | (_, Align::End) => None,
+    };
+
     MonitorSpec {
         name: prefs.name.clone(),
         width: panel.width,
@@ -204,6 +216,7 @@ pub fn plan(
         },
         x,
         y,
+        auto_position,
         scale,
         transform: prefs.transform,
     }
@@ -438,5 +451,55 @@ mod tests {
         assert_eq!(output_name_for_device("1A2B-3C4D-5E6F"), "OD-1a2b3c4d");
         assert_eq!(output_name_for_device("!!!"), "od-display");
         assert_eq!(output_name_for_device("ab"), "OD-ab");
+    }
+
+    #[test]
+    fn auto_position_matches_every_placement_and_align_combination() {
+        let cases = [
+            (Placement::Right, Align::Start, Some(AutoPosition::Right)),
+            (Placement::Left, Align::Start, Some(AutoPosition::Left)),
+            (Placement::Above, Align::Start, Some(AutoPosition::Up)),
+            (Placement::Below, Align::Start, Some(AutoPosition::Down)),
+            (
+                Placement::Right,
+                Align::Center,
+                Some(AutoPosition::CenterRight),
+            ),
+            (
+                Placement::Left,
+                Align::Center,
+                Some(AutoPosition::CenterLeft),
+            ),
+            (
+                Placement::Above,
+                Align::Center,
+                Some(AutoPosition::CenterUp),
+            ),
+            (
+                Placement::Below,
+                Align::Center,
+                Some(AutoPosition::CenterDown),
+            ),
+            (Placement::Right, Align::End, None),
+            (Placement::Left, Align::End, None),
+            (Placement::Above, Align::End, None),
+            (Placement::Below, Align::End, None),
+            (Placement::Manual { x: 100, y: 200 }, Align::Start, None),
+            (Placement::Manual { x: 100, y: 200 }, Align::Center, None),
+            (Placement::Manual { x: 100, y: 200 }, Align::End, None),
+        ];
+
+        for (placement, align, expected) in cases {
+            let prefs = LayoutPrefs {
+                placement,
+                align,
+                ..LayoutPrefs::new("OD-a")
+            };
+            let spec = plan(&ipad(), &prefs, &live(), None);
+            assert_eq!(
+                spec.auto_position, expected,
+                "mismatch for ({placement:?}, {align:?})"
+            );
+        }
     }
 }

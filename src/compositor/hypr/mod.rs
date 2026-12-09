@@ -392,12 +392,17 @@ fn verify_readback(monitors: &[MonitorInfo], handle: &OutputHandle) -> Result<(i
             }
         }
         Some(dir) => {
-            let others: Vec<MonitorInfo> = monitors
+            // Hyprland's CMonitorPositionController arranges auto-* monitors in
+            // active-monitor list order, so only enabled monitors appearing
+            // before ours were in the layout when ours was placed; hotplugged
+            // or lid-reopened monitors appearing after ours may sit outside it.
+            let preceding: Vec<MonitorInfo> = monitors
                 .iter()
-                .filter(|other| other.name != handle.name && !other.disabled)
+                .take_while(|other| other.name != handle.name)
+                .filter(|other| !other.disabled)
                 .cloned()
                 .collect();
-            if let Some(e) = layout::extent(&others) {
+            if let Some(e) = layout::extent(&preceding) {
                 let ok = match dir {
                     AutoPosition::Right | AutoPosition::CenterRight => m.x >= e.right(),
                     AutoPosition::Left | AutoPosition::CenterLeft => m.right() <= e.x,
@@ -407,7 +412,7 @@ fn verify_readback(monitors: &[MonitorInfo], handle: &OutputHandle) -> Result<(i
                 if !ok {
                     let (mw, mh) = m.logical_size();
                     problems.push(format!(
-                        "position {}x{} (size {}x{}) does not satisfy {} relative to other monitors extent {}x{}..{}x{}",
+                        "position {}x{} (size {}x{}) does not satisfy {} relative to preceding monitors extent {}x{}..{}x{}",
                         m.x,
                         m.y,
                         mw,
@@ -697,6 +702,32 @@ mod tests {
         assert_eq!(
             verify_readback(&solo, &auto_handle(AutoPosition::Left)).unwrap(),
             (42, -10)
+        );
+    }
+
+    #[test]
+    fn readback_auto_allows_monitors_hotplugged_or_reopened_after_output() {
+        // Hotplugged DP-1 (1920x1080 @ 1.0 -> 2878..4798) appears after OD-a
+        // in Hyprland's active-monitor list; resize/adopt must still pass.
+        let hotplugged = vec![
+            mon("eDP-1", 3024, 1964, 0, 0, 2.0),
+            mon("OD-a", 2732, 2048, 1512, 0, 2.0),
+            mon("DP-1", 1920, 1080, 2878, 0, 1.0),
+        ];
+        assert_eq!(
+            verify_readback(&hotplugged, &auto_handle(AutoPosition::Right)).unwrap(),
+            (1512, 0)
+        );
+
+        // Lid reopened after OD-a was already active: OD-a sits at 0..1366 and
+        // eDP-1 re-appears after it at 1366..2878.
+        let lid_reopened = vec![
+            mon("OD-a", 2732, 2048, 0, 0, 2.0),
+            mon("eDP-1", 3024, 1964, 1366, 0, 2.0),
+        ];
+        assert_eq!(
+            verify_readback(&lid_reopened, &auto_handle(AutoPosition::Right)).unwrap(),
+            (0, 0)
         );
     }
 

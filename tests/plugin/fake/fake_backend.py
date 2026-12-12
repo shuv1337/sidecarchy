@@ -152,17 +152,19 @@ def marker(args):
     marker_dir = Path(base) / "sidecarchy"
     marker_file = marker_dir / "controller.json"
     if action == "read":
-        if marker_file.is_symlink() or not marker_file.exists():
+        if marker_file.is_symlink() or config().get("marker_read_error"):
+            return 1
+        if not marker_file.exists():
             return 0
         raw = marker_file.read_bytes()
         if len(raw) > 2048:
-            return 1
+            return 14
         try:
             doc = json.loads(raw)
         except ValueError:
-            return 1
+            return 14
         if not isinstance(doc, dict):
-            return 1
+            return 14
         print(json.dumps(doc))
         return 0
     if action == "write":
@@ -170,11 +172,17 @@ def marker(args):
         doc = json.loads(raw)
         if not isinstance(doc, dict):
             return 1
+        if "rejected" in doc and config().get("hold_rejection"):
+            event("rejection-blocked", time.monotonic())
+            if not wait_for_gate(STAGING / "release-rejection", 5):
+                return 1
         marker_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp = marker_dir / f"controller.json.tmp.{os.getpid()}"
         tmp.write_text(json.dumps(doc) + "\n")
         os.chmod(tmp, 0o600)
         tmp.replace(marker_file)
+        if "rejected" in doc:
+            event("rejection-written", time.monotonic())
         return 0
     if action == "clear":
         marker_file.unlink(missing_ok=True)
@@ -195,6 +203,8 @@ def systemctl(args):
         return 0 if status == "active" else 3
     if args == ["--user", "show", "--property=MainPID", "--property=ExecMainStartTimestampMonotonic",
                 "sidecarchy-session"]:
+        if config().get("exit_during_show"):
+            (STAGING / "unit").write_text("inactive")
         pid = file_text("unit-pid", "1") if file_text("unit", "inactive") == "active" else "0"
         print(f"MainPID={pid}")
         print("ExecMainStartTimestampMonotonic=" + file_text("unit-start", "123456"))

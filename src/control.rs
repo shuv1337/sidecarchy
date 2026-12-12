@@ -893,6 +893,13 @@ impl Drop for TempUnlinkGuard<'_> {
     }
 }
 
+// Only invalid content is disposable. An I/O failure leaves the contents unknown.
+const EXIT_INVALID_MARKER: u8 = 14;
+
+#[derive(Debug, thiserror::Error)]
+#[error("controller marker is malformed or exceeds {MAX_MARKER_BYTES} bytes")]
+struct InvalidMarker;
+
 pub fn marker_read(base: &Path) -> Result<Option<String>> {
     let Some(dir_fd) = open_marker_dir_existing(base)? else {
         return Ok(None);
@@ -918,19 +925,16 @@ pub fn marker_read(base: &Path) -> Result<Option<String>> {
     );
     anyhow::ensure!(
         st.st_size >= 0 && st.st_size <= MAX_MARKER_BYTES as i64,
-        "controller marker exceeds {MAX_MARKER_BYTES} bytes"
+        InvalidMarker
     );
     let mut buf = Vec::with_capacity(st.st_size as usize);
     File::from(file_fd)
         .take(MAX_MARKER_BYTES as u64 + 1)
         .read_to_end(&mut buf)
         .context("reading controller marker")?;
-    anyhow::ensure!(
-        buf.len() <= MAX_MARKER_BYTES,
-        "controller marker exceeds {MAX_MARKER_BYTES} bytes"
-    );
-    let val: Value = serde_json::from_slice(&buf).context("controller marker is not valid JSON")?;
-    anyhow::ensure!(val.is_object(), "controller marker must be a JSON object");
+    anyhow::ensure!(buf.len() <= MAX_MARKER_BYTES, InvalidMarker);
+    let val: Value = serde_json::from_slice(&buf).context(InvalidMarker)?;
+    anyhow::ensure!(val.is_object(), InvalidMarker);
     Ok(Some(to_ascii_json_string(&val)))
 }
 
@@ -1010,8 +1014,14 @@ pub fn marker(action: MarkerAction, base_override: Option<&Path>) -> Result<u8> 
     let base = resolve_runtime_base(base_override)?;
     match action {
         MarkerAction::Read => {
-            if let Some(line) = marker_read(&base)? {
-                println!("{line}");
+            match marker_read(&base) {
+                Ok(Some(line)) => println!("{line}"),
+                Ok(None) => (),
+                Err(error) if error.is::<InvalidMarker>() => {
+                    eprintln!("Error: {error:#}");
+                    return Ok(EXIT_INVALID_MARKER);
+                }
+                Err(error) => return Err(error),
             }
             Ok(0)
         }

@@ -434,9 +434,13 @@ class ControllerTests(unittest.TestCase):
 
     def test_shell_restart_does_not_renew_rejected_legacy_lease(self):
         grace = 2.5
-        rig = self.rig(live_features=["wifi", "usb"], grace=grace).start_server().start_shell()
-        rig.wait_status("incompatible", reason="legacy_session")
+        rig = self.rig(live_features=["wifi", "usb"], grace=grace, hold_rejection=True).start_server().start_shell()
+        await_value(lambda: rig.events("rejection-blocked"), "rejection write waiting")
+        self.assertFalse(rig.marker.exists())
+        self.assertEqual(rig.events("peer-closed"), [])
+        rig.write("release-rejection", "")
         closed = await_value(lambda: rig.events("peer-closed"), "legacy peer released")[0]
+        self.assertLessEqual(rig.events("rejection-written")[0], closed)
         rig.stop_shell()
         rig.start_shell().wait_status("incompatible", reason="legacy_session")
         self.assertLess(time.monotonic() - closed, grace)
@@ -448,6 +452,49 @@ class ControllerTests(unittest.TestCase):
         rig.harness("recheck")
         rig.wait_status("idle")
         await_value(lambda: not rig.marker.exists(), "rejection removed after expiry")
+
+    def test_rejection_write_timeout_releases_peer_and_remembers_in_memory(self):
+        rig = self.rig(live_features=["wifi", "usb"], hold_rejection=True).start_server().start_shell()
+        blocked = await_value(lambda: rig.events("rejection-blocked"), "rejection write waiting")[0]
+        closed = await_value(lambda: rig.events("peer-closed"), "release on timeout", 3)[0]
+        self.assertGreater(closed, blocked)
+        self.assertLess(closed - blocked, 2.5)
+        rig.wait_status("incompatible", reason="legacy_session")
+        rig.harness("recheck")
+        await_value(lambda: rig.unit_checks() == 2, "in-memory rejection recheck")
+        rig.wait_status("incompatible", reason="legacy_session")
+        self.assertFalse(rig.marker.exists())
+        self.assertEqual(rig.events("accept"), [rig.server.pid])
+        self.assertEqual(rig.events("socket"), [])
+        self.assertIn("could not write", rig.log.read_text())
+
+    def test_unreadable_marker_survives_attachment_and_cleanup(self):
+        rig = self.rig(marker_read_error=True).start_server()
+        original = json.dumps(dict(schema=1, rejected=dict(pid=rig.server.pid, startUsec=123456)))
+        rig.marker.write_text(original)
+        rig.start_shell().streaming()
+        self.assertEqual(rig.ipc("disconnect"), "ok")
+        rig.wait_status("ended", reason="stopped")
+        self.assertEqual(rig.marker.read_text(), original)
+        self.assertEqual([args[1] for args in rig.events("backend") if args[0] == "marker"], ["read"])
+        self.assertIn("could not read", rig.log.read_text())
+
+    def test_rejected_unit_exits_between_active_and_identity_checks(self):
+        rig = self.rig(exit_during_show=True).start_server()
+        rig.marker.write_text(json.dumps(dict(schema=1, rejected=dict(pid=rig.server.pid, startUsec=123456))))
+        rig.start_shell().wait_status("idle")
+        self.assertEqual(rig.unit_checks(), 2)
+        self.assertEqual(rig.events("accept"), [])
+        await_value(lambda: not rig.marker.exists(), "expired rejection removed")
+
+    def test_state_rejection_preserves_unrelated_recovery_marker(self):
+        rig = self.rig(live_transport="wifi", grace=1).start_server()
+        rig.marker.write_text(json.dumps(dict(schema=1, pid=4190001, startedMs=int(time.time() * 1000) - 5000)))
+        rig.start_shell().wait_status("incompatible", reason="legacy_session")
+        rig.stop_shell()
+        await_value(lambda: rig.events("lease-expired-offline"), "legacy unit lease expiry")
+        rig.start_shell().wait_status("ended", reason="shell_was_away")
+        self.assertEqual(rig.events("accept"), [rig.server.pid])
 
     def test_rejection_from_state_supersedes_pending_hello_marker(self):
         rig = self.rig(live_transport="wifi").start_server().start_shell()

@@ -159,6 +159,7 @@ Session or it did not answer.
 | 11 | Compositor unavailable |
 | 12 | Could not start |
 | 13 | Receiver unreachable at start, or identity mismatch |
+| 14 | `marker read`: the controller marker is malformed or oversized (read errors still exit 1) |
 | 1 | Anything else, including a receiver lost after it had connected |
 
 ## Compatibility

@@ -244,12 +244,10 @@ Wi-Fi. v0.1.2 removes Wi-Fi discovery, Wi-Fi sessions and that fallback;
   Clippy, 199 library + 15 controlled tests, release build, Node 26/26, UI 4/4,
   headless controller 31/31 (reaped), Omarchy validation and `makepkg
   --printsrcinfo` passed.
-- Known limit: the plugin remembers a rejected legacy unit only in memory. A
-  shell restart during the one-time 30 s upgrade window reconnects once and
-  restarts that grace period, so an already-running legacy Wi-Fi stream keeps
-  going to its receiver for another 30 s (repeated restarts less than 30 s
-  apart extend it further). No new Wi-Fi session can be launched. The marker
-  clear above applies only when the marker's PID is the rejected unit's.
+- In 0.1.2, restarting the shell renewed a rejected unit's 30 s lease.
+  Follow-up #10 stores the rejected PID and monotonic process start time in
+  `controller.json`. Seam 3 restarts the shell during the grace period and
+  checks for one connection total and expiry on the original schedule.
 - Not yet run: a physical iPad session over USB on this revision.
 - Push annotated `v0.1.2` on the merge commit to make the pinned source and
   install commands available.

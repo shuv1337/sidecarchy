@@ -629,19 +629,28 @@ fn marker_cli_round_trip_and_security_validation() {
     assert_eq!(after.status.code(), Some(0));
     assert!(after.stdout.is_empty());
 
+    // Only known-bad contents authorize the controller to clear a marker.
+    let marker = runtime_dir.path().join("sidecarchy/controller.json");
+    for contents in ["{", "[]", &" ".repeat(2049)] {
+        std::fs::write(&marker, contents).unwrap();
+        let invalid = Command::new(BIN)
+            .args(["marker", "read", &dir_arg])
+            .output()
+            .unwrap();
+        assert_eq!(invalid.status.code(), Some(14));
+        assert!(invalid.stdout.is_empty());
+    }
+    std::fs::remove_file(&marker).unwrap();
+
     // Symlink target fails closed.
     let decoy = runtime_dir.path().join("decoy");
     std::fs::write(&decoy, "secret").unwrap();
-    symlink(
-        &decoy,
-        runtime_dir.path().join("sidecarchy/controller.json"),
-    )
-    .unwrap();
+    symlink(&decoy, &marker).unwrap();
     let sym_read = Command::new(BIN)
         .args(["marker", "read", &dir_arg])
         .output()
         .unwrap();
-    assert_ne!(sym_read.status.code(), Some(0));
+    assert_eq!(sym_read.status.code(), Some(1));
 
     // Oversize input fails closed.
     let fresh = tempfile::tempdir().unwrap();

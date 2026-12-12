@@ -1,5 +1,5 @@
 pkgname=opendisplay-hypr
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='Sidecarchy backend: use an iPad as an extended Hyprland display over USB-C or encrypted mTLS Wi-Fi'
 arch=('x86_64' 'aarch64')

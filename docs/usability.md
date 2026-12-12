@@ -44,7 +44,7 @@
    sudo pacman -S --needed hyprland ffmpeg nvidia-utils usbmuxd libimobiledevice systemd wayland-utils
    ```
 
-4. Build and install the `v0.2.0` native backend directly from the verified local plugin checkout:
+4. Build and install the `v0.2.1` native backend directly from the verified local plugin checkout:
 
    ```sh
    cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csic
@@ -121,7 +121,7 @@ _Everyday flow from plugging in the cable to cleanly removing the virtual monito
 
 ### Upgrade from an earlier version (`0.1.2` or older)
 
-1. Update the plugin and rebuild `opendisplay-hypr` `v0.2.0` from the verified local checkout:
+1. Update the plugin and rebuild `opendisplay-hypr` `v0.2.1` from the verified local checkout:
 
    ```sh
    omarchy plugin update dev.shuv.sidecarchy && cd ~/.config/omarchy/plugins/dev.shuv.sidecarchy/packaging/arch && makepkg -Csic

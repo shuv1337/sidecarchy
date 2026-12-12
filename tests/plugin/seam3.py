@@ -898,7 +898,7 @@ class ControllerTests(unittest.TestCase):
                 rig.write("bye", reason)
                 rig.wait_status("ended", reason=reason)
                 if reason == "error":
-                    self.assertTrue(rig.marker.exists())
+                    await_value(lambda: rig.marker.exists(), "marker to be kept after error bye")
                 else:
                     await_value(lambda: not rig.marker.exists(), "marker to be removed after bye")
                 if notify:

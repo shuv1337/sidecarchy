@@ -124,6 +124,7 @@ Item {
   }
   Component.onDestruction: {
     disposing = true
+    rejectionDeadline.stop()
     cancelPairing()
     uriClipboardTimeout.stop()
     if (uriClipboard.running) uriClipboard.signal(15)
@@ -489,6 +490,7 @@ Item {
     handshake = false
     liveUnit = null
     handshakeDeadline.stop()
+    rejectionDeadline.stop()
     nextAttempt.stop()
     currentPeer = null
     socketLoader.active = false
@@ -1245,6 +1247,7 @@ Item {
     id: rejectionDeadline
     interval: 2000
     onTriggered: {
+      if (root.disposing) return
       console.warn("Sidecarchy could not write its rejection marker before the deadline")
       root.releaseRejectedPeer()
     }

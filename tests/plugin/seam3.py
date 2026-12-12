@@ -412,7 +412,9 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(doc["notice"]["titleKey"], "notice.legacy_session.title")
         self.assertIsNone(doc["receiver"])
         await_value(lambda: rig.events("peer-closed"), "legacy peer released")
-        self.assertFalse(rig.marker.exists())
+        self.assertEqual(json.loads(rig.marker.read_text()),
+                         dict(schema=1, rejected=dict(pid=rig.server.pid, startUsec=123456)))
+        self.assertEqual(rig.marker.stat().st_mode & 0o777, 0o600)
         self.assertEqual(rig.ipc("connect"), "incompatible")
         rig.ipc("rescan")
         rig.harness("recheck")
@@ -430,6 +432,55 @@ class ControllerTests(unittest.TestCase):
         launched = await_value(lambda: rig.events("systemd-run"), "USB launch after expiry")
         self.assertIn("--transport=usb", launched[0])
 
+    def test_shell_restart_does_not_renew_rejected_legacy_lease(self):
+        grace = 2.5
+        rig = self.rig(live_features=["wifi", "usb"], grace=grace).start_server().start_shell()
+        rig.wait_status("incompatible", reason="legacy_session")
+        closed = await_value(lambda: rig.events("peer-closed"), "legacy peer released")[0]
+        rig.stop_shell()
+        rig.start_shell().wait_status("incompatible", reason="legacy_session")
+        self.assertLess(time.monotonic() - closed, grace)
+        expired = await_value(lambda: rig.events("lease-expired-offline"), "original lease expiry")[0]
+        self.assertEqual(rig.events("accept"), [rig.server.pid])
+        self.assertAlmostEqual(expired - closed, grace, delta=0.5)
+        self.assertEqual(rig.events("socket"), [])
+        self.assertEqual(rig.system_stops(), [])
+        rig.harness("recheck")
+        rig.wait_status("idle")
+        await_value(lambda: not rig.marker.exists(), "rejection removed after expiry")
+
+    def test_rejection_from_state_supersedes_pending_hello_marker(self):
+        rig = self.rig(live_transport="wifi").start_server().start_shell()
+        rig.wait_status("incompatible", reason="legacy_session")
+        rig.stop_shell()
+        rig.start_shell().wait_status("incompatible", reason="legacy_session")
+        self.assertEqual(rig.events("accept"), [rig.server.pid])
+        self.assertEqual(rig.events("socket"), [])
+
+    def test_rejected_identity_must_match_both_pid_and_start_time(self):
+        for reused_pid in (True, False):
+            with self.subTest(reused_pid=reused_pid):
+                rig = self.rig().start_server()
+                rejected = dict(pid=rig.server.pid, startUsec=123456)
+                if reused_pid:
+                    rig.write("unit-start", "123457")
+                else:
+                    rejected["pid"] += 1
+                rig.marker.write_text(json.dumps(dict(schema=1, rejected=rejected)))
+                rig.start_shell().streaming()
+                await_value(lambda: rig.marker.exists() and "rejected" not in json.loads(rig.marker.read_text()),
+                            "replacement unit marker")
+                self.assertEqual(rig.events("accept"), [rig.server.pid])
+
+    def test_invalid_rejection_is_removed_before_any_hello(self):
+        for bad in ("{", '{"schema":1,"rejected":{"pid":1,"startUsec":"123456"}}', " " * 2048 + "{}"):
+            with self.subTest(size=len(bad)):
+                rig = self.rig(silent=True).start_server()
+                rig.marker.write_text(bad)
+                rig.start_shell()
+                await_value(lambda: rig.events("accept"), "connection despite invalid marker")
+                await_value(lambda: not rig.marker.exists(), "malformed marker removed")
+
     def test_released_legacy_unit_clears_only_its_own_marker(self):
         selection = dict(transport="wifi", key="test-install", name="Test iPad")
         for own in (True, False):
@@ -442,8 +493,9 @@ class ControllerTests(unittest.TestCase):
                                                       expectedId="test-install")))
                 rig.start_shell()
                 rig.wait_status("incompatible", reason="legacy_session")
+                rig.stop_shell()
                 await_value(lambda: rig.events("lease-expired-offline"), "legacy unit lease expiry")
-                rig.harness("recheck")
+                rig.start_shell()
                 if own:
                     doc = rig.wait_status("idle", reason="not_found")
                     self.assertEqual(doc["notice"]["titleKey"], "notice.wifi_disabled.title")

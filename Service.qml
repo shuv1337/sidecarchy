@@ -59,14 +59,13 @@ Item {
   property var launchedRow: null
   property string managedBackend: ""
   property string probedBackend: ""
-  property bool rejectedUnit: false
-  property int rejectedPid: 0
+  property var rejectedUnit: null
   property bool hadHello: false
   property bool handshake: false
   property int sessionPid: 0
   property int socketGeneration: 0
   property Socket currentPeer: null
-  property int unitPid: 0
+  property var liveUnit: null
   property int failures: 0
   property double lastStatsMs: 0
   property double lastWireMs: 0
@@ -79,7 +78,7 @@ Item {
   property bool confirmingStop: false
   property bool hasControllerMarker: false
   property bool markerLoaded: false
-  property bool pendingMarkerClear: false
+  property var pendingMarkerUpdate: null
   property var startupMarker: null
 
   function sysBin(name) {
@@ -251,18 +250,10 @@ Item {
         if (token !== lifecycle || disposing) return
         checkUnit(function(status) {
           if (status === "active") {
-            if (rejectedUnit) {
-              reportRejectedUnit()
-              return
-            }
             managedBackend = command
             startAttach()
-            maybePanelScan()
           } else if (status === "inactive") {
-            // A released legacy unit left its own marker; it did not end while the shell was away.
-            if (rejectedUnit && startupMarker && startupMarker.pid === rejectedPid) clearControllerMarker()
-            rejectedUnit = false
-            rejectedPid = 0
+            clearRejectedUnit()
             autoRecover("startup", previousEnd)
           } else unitUnavailable()
         })
@@ -288,17 +279,22 @@ Item {
     markerLoaded = true
     markerReader.run([command, "marker", "read", "--runtime-dir=" + runtimeDir], 2000, 4096, function(result) {
       if (disposing) return
-      if (result.exitCode === 0 && !result.timedOut && !result.overflow) {
-        const raw = result.stdout.trim()
-        hasControllerMarker = raw.length > 0
-        if (raw.length > 0 && raw.length <= 2048) {
-          try {
-            const stored = JSON.parse(raw)
-            if (stored && stored.schema === 1 && typeof stored.startedMs === "number"
-                && stored.startedMs > 0 && stored.startedMs <= Date.now()) startupMarker = stored
-          } catch (e) { /* no usable marker */ }
+      // The backend also rejects malformed or oversized files before emitting JSON.
+      const raw = result.stdout.trim()
+      const stored = result.exitCode === 0 && !result.timedOut && !result.overflow
+        ? Model.readJson(raw, 2048) : null
+      hasControllerMarker = raw.length > 0 || result.overflow || result.exitCode === 1
+      if (stored && stored.schema === 1) {
+        const rejected = stored.rejected
+        if (rejected && Model.numeric(rejected.pid, 1, 999999999, true) && Model.counter(rejected.startUsec))
+          rejectedUnit = { pid: rejected.pid, startUsec: rejected.startUsec }
+        if (Model.u32(stored.pid) && Model.numeric(stored.startedMs, 1, Date.now(), true)) {
+          startupMarker = { schema: 1, pid: stored.pid, startedMs: stored.startedMs,
+            expectedId: Model.installId(stored.expectedId) || "" }
+          if (rejected !== undefined && !rejectedUnit) writeControllerMarker(command, startupMarker)
         }
       }
+      if (hasControllerMarker && !startupMarker && !rejectedUnit) clearControllerMarker()
       next()
     })
   }
@@ -484,7 +480,7 @@ Item {
   function dropSocket() {
     ++socketGeneration
     handshake = false
-    unitPid = 0
+    liveUnit = null
     handshakeDeadline.stop()
     nextAttempt.stop()
     currentPeer = null
@@ -497,14 +493,24 @@ Item {
     var generation = socketGeneration
     // Match the control peer to the managed unit, not just the socket path.
     // A terminal launch can take the backend lock during our fresh scan.
-    unitIdentity.run([sysBin("systemctl"), "--user", "show", "--property=MainPID", "--value", unitName], 2000, 4096, function(result) {
+    unitIdentity.run([sysBin("systemctl"), "--user", "show", "--property=MainPID",
+      "--property=ExecMainStartTimestampMonotonic", unitName], 2000, 4096, function(result) {
       if (!isGeneration(generation) || phase !== "attaching") return
-      var pid = result.stdout.trim()
-      if (result.exitCode !== 0 || !/^[1-9][0-9]{0,8}$/.test(pid)) {
-        socketLost(generation)
+      const pid = /^MainPID=([1-9][0-9]{0,8})$/m.exec(result.stdout)
+      const start = /^ExecMainStartTimestampMonotonic=([1-9][0-9]*)$/m.exec(result.stdout)
+      if (result.exitCode !== 0 || result.timedOut || result.overflow || !pid || !start || !Model.counter(Number(start[1]))) {
+        if (rejectedUnit) unitUnavailable()
+        else socketLost(generation)
         return
       }
-      unitPid = Number(pid)
+      liveUnit = { pid: Number(pid[1]), startUsec: Number(start[1]) }
+      // A connection alone renews the lease. Compare the process before loading the Socket.
+      if (rejectedUnit && rejectedUnit.pid === liveUnit.pid && rejectedUnit.startUsec === liveUnit.startUsec) {
+        reportRejectedUnit()
+        return
+      }
+      clearRejectedUnit()
+      maybePanelScan()
       Qt.callLater(function() {
         if (!root.isGeneration(generation) || root.phase !== "attaching") return
         handshakeDeadline.restart()
@@ -555,12 +561,12 @@ Item {
     if (!doc) return
     if (!handshake) {
       if (doc.type !== "hello") return
-      if (doc.pid !== unitPid) {
+      if (doc.pid !== liveUnit.pid) {
         socketLost(generation)
         return
       }
       if (!Model.compatible(doc) || (launchedRow && launchedRow.transport === "wifi" && !Model.supportsWifiMtls(doc))) {
-        rejectPeer(doc.pid)
+        rejectPeer()
         return
       }
       liveWifiSupported = wifiAvailable && Model.supportsWifiMtls(doc)
@@ -574,8 +580,7 @@ Item {
         sessionStartedMs = Date.now()
         if (startupMarker && startupMarker.pid === doc.pid) {
           sessionStartedMs = startupMarker.startedMs
-          const savedId = startupMarker.expectedId
-          if (TextSafety.validateToken(savedId, /^[A-Za-z0-9][A-Za-z0-9._-]*$/, 128)) expectedId = savedId
+          if (startupMarker.expectedId) expectedId = startupMarker.expectedId
         }
         sessionPid = doc.pid
       }
@@ -604,7 +609,7 @@ Item {
     }
     if (doc.type === "state") {
       if (doc.receiver && doc.receiver.transport === "wifi" && !liveWifiSupported) {
-        rejectPeer(sessionPid)
+        rejectPeer()
         return
       }
       if (!expectsStats(session) && expectsStats(doc)) {
@@ -637,17 +642,29 @@ Item {
     return !!wire && ["streaming", "sleeping", "retrying"].indexOf(wire.state) !== -1
   }
 
-  function rejectPeer(pid) {
+  function rejectPeer() {
     // Invalidate immediately, but unload outside readyRead.
     const generation = ++socketGeneration
     Qt.callLater(function() {
       if (!root.isGeneration(generation)) return
+      root.rejectedUnit = root.liveUnit
       root.dropSocket()
       root.resetSession(false)
-      root.rejectedUnit = true
-      root.rejectedPid = pid
-      root.reportRejectedUnit()
+      root.phase = "checking"
+      const marker = Object.assign({ schema: 1 }, root.startupMarker, { rejected: root.rejectedUnit })
+      root.writeControllerMarker(root.managedBackend || root.backendCommand, marker, function() {
+        if (!root.disposing) root.reportRejectedUnit()
+      })
     })
+  }
+
+  function clearRejectedUnit() {
+    if (!rejectedUnit) return
+    // Preserve an unrelated session's evidence for normal startup recovery.
+    const pid = rejectedUnit.pid
+    rejectedUnit = null
+    if (startupMarker && startupMarker.pid !== pid) writeControllerMarker(backendCommand, startupMarker)
+    else clearControllerMarker()
   }
 
   function watchdogExpired(now) {
@@ -848,31 +865,35 @@ Item {
     confirmingStop = false
   }
 
-  function writeControllerMarker(command, doc) {
-    if (!runtimeDir || !TextSafety.validateBackendPath(runtimeDir)) return
-    if (command !== Model.DEFAULT_BACKEND && !TextSafety.validateBackendPath(command)) return
-    pendingMarkerClear = false
-    hasControllerMarker = true
-    markerWriter.run([command, "marker", "write", "--runtime-dir=" + runtimeDir], 2000, 4096, function(result) {
+  function writeControllerMarker(command, doc, next) {
+    if (!runtimeDir || !TextSafety.validateBackendPath(runtimeDir)
+        || (command !== Model.DEFAULT_BACKEND && !TextSafety.validateBackendPath(command))) {
+      if (next) next()
+      return
+    }
+    // A state frame can reject the unit while its hello marker is still being written.
+    if (markerWriter.busy) {
+      pendingMarkerUpdate = function() { root.writeControllerMarker(command, doc, next) }
+      return
+    }
+    if (doc) hasControllerMarker = true
+    const action = doc ? "write" : "clear"
+    markerWriter.run([command, "marker", action, "--runtime-dir=" + runtimeDir], 2000, 4096, function(result) {
       if (result.exitCode !== 0 || result.timedOut || result.overflow)
-        console.warn("Sidecarchy could not store its controller marker")
-    }, JSON.stringify(doc) + "\n")
+        console.warn("Sidecarchy could not " + action + " its controller marker")
+      else hasControllerMarker = !!doc
+      if (next) next()
+      if (pendingMarkerUpdate) {
+        const update = pendingMarkerUpdate
+        pendingMarkerUpdate = null
+        update()
+      }
+    }, doc ? JSON.stringify(doc) + "\n" : "")
   }
 
   function clearControllerMarker() {
     startupMarker = null
-    if (!hasControllerMarker || !runtimeDir || !TextSafety.validateBackendPath(runtimeDir)) return
-    if (markerWriter.busy) {
-      pendingMarkerClear = true
-      return
-    }
-    var command = managedBackend || backendCommand
-    if (command !== Model.DEFAULT_BACKEND && !TextSafety.validateBackendPath(command)) return
-    markerClearer.run([command, "marker", "clear", "--runtime-dir=" + runtimeDir], 2000, 4096, function(result) {
-      if (result.exitCode !== 0 || result.timedOut || result.overflow)
-        console.warn("Sidecarchy could not remove its controller marker")
-      else hasControllerMarker = false
-    })
+    if (hasControllerMarker) writeControllerMarker(managedBackend || backendCommand, null)
   }
 
   function resetSession(clean) {
@@ -1123,16 +1144,7 @@ Item {
   Lib.OneShot { id: stopper }
   Lib.OneShot { id: stopEvidence }
   Lib.OneShot { id: markerReader }
-  Lib.OneShot {
-    id: markerWriter
-    onBusyChanged: {
-      if (!busy && root.pendingMarkerClear) {
-        root.pendingMarkerClear = false
-        root.clearControllerMarker()
-      }
-    }
-  }
-  Lib.OneShot { id: markerClearer }
+  Lib.OneShot { id: markerWriter }
 
   FileView {
     id: englishFile

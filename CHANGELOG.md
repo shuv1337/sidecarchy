@@ -5,7 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
-_No notable changes._
+### Fixed
+
+- Restarting Omarchy Shell during an upgrade no longer renews a rejected legacy session’s 30-second lease.
 
 ## [0.2.0] - 2026-12-07
 

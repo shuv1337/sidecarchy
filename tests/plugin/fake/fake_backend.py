@@ -154,7 +154,16 @@ def marker(args):
     if action == "read":
         if marker_file.is_symlink() or not marker_file.exists():
             return 0
-        print(marker_file.read_text().strip())
+        raw = marker_file.read_bytes()
+        if len(raw) > 2048:
+            return 1
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            return 1
+        if not isinstance(doc, dict):
+            return 1
+        print(json.dumps(doc))
         return 0
     if action == "write":
         raw = sys.stdin.readline().strip()
@@ -184,8 +193,11 @@ def systemctl(args):
                 return 1
         print(status)
         return 0 if status == "active" else 3
-    if args == ["--user", "show", "--property=MainPID", "--value", "sidecarchy-session"]:
-        print(file_text("unit-pid", "1") if file_text("unit", "inactive") == "active" else "0")
+    if args == ["--user", "show", "--property=MainPID", "--property=ExecMainStartTimestampMonotonic",
+                "sidecarchy-session"]:
+        pid = file_text("unit-pid", "1") if file_text("unit", "inactive") == "active" else "0"
+        print(f"MainPID={pid}")
+        print("ExecMainStartTimestampMonotonic=" + file_text("unit-start", "123456"))
         return 0
     if args == ["--user", "stop", "sidecarchy-session"]:
         settings = config()
@@ -227,7 +239,7 @@ def state(settings):
     name = settings.get("name", "Test iPad")
     phase = settings.get("wire_state", "streaming")
     return dict(type="state", state=phase, since_ms=int(time.time() * 1000),
-                receiver=dict(transport="usb", name=name, address=None, udid="test-usb",
+                receiver=dict(transport=settings.get("live_transport", "usb"), name=name, address=None, udid="test-usb",
                               install_id="test-install", protocol_version=3),
                 output=dict(name="OD-test", width=2732, height=2048, scale=2, position=dict(x=1920, y=0))
                 if phase == "streaming" else None,
@@ -256,7 +268,7 @@ def serve():
             while not (STAGING / "unit-stop").exists():
                 if disconnected is not None and time.monotonic() - disconnected >= settings.get("grace", 30):
                     (STAGING / "unit").write_text("inactive")
-                    event("lease-expired-offline", None)
+                    event("lease-expired-offline", time.monotonic())
                     return 0
                 try:
                     peer, _ = server.accept()
@@ -270,8 +282,8 @@ def serve():
                             return 0
                     except (BrokenPipeError, ConnectionResetError):
                         pass
-                    event("peer-closed", os.getpid())
                     disconnected = time.monotonic()
+                    event("peer-closed", disconnected)
     finally:
         SOCKET.unlink(missing_ok=True)
     return 0

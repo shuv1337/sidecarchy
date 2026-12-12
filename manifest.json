@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "dev.shuv.sidecarchy",
   "name": "Sidecarchy",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "license": "GPL-3.0-only",
   "author": "shuv1337",
   "description": "Use an iPad as an extended external Hyprland display on Omarchy over USB-C or encrypted mTLS Wi-Fi, with low-latency DMA-BUF capture, H.264 video, touch, and Apple Pencil input. Works with the Sidecarchy iPad app (Wi-Fi & USB-C) and OpenDisplay over USB-C.",

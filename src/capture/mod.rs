@@ -178,6 +178,16 @@ pub struct CaptureSession {
 }
 
 impl CaptureSession {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            frames: watch::channel(None).1,
+            stop: Arc::new(AtomicBool::new(false)),
+            join: None,
+            backend: Backend::Auto,
+        }
+    }
+
     /// Subscribe to frames. Latest-wins: a slow consumer never stalls capture,
     /// it just misses intermediate frames, which is exactly the drop-before-
     /// encode policy the plan asks for.

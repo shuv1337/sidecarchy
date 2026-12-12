@@ -61,17 +61,19 @@ impl Shared {
         }
     }
 
+    fn overflow_reset(rx: &mut mpsc::Receiver<wire::InputEvent>) -> RuntimeInput {
+        // Discard all pre-overflow presses before resetting. Snapshot the
+        // length so a continuous producer can't keep us draining forever.
+        for _ in 0..rx.len() {
+            let _ = rx.try_recv();
+        }
+        RuntimeInput::ReleaseAll
+    }
+
     async fn recv_input(&self, rx: &mut mpsc::Receiver<wire::InputEvent>) -> Option<RuntimeInput> {
         tokio::select! {
             biased;
-            _ = self.input_overflow.notified() => {
-                // Discard all pre-overflow presses before resetting. Snapshot the
-                // length so a continuous producer can't keep us draining forever.
-                for _ in 0..rx.len() {
-                    let _ = rx.try_recv();
-                }
-                Some(RuntimeInput::ReleaseAll)
-            }
+            _ = self.input_overflow.notified() => Some(Self::overflow_reset(rx)),
             event = rx.recv() => {
                 event.map(|event| RuntimeInput::Event(RuntimeActor::pointer_event(event)))
             }
@@ -316,6 +318,11 @@ impl RuntimeActor {
         let mut input_open = true;
         let mut shutdown_open = true;
         loop {
+            // Consume at most one pending reset before the biased selection.
+            // Busy lifecycle traffic can't defer it, and shutdown still gets a turn.
+            if std::pin::pin!(self.shared.input_overflow.notified()).enable() {
+                self.inject(Shared::overflow_reset(&mut input_rx));
+            }
             tokio::select! {
                 biased;
                 reply = &mut shutdown_rx, if shutdown_open => {
@@ -1043,17 +1050,93 @@ mod tests {
         (handler, lifecycle_rx, input_rx)
     }
 
+    fn touch(phase: wire::TouchPhase) -> wire::InputEvent {
+        wire::InputEvent::Touch(wire::Touch {
+            phase,
+            x: 0.5,
+            y: 0.5,
+            t: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn lifecycle_traffic_cannot_starve_an_overflow_release() {
+        use crate::compositor::hypr::ctl::Hyprctl;
+        use clap::Parser;
+
+        let (mut handler, lifecycle_rx, input_rx) = input_handler();
+        let (compositor_tx, compositor_rx) = mpsc::channel(1);
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hypr.sock");
+        let compositor = HyprCompositor::with_ctl(Hyprctl::for_test_socket(socket.clone()))
+            .await
+            .unwrap();
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let (pointer, mut button_down) = VirtualPointer::for_test();
+        let panel = hello(200, 200, None, None);
+        let actor = RuntimeActor {
+            config: Config::parse_from(["test"]),
+            compositor,
+            state: StateStore::open_at(dir.path()).unwrap(),
+            shared: Arc::clone(&handler.shared),
+            usb: None,
+            status: Status::new(Default::default(), 0),
+            output: Some(OutputHandle {
+                name: "test".into(),
+                requested_name: "test".into(),
+                name_preserved: true,
+                spec: plan(
+                    &PanelSize::new(200, 200, 2.0),
+                    &LayoutPrefs::new("test"),
+                    &[],
+                    None,
+                ),
+            }),
+            guard: None,
+            capture: Some(CaptureSession::for_test()),
+            encoder: None,
+            pointer: Some(pointer),
+            parked: None,
+            hello: Some(panel.clone()),
+        };
+        let run = actor.run(lifecycle_rx, input_rx, compositor_rx, shutdown_rx);
+        tokio::pin!(run);
+        handler.on_input(touch(wire::TouchPhase::Began));
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("actor stopped"),
+            _ = handler.input_tx.reserve_many(MAX_PENDING_INPUT_EVENTS) => {}
+        }
+        assert!(button_down());
+
+        for _ in 0..MAX_PENDING_INPUT_EVENTS {
+            handler.on_input(touch(wire::TouchPhase::Moved));
+        }
+        handler.on_input(touch(wire::TouchPhase::Cancelled));
+        assert_eq!(handler.dropped_input, 1);
+        for _ in 0..MAX_PENDING_LIFECYCLE_EVENTS {
+            handler.on_peer_hello(&panel, true);
+        }
+        // The reload is next after the hellos, ahead of normal input. Hold its
+        // reply so we can inspect the pointer before the actor selects again.
+        compositor_tx
+            .try_send(CompositorEvent::ConfigReloaded)
+            .unwrap();
+        tokio::select! {
+            _ = &mut run => panic!("actor stopped"),
+            connection = listener.accept() => { connection.unwrap(); }
+        }
+        assert_eq!(
+            handler.lifecycle_tx.capacity(),
+            MAX_PENDING_LIFECYCLE_EVENTS
+        );
+        assert!(!button_down());
+    }
+
     #[tokio::test]
     async fn runtime_overflow_releases_a_held_touch() {
         let (mut handler, _, mut rx) = input_handler();
-        let touch = |phase| {
-            wire::InputEvent::Touch(wire::Touch {
-                phase,
-                x: 0.5,
-                y: 0.5,
-                t: None,
-            })
-        };
         let mut logic =
             input::pointer::PointerLogic::new(PointerConfig::new("test", (100, 100), (100, 100)));
         let now = Instant::now();
@@ -1078,6 +1161,19 @@ mod tests {
             };
         }
         assert!(!logic.is_button_down());
+
+        for (phase, held) in [
+            (wire::TouchPhase::Moved, false),
+            (wire::TouchPhase::Began, true),
+            (wire::TouchPhase::Ended, false),
+        ] {
+            handler.on_input(touch(phase));
+            let Some(RuntimeInput::Event(event)) = handler.shared.recv_input(&mut rx).await else {
+                panic!("expected {phase:?} after the reset");
+            };
+            logic.handle(event, now);
+            assert_eq!(logic.is_button_down(), held, "{phase:?}");
+        }
     }
 
     #[test]

@@ -72,7 +72,7 @@ impl Hyprctl {
     }
 
     #[cfg(test)]
-    pub(super) fn for_test_socket(socket: PathBuf) -> Self {
+    pub(crate) fn for_test_socket(socket: PathBuf) -> Self {
         Self {
             socket,
             instance: "test".to_owned(),

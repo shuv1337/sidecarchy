@@ -497,6 +497,7 @@ enum QueueItem {
 
 impl PointerQueue {
     fn new(max_events: usize) -> Self {
+        assert!(max_events > 0);
         Self {
             max_events,
             state: Mutex::new(QueueState {
@@ -627,6 +628,29 @@ enum Command {
 }
 
 impl VirtualPointer {
+    /// Drive the real queue without a Wayland thread.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, impl FnMut() -> bool) {
+        let queue = Arc::new(PointerQueue::new(MAX_PENDING_EVENTS));
+        let pointer = Self {
+            queue: Arc::clone(&queue),
+            join: None,
+            output_bound: true,
+        };
+        let mut logic = PointerLogic::new(PointerConfig::new("test", (100, 100), (100, 100)));
+        let button_down = move || {
+            while let QueueItem::Command(command) = queue.recv_timeout(Duration::ZERO) {
+                match command {
+                    Command::Event(event, at) => logic.handle(event, at),
+                    Command::ReleaseAll => logic.release_all(Instant::now()),
+                    Command::Reconfigure(_) => panic!("unexpected reconfigure"),
+                };
+            }
+            logic.is_button_down()
+        };
+        (pointer, button_down)
+    }
+
     /// Create the virtual pointer and start its thread.
     ///
     /// Prefers `create_virtual_pointer_with_output` (manager v2) so absolute

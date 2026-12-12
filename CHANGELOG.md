@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-12
+
 ### Fixed
 
 - A dropped touch release or Pencil up no longer leaves the mouse button held when either input queue fills up.

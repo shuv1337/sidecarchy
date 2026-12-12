@@ -9,7 +9,7 @@
 > Latest change: Update to v0.2.0 with encrypted mTLS Wi-Fi, DMA-BUF capture, and local-checkout PKGBUILD
 <!-- /wtfm:revision -->
 
-[![CI](https://github.com/shuv1337/sidecarchy/actions/workflows/ci.yml/badge.svg)](https://github.com/shuv1337/sidecarchy/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/shuv1337/sidecarchy)](https://github.com/shuv1337/sidecarchy/releases/tag/v0.2.0) [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](./LICENSE) [![Omarchy Marketplace](https://img.shields.io/badge/Omarchy-Marketplace-82aaff)](https://omarchyplugins.com/plugin.html?id=dev.shuv.sidecarchy)
+[![CI](https://github.com/shuv1337/sidecarchy/actions/workflows/ci.yml/badge.svg)](https://github.com/shuv1337/sidecarchy/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/shuv1337/sidecarchy)](https://github.com/shuv1337/sidecarchy/releases/tag/v0.2.1) [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](./LICENSE) [![Omarchy Marketplace](https://img.shields.io/badge/Omarchy-Marketplace-82aaff)](https://omarchyplugins.com/plugin.html?id=dev.shuv.sidecarchy)
 
 Sidecarchy combines an Omarchy Quattro bar plugin (`dev.shuv.sidecarchy`) with a native Rust backend (`opendisplay-hypr`). It creates a real Hyprland headless display, captures frames directly over Wayland via `/dev/udmabuf` DMA-BUF (with SHM fallback and no portal picker), encodes H.264 with NVENC or low-latency `x264`, streams over **USB-C** or **encrypted TLS 1.3 mTLS Wi-Fi** to the companion [Sidecarchy](https://github.com/shuv1337/sidecarchy-ipad) iPad app (or over USB-C to the free [OpenDisplay](https://apps.apple.com/search?term=OpenDisplay) iPad app), and maps touch and Apple Pencil input back into Hyprland through a Wayland virtual pointer.
 
@@ -177,10 +177,10 @@ opendisplay-hypr --capabilities --json
 opendisplay-hypr --list --json --wifi-mtls
 ```
 
-Verified `--capabilities --json` output on `v0.2.0`:
+Verified `--capabilities --json` output on `v0.2.1`:
 
 ```json
-{"backend_version":"0.2.0","features":["usb","wifi-mtls"],"pid":2305638,"proto":2,"type":"hello"}
+{"backend_version":"0.2.1","features":["usb","wifi-mtls"],"pid":2305638,"proto":2,"type":"hello"}
 ```
 
 Common standalone commands:

@@ -478,6 +478,7 @@ struct QueueState {
     events: VecDeque<(InputEvent, Instant)>,
     pending_reconfigure: Option<Box<PointerConfig>>,
     pending_release_all: bool,
+    overflowed: bool,
     closed: bool,
     dropped_events: u64,
 }
@@ -502,6 +503,7 @@ impl PointerQueue {
                 events: VecDeque::with_capacity(max_events),
                 pending_reconfigure: None,
                 pending_release_all: false,
+                overflowed: false,
                 closed: false,
                 dropped_events: 0,
             }),
@@ -515,6 +517,9 @@ impl PointerQueue {
             bail!("the virtual pointer thread has stopped");
         }
         if state.events.len() >= self.max_events {
+            // Keep the full queue closed to new input until the consumer
+            // discards this entire batch and releases any in-flight press.
+            state.overflowed = true;
             state.dropped_events = state.dropped_events.saturating_add(1);
             let dropped = state.dropped_events;
             if dropped == 1 || dropped.is_multiple_of(1024) {
@@ -537,6 +542,7 @@ impl PointerQueue {
             bail!("the virtual pointer thread has stopped");
         }
         state.events.clear();
+        state.overflowed = false;
         state.pending_reconfigure = Some(Box::new(config));
         self.cv.notify_one();
         Ok(())
@@ -548,6 +554,7 @@ impl PointerQueue {
             bail!("the virtual pointer thread has stopped");
         }
         state.events.clear();
+        state.overflowed = false;
         state.pending_release_all = true;
         self.cv.notify_one();
         Ok(())
@@ -570,6 +577,10 @@ impl PointerQueue {
             }
             if let Some(config) = state.pending_reconfigure.take() {
                 return QueueItem::Command(Command::Reconfigure(config));
+            }
+            if std::mem::take(&mut state.overflowed) {
+                state.events.clear();
+                state.pending_release_all = true;
             }
             if state.pending_release_all {
                 state.pending_release_all = false;
@@ -1466,6 +1477,42 @@ mod tests {
     fn a_one_pixel_output_does_not_underflow() {
         let m = AbsoluteMapping::output_bound(1, 1);
         assert_eq!(m.map(1.0, 1.0), (0, 0));
+    }
+
+    #[test]
+    fn pointer_overflow_releases_a_held_pencil() {
+        let queue = PointerQueue::new(MAX_PENDING_EVENTS);
+        let now = Instant::now();
+        let mut logic = logic(now);
+        let pencil = |phase| InputEvent::Pencil {
+            phase,
+            x: 0.5,
+            y: 0.5,
+            pressure: 0.5,
+        };
+        queue.push_event(pencil(PencilPhase::Down), now).unwrap();
+        let QueueItem::Command(Command::Event(down, at)) = queue.recv_timeout(Duration::ZERO)
+        else {
+            panic!("expected a press");
+        };
+        logic.handle(down, at);
+        assert!(logic.is_button_down());
+
+        for _ in 1..MAX_PENDING_EVENTS {
+            queue.push_event(pencil(PencilPhase::Move), now).unwrap();
+        }
+        // A queued down must not replay after the reset.
+        queue.push_event(pencil(PencilPhase::Down), now).unwrap();
+        queue.push_event(pencil(PencilPhase::Up), now).unwrap();
+        assert_eq!(queue.state.lock().unwrap().dropped_events, 1);
+        while let QueueItem::Command(command) = queue.recv_timeout(Duration::ZERO) {
+            match command {
+                Command::Event(event, at) => logic.handle(event, at),
+                Command::ReleaseAll => logic.release_all(now),
+                Command::Reconfigure(_) => panic!("unexpected reconfigure"),
+            };
+        }
+        assert!(!logic.is_button_down());
     }
 
     #[test]

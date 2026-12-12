@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Fixed
 
-- **Display position:** `Left`, `Right`, `Above` and `Below` now place the iPad on the chosen side when the primary monitor uses Hyprland's `auto` position (the Omarchy laptop default). Relative placements use Hyprland's `auto-*` keywords instead of fixed coordinates, which had pushed the laptop display to the far side of the iPad.
+- **Display position:** `Left`, `Right`, `Above` and `Below` now place the iPad on the chosen side when the primary monitor uses Hyprland's `auto` position (the Omarchy laptop default). With start or center alignment, relative placements use Hyprland's `auto-*` keywords instead of fixed coordinates, which had pushed the laptop display to the far side of the iPad. End alignment and manual `X,Y` positions still send fixed coordinates.
 - Restarting Omarchy Shell during an upgrade no longer renews a rejected legacy session’s 30-second lease.
 
 ## [0.2.0] - 2026-12-07

@@ -36,8 +36,105 @@ enum RuntimeInput {
     ReleaseAll,
 }
 
+/// Generation of receiver input state.
+///
+/// Every input event is tagged with the epoch it was accepted under. The
+/// epoch advances whenever what is queued or held can no longer be trusted:
+/// a bounded queue overflowed, or the connection that produced the input
+/// ended or was replaced. [`InputStateGuard`] then discards everything from
+/// older epochs and releases the pointer before it injects anything newer.
+struct InputEpoch {
+    current: AtomicU64,
+    /// Wakes the actor for a reset even if no further input arrives.
+    advanced: Notify,
+}
+
+impl InputEpoch {
+    fn new() -> Self {
+        Self {
+            current: AtomicU64::new(0),
+            advanced: Notify::new(),
+        }
+    }
+
+    fn current(&self) -> u64 {
+        self.current.load(Ordering::Acquire)
+    }
+
+    fn advance(&self) {
+        self.current.fetch_add(1, Ordering::AcqRel);
+        // One pending wakeup survives even if input stops here.
+        self.advanced.notify_one();
+    }
+}
+
+type TaggedInput = (u64, wire::InputEvent);
+
+/// The actor's end of the input queue. Nothing reaches the pointer except
+/// through here, so an epoch change is always answered with a release before
+/// the first event of the new epoch, and stale events never replay.
+struct InputStateGuard {
+    rx: mpsc::Receiver<TaggedInput>,
+    /// The epoch the pointer was last reset for.
+    epoch: u64,
+    /// An event read from the queue but not yet checked against the epoch.
+    next: Option<TaggedInput>,
+}
+
+impl InputStateGuard {
+    fn new(rx: mpsc::Receiver<TaggedInput>) -> Self {
+        Self {
+            rx,
+            epoch: 0,
+            next: None,
+        }
+    }
+
+    /// The reset owed to the pointer if the epoch moved since the last one.
+    fn take_reset(&mut self, epoch: &InputEpoch) -> Option<RuntimeInput> {
+        let current = epoch.current();
+        if current == self.epoch {
+            return None;
+        }
+        self.epoch = current;
+        // The handler tags and advances in order, so everything older is
+        // already queued. Discard it now, at most what is queued plus the
+        // event in hand, so the queue has room for the new epoch.
+        for _ in 0..=self.rx.len() {
+            if matches!(self.next, Some((tagged, _)) if tagged >= current) {
+                break;
+            }
+            self.next = self.rx.try_recv().ok();
+        }
+        Some(RuntimeInput::ReleaseAll)
+    }
+
+    /// Cancel-safe: an event that has been read waits in `self.next`.
+    async fn recv(&mut self, epoch: &InputEpoch) -> Option<RuntimeInput> {
+        loop {
+            // Checked again after every read, so an event is only compared
+            // with an epoch at least as new as the one it was tagged with.
+            if let Some(reset) = self.take_reset(epoch) {
+                return Some(reset);
+            }
+            let Some((tagged, event)) = self.next.take() else {
+                tokio::select! {
+                    biased;
+                    _ = epoch.advanced.notified() => {}
+                    next = self.rx.recv() => self.next = Some(next?),
+                }
+                continue;
+            };
+            if tagged == self.epoch {
+                return Some(RuntimeInput::Event(RuntimeActor::pointer_event(event)));
+            }
+            // Accepted before the last reset; it must not replay.
+        }
+    }
+}
+
 struct Shared {
-    input_overflow: Notify,
+    input: InputEpoch,
     writer: Mutex<Option<WriterHandle>>,
     idr_requested: AtomicU64,
     idr_sent: AtomicU64,
@@ -50,7 +147,7 @@ struct Shared {
 impl Shared {
     fn new() -> Self {
         Self {
-            input_overflow: Notify::new(),
+            input: InputEpoch::new(),
             writer: Mutex::new(None),
             idr_requested: AtomicU64::new(1),
             idr_sent: AtomicU64::new(0),
@@ -58,25 +155,6 @@ impl Shared {
             enc_drops: AtomicU64::new(0),
             capture_frames: AtomicU64::new(0),
             last_health: Mutex::new(Instant::now()),
-        }
-    }
-
-    fn overflow_reset(rx: &mut mpsc::Receiver<wire::InputEvent>) -> RuntimeInput {
-        // Discard all pre-overflow presses before resetting. Snapshot the
-        // length so a continuous producer can't keep us draining forever.
-        for _ in 0..rx.len() {
-            let _ = rx.try_recv();
-        }
-        RuntimeInput::ReleaseAll
-    }
-
-    async fn recv_input(&self, rx: &mut mpsc::Receiver<wire::InputEvent>) -> Option<RuntimeInput> {
-        tokio::select! {
-            biased;
-            _ = self.input_overflow.notified() => Some(Self::overflow_reset(rx)),
-            event = rx.recv() => {
-                event.map(|event| RuntimeInput::Event(RuntimeActor::pointer_event(event)))
-            }
         }
     }
 }
@@ -95,7 +173,7 @@ enum LifecycleEvent {
 
 pub struct RuntimeHandler {
     lifecycle_tx: mpsc::Sender<LifecycleEvent>,
-    input_tx: mpsc::Sender<wire::InputEvent>,
+    input_tx: mpsc::Sender<TaggedInput>,
     shared: Arc<Shared>,
     pending_writer: Option<WriterHandle>,
     unknown: HashSet<String>,
@@ -134,6 +212,9 @@ impl SessionHandler for RuntimeHandler {
         self.pending_writer = writer;
         *self.shared.writer.lock().expect("writer mutex") = None;
         self.shared.idr_requested.fetch_add(1, Ordering::AcqRel);
+        // A connection ended or a new one began. Nothing queued or held for
+        // the old one may reach the pointer on behalf of the next.
+        self.shared.input.advance();
     }
 
     fn on_need_keyframe(&mut self) {
@@ -175,9 +256,11 @@ impl SessionHandler for RuntimeHandler {
     }
 
     fn on_input(&mut self, event: wire::InputEvent) {
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.input_tx.try_send(event) {
-            // One pending reset survives a full channel even if input stops here.
-            self.shared.input_overflow.notify_one();
+        let tagged = (self.shared.input.current(), event);
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.input_tx.try_send(tagged) {
+            // The dropped event may have been a release: discard the queue
+            // and release the pointer rather than trust what is left.
+            self.shared.input.advance();
             self.dropped_input = self.dropped_input.saturating_add(1);
             if self.dropped_input == 1 || self.dropped_input.is_multiple_of(1024) {
                 tracing::debug!(
@@ -261,7 +344,8 @@ impl Runtime {
             parked: None,
             hello: None,
         };
-        let join = tokio::spawn(actor.run(lifecycle_rx, input_rx, compositor_events, shutdown_rx));
+        let input = InputStateGuard::new(input_rx);
+        let join = tokio::spawn(actor.run(lifecycle_rx, input, compositor_events, shutdown_rx));
         Ok((
             Self {
                 shutdown_tx: Some(shutdown_tx),
@@ -310,7 +394,7 @@ impl RuntimeActor {
     async fn run(
         mut self,
         mut lifecycle_rx: mpsc::Receiver<LifecycleEvent>,
-        mut input_rx: mpsc::Receiver<wire::InputEvent>,
+        mut input: InputStateGuard,
         mut compositor_rx: mpsc::Receiver<CompositorEvent>,
         mut shutdown_rx: oneshot::Receiver<oneshot::Sender<Result<()>>>,
     ) {
@@ -318,10 +402,10 @@ impl RuntimeActor {
         let mut input_open = true;
         let mut shutdown_open = true;
         loop {
-            // Consume at most one pending reset before the biased selection.
+            // Apply a pending input reset before the biased selection.
             // Busy lifecycle traffic can't defer it, and shutdown still gets a turn.
-            if std::pin::pin!(self.shared.input_overflow.notified()).enable() {
-                self.inject(Shared::overflow_reset(&mut input_rx));
+            if let Some(reset) = input.take_reset(&self.shared.input) {
+                self.inject(reset);
             }
             tokio::select! {
                 biased;
@@ -378,7 +462,7 @@ impl RuntimeActor {
                         None => compositor_open = false,
                     }
                 }
-                event = self.shared.recv_input(&mut input_rx), if input_open => {
+                event = input.recv(&self.shared.input), if input_open => {
                     match event {
                         Some(event) => self.inject(event),
                         None => input_open = false,
@@ -1033,7 +1117,7 @@ mod tests {
     fn input_handler() -> (
         RuntimeHandler,
         mpsc::Receiver<LifecycleEvent>,
-        mpsc::Receiver<wire::InputEvent>,
+        InputStateGuard,
     ) {
         let (lifecycle_tx, lifecycle_rx) = mpsc::channel(MAX_PENDING_LIFECYCLE_EVENTS);
         let (input_tx, input_rx) = mpsc::channel(MAX_PENDING_INPUT_EVENTS);
@@ -1047,7 +1131,7 @@ mod tests {
             dropped_lifecycle: 0,
         };
 
-        (handler, lifecycle_rx, input_rx)
+        (handler, lifecycle_rx, InputStateGuard::new(input_rx))
     }
 
     fn touch(phase: wire::TouchPhase) -> wire::InputEvent {
@@ -1059,22 +1143,26 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn lifecycle_traffic_cannot_starve_an_overflow_release() {
+    /// The real actor with a live output and pipeline but no compositor
+    /// behind it, plus a probe for the button its pointer is holding. The
+    /// Hyprland socket path is `hypr.sock` in the returned directory.
+    async fn test_actor(
+        handler: &RuntimeHandler,
+        panel: &Hello,
+    ) -> (
+        RuntimeActor,
+        impl FnMut() -> bool + use<>,
+        tempfile::TempDir,
+    ) {
         use crate::compositor::hypr::ctl::Hyprctl;
         use clap::Parser;
 
-        let (mut handler, lifecycle_rx, input_rx) = input_handler();
-        let (compositor_tx, compositor_rx) = mpsc::channel(1);
-        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("hypr.sock");
-        let compositor = HyprCompositor::with_ctl(Hyprctl::for_test_socket(socket.clone()))
+        let compositor = HyprCompositor::with_ctl(Hyprctl::for_test_socket(socket))
             .await
             .unwrap();
-        let listener = tokio::net::UnixListener::bind(socket).unwrap();
-        let (pointer, mut button_down) = VirtualPointer::for_test();
-        let panel = hello(200, 200, None, None);
+        let (pointer, button_down) = VirtualPointer::for_test();
         let actor = RuntimeActor {
             config: Config::parse_from(["test"]),
             compositor,
@@ -1087,7 +1175,7 @@ mod tests {
                 requested_name: "test".into(),
                 name_preserved: true,
                 spec: plan(
-                    &PanelSize::new(200, 200, 2.0),
+                    &PanelSize::new(panel.pixels_wide, panel.pixels_high, panel.scale),
                     &LayoutPrefs::new("test"),
                     &[],
                     None,
@@ -1100,7 +1188,18 @@ mod tests {
             parked: None,
             hello: Some(panel.clone()),
         };
-        let run = actor.run(lifecycle_rx, input_rx, compositor_rx, shutdown_rx);
+        (actor, button_down, dir)
+    }
+
+    #[tokio::test]
+    async fn lifecycle_traffic_cannot_starve_an_overflow_release() {
+        let (mut handler, lifecycle_rx, input) = input_handler();
+        let (compositor_tx, compositor_rx) = mpsc::channel(1);
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let panel = hello(200, 200, None, None);
+        let (actor, mut button_down, dir) = test_actor(&handler, &panel).await;
+        let listener = tokio::net::UnixListener::bind(dir.path().join("hypr.sock")).unwrap();
+        let run = actor.run(lifecycle_rx, input, compositor_rx, shutdown_rx);
         tokio::pin!(run);
         handler.on_input(touch(wire::TouchPhase::Began));
         tokio::select! {
@@ -1136,12 +1235,12 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_overflow_releases_a_held_touch() {
-        let (mut handler, _, mut rx) = input_handler();
+        let (mut handler, _, mut input) = input_handler();
         let mut logic =
             input::pointer::PointerLogic::new(PointerConfig::new("test", (100, 100), (100, 100)));
         let now = Instant::now();
         handler.on_input(touch(wire::TouchPhase::Began));
-        let Some(RuntimeInput::Event(down)) = handler.shared.recv_input(&mut rx).await else {
+        let Some(RuntimeInput::Event(down)) = input.recv(&handler.shared.input).await else {
             panic!("expected a press");
         };
         logic.handle(down, now);
@@ -1154,31 +1253,315 @@ mod tests {
         handler.on_input(touch(wire::TouchPhase::Began));
         handler.on_input(touch(wire::TouchPhase::Cancelled));
         assert_eq!(handler.dropped_input, 1);
-        while !rx.is_empty() {
-            match handler.shared.recv_input(&mut rx).await.unwrap() {
-                RuntimeInput::Event(event) => logic.handle(event, now),
-                RuntimeInput::ReleaseAll => logic.release_all(now),
-            };
-        }
+        assert!(matches!(
+            input.recv(&handler.shared.input).await,
+            Some(RuntimeInput::ReleaseAll)
+        ));
+        logic.release_all(now);
         assert!(!logic.is_button_down());
 
+        // The whole pre-overflow queue is skipped: each event below is the
+        // next one delivered, and nothing is left behind it.
         for (phase, held) in [
             (wire::TouchPhase::Moved, false),
             (wire::TouchPhase::Began, true),
             (wire::TouchPhase::Ended, false),
         ] {
             handler.on_input(touch(phase));
-            let Some(RuntimeInput::Event(event)) = handler.shared.recv_input(&mut rx).await else {
+            let Some(RuntimeInput::Event(event)) = input.recv(&handler.shared.input).await else {
                 panic!("expected {phase:?} after the reset");
             };
             logic.handle(event, now);
             assert_eq!(logic.is_button_down(), held, "{phase:?}");
         }
+        assert!(input.rx.is_empty());
+    }
+
+    /// A transport whose reads fail with a hard I/O error on demand, like a
+    /// link that dies without closing.
+    struct Link {
+        stream: tokio::io::DuplexStream,
+        cut: Option<oneshot::Receiver<()>>,
+    }
+
+    impl tokio::io::AsyncRead for Link {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            use std::future::Future;
+            if let Some(cut) = self.cut.as_mut()
+                && let std::task::Poll::Ready(cut) = std::pin::Pin::new(cut).poll(cx)
+            {
+                self.cut = None;
+                if cut.is_ok() {
+                    // Not one of the kinds `FrameError::is_closed` accepts.
+                    return std::task::Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+                }
+            }
+            std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Link {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+        }
+    }
+
+    /// The receiver's end of a [`Link`].
+    struct Peer {
+        stream: tokio::io::DuplexStream,
+        cut: Option<oneshot::Sender<()>>,
+    }
+
+    impl Peer {
+        fn connect() -> (Self, Link) {
+            Self::connect_buffered(64 * 1024)
+        }
+
+        /// `capacity` bytes fit in each direction before a writer stalls.
+        fn connect_buffered(capacity: usize) -> (Self, Link) {
+            let (ours, theirs) = tokio::io::duplex(capacity);
+            let (cut_tx, cut_rx) = oneshot::channel();
+            (
+                Self {
+                    stream: ours,
+                    cut: Some(cut_tx),
+                },
+                Link {
+                    stream: theirs,
+                    cut: Some(cut_rx),
+                },
+            )
+        }
+
+        async fn send(&mut self, json: &str) {
+            use tokio::io::AsyncWriteExt;
+            self.stream
+                .write_all(&wire::encode_frame(json.as_bytes()))
+                .await
+                .unwrap();
+        }
+
+        async fn touch(&mut self, phase: &str) {
+            self.send(&format!(
+                r#"{{"type":"touch","phase":"{phase}","x":0.5,"y":0.5}}"#
+            ))
+            .await;
+        }
+
+        /// Read until the backend sends a `kind` message.
+        async fn expect(&mut self, kind: &str) {
+            loop {
+                let limits = wire::LengthLimits::sender_to_receiver();
+                let frame = wire::read_frame(&mut self.stream, limits).await.unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+                if value["type"] == kind {
+                    return;
+                }
+            }
+        }
+
+        async fn handshake(&mut self) {
+            self.send(
+                r#"{"type":"hello","pixelsWide":200,"pixelsHigh":200,"scale":2,"id":"FAKE-3","pv":3}"#,
+            )
+            .await;
+            self.expect("welcome").await;
+        }
+
+        /// Returns once the backend has handled everything sent so far:
+        /// frames are handled in order, so the pong follows all of it.
+        async fn flush(&mut self) {
+            self.send(r#"{"type":"ping","t":1}"#).await;
+            self.expect("pong").await;
+        }
+
+        fn cut(&mut self) {
+            self.cut.take().expect("link already cut").send(()).unwrap();
+        }
+    }
+
+    /// Run `$step` while the listed background futures make progress. None of
+    /// them may finish first.
+    macro_rules! drive {
+        ($step:expr, $($background:expr),+) => {
+            tokio::select! {
+                biased;
+                value = $step => value,
+                $(_ = &mut $background => panic!("stopped before the step finished"),)+
+            }
+        };
+    }
+
+    /// Completes once the actor has taken everything queued for it and has
+    /// been polled again after that, which is when a pending reset lands.
+    async fn settled(queues: &HandlerQueues) {
+        loop {
+            let idle = queues.lifecycle.capacity() == MAX_PENDING_LIFECYCLE_EVENTS
+                && queues.input.capacity() == MAX_PENDING_INPUT_EVENTS;
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            if idle {
+                return;
+            }
+        }
+    }
+
+    struct HandlerQueues {
+        lifecycle: mpsc::Sender<LifecycleEvent>,
+        input: mpsc::Sender<TaggedInput>,
+    }
+
+    #[tokio::test]
+    async fn io_error_reconnect_releases_held_input_and_drops_what_was_queued() {
+        use crate::session::{ConnectionEnd, Session, SessionConfig};
+
+        let (mut handler, lifecycle_rx, input) = input_handler();
+        let queues = HandlerQueues {
+            lifecycle: handler.lifecycle_tx.clone(),
+            input: handler.input_tx.clone(),
+        };
+        let panel = hello(200, 200, None, None);
+        let (actor, mut button_down, _dir) = test_actor(&handler, &panel).await;
+        let (_compositor_tx, compositor_rx) = mpsc::channel(1);
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        // Polled only where named below, so the test decides what is still
+        // queued when a connection is lost.
+        let actor = actor.run(lifecycle_rx, input, compositor_rx, shutdown_rx);
+        tokio::pin!(actor);
+        let mut session = Session::new(SessionConfig::default());
+        let lost = |end| assert!(matches!(end, Ok(ConnectionEnd::Disconnected { .. })));
+
+        // First connection: a press is held, and a release followed by a
+        // second press are still queued, when the link fails.
+        let (mut peer, link) = Peer::connect();
+        {
+            let connection = session.run(link, &mut handler);
+            tokio::pin!(connection);
+            drive!(peer.handshake(), connection, actor);
+            peer.touch("began").await;
+            drive!(peer.flush(), connection, actor);
+            drive!(settled(&queues), connection, actor);
+            assert!(button_down());
+
+            for phase in ["moved", "ended", "began"] {
+                peer.touch(phase).await;
+            }
+            drive!(peer.flush(), connection);
+            peer.cut();
+            lost(connection.await);
+        }
+        // Before any new connection exists: the held press is released and
+        // the queued one is never injected.
+        drive!(settled(&queues), actor);
+        assert!(!button_down());
+
+        // Second connection, fresh handshake. Its press is queued behind the
+        // reset and must be the one that lands.
+        let (mut peer, link) = Peer::connect();
+        {
+            let connection = session.run(link, &mut handler);
+            tokio::pin!(connection);
+            drive!(peer.handshake(), connection);
+            peer.touch("began").await;
+            drive!(peer.flush(), connection);
+            drive!(settled(&queues), connection, actor);
+            assert!(button_down());
+
+            // Lost again with the press held and nothing queued behind it.
+            peer.cut();
+            lost(connection.await);
+        }
+        drive!(settled(&queues), actor);
+        assert!(!button_down());
+
+        // Third connection: an ordinary tap still works.
+        let (mut peer, link) = Peer::connect();
+        let connection = session.run(link, &mut handler);
+        tokio::pin!(connection);
+        drive!(peer.handshake(), connection, actor);
+        for (phase, held) in [("began", true), ("moved", true), ("ended", false)] {
+            peer.touch(phase).await;
+            drive!(peer.flush(), connection, actor);
+            drive!(settled(&queues), connection, actor);
+            assert_eq!(button_down(), held, "{phase}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_flush_cannot_keep_lost_input_held() {
+        use crate::session::{Session, SessionConfig};
+
+        let (mut handler, lifecycle_rx, input) = input_handler();
+        let queues = HandlerQueues {
+            lifecycle: handler.lifecycle_tx.clone(),
+            input: handler.input_tx.clone(),
+        };
+        let panel = hello(200, 200, None, None);
+        let (actor, mut button_down, _dir) = test_actor(&handler, &panel).await;
+        let (_compositor_tx, compositor_rx) = mpsc::channel(1);
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let actor = actor.run(lifecycle_rx, input, compositor_rx, shutdown_rx);
+        tokio::pin!(actor);
+        let mut session = Session::new(SessionConfig::default());
+
+        let (mut peer, link) = Peer::connect_buffered(512);
+        let connection = session.run(link, &mut handler);
+        tokio::pin!(connection);
+        drive!(peer.handshake(), connection, actor);
+        peer.touch("began").await;
+        drive!(peer.flush(), connection, actor);
+        drive!(settled(&queues), connection, actor);
+        assert!(button_down());
+
+        // The receiver stops reading. Once the trailing touch is queued, the
+        // backend owes it more replies than the link can hold, so the final
+        // flush cannot finish after the link fails.
+        let unanswered = async {
+            for _ in 0..32 {
+                peer.send(r#"{"type":"ping","t":1}"#).await;
+            }
+            peer.touch("moved").await;
+            while queues.input.capacity() == MAX_PENDING_INPUT_EVENTS {
+                tokio::task::yield_now().await;
+            }
+        };
+        drive!(unanswered, connection);
+        peer.cut();
+        let released = async {
+            while button_down() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            drive!(released, connection, actor)
+        })
+        .await
+        .expect("the press stayed held while the dead connection was flushed");
     }
 
     #[test]
     fn runtime_handler_caps_unknown_history_and_bounds_input_queue() {
-        let (mut handler, mut lifecycle_rx, mut input_rx) = input_handler();
+        let (mut handler, mut lifecycle_rx, mut input) = input_handler();
         for i in 0..(crate::session::MAX_UNKNOWN_TYPES + 200) {
             handler.on_unknown(&format!("unknown_msg_{i}"));
         }
@@ -1199,7 +1582,7 @@ mod tests {
         assert!(matches!(lifecycle_rx.try_recv(), Ok(LifecycleEvent::Sleep)));
 
         let mut received = 0usize;
-        while input_rx.try_recv().is_ok() {
+        while input.rx.try_recv().is_ok() {
             received += 1;
         }
         assert_eq!(received, MAX_PENDING_INPUT_EVENTS);

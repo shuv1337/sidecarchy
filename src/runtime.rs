@@ -1433,6 +1433,12 @@ mod tests {
 
     #[tokio::test]
     async fn io_error_reconnect_releases_held_input_and_drops_what_was_queued() {
+        tokio::time::timeout(Duration::from_secs(10), check_reconnect_input_reset())
+            .await
+            .expect("reconnect input scenario did not finish");
+    }
+
+    async fn check_reconnect_input_reset() {
         use crate::session::{ConnectionEnd, Session, SessionConfig};
 
         let (mut handler, lifecycle_rx, input) = input_handler();
@@ -1509,6 +1515,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_stalled_flush_cannot_keep_lost_input_held() {
+        tokio::time::timeout(Duration::from_secs(10), check_stalled_flush_input_reset())
+            .await
+            .expect("stalled flush input scenario did not finish");
+    }
+
+    async fn check_stalled_flush_input_reset() {
         use crate::session::{Session, SessionConfig};
 
         let (mut handler, lifecycle_rx, input) = input_handler();

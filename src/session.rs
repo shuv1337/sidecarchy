@@ -164,6 +164,10 @@ pub trait SessionHandler {
     fn on_usb_transport(&mut self, _udid: Option<&str>, _name: Option<&str>) {}
     /// The sole outbound writer for the current connection. Video producers
     /// must use this handle and must never write to the stream directly.
+    ///
+    /// `Some` opens a connection and `None` ends it, so this is also where a
+    /// handler resets state that belongs to one connection, such as queued
+    /// or held input.
     fn on_writer(&mut self, _writer: Option<WriterHandle>) {}
     /// Request that the next encoded frame is an IDR.
     fn on_need_keyframe(&mut self) {}
@@ -630,12 +634,15 @@ impl Session {
         self.writer = Some(handle.clone());
         handler.on_writer(Some(handle.clone()));
         let result = self.read_loop(read, handle.clone(), handler).await;
+        // Tell the handler the connection is over before flushing: the flush
+        // can stall on a peer that stopped reading, and per-connection state
+        // such as held input must not outlive the connection meanwhile.
+        handler.on_writer(None);
         handle.close();
         if self.machine.config.wifi_strict_hello {
             writer_task.abort();
         }
         let _ = writer_task.await;
-        handler.on_writer(None);
         self.writer = None;
         result
     }

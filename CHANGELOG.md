@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+
+- A dropped connection no longer carries a held mouse button or queued touch input into the next connection. The pointer is released and queued input discarded as soon as the connection is lost.
+
 ## [0.2.2] - 2026-12-12
 
 ### Fixed

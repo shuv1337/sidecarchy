@@ -5,9 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-20
+
 ### Fixed
 
-- A dropped connection no longer carries a held mouse button or queued touch input into the next connection. The pointer is released and queued input discarded as soon as the connection is lost.
+- When the iPad connection drops, Sidecarchy releases any held mouse button and discards queued touch and Apple Pencil input so it cannot carry over when the iPad reconnects. ([#24](https://github.com/shuv1337/sidecarchy/pull/24))
 
 ## [0.2.2] - 2026-12-12
 
